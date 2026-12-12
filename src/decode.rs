@@ -4,7 +4,7 @@
 use crate::dvda;
 use crate::sacd::{self, Frame, FrameReader};
 use crate::track::Track;
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use ffmpeg_next as ff;
 use ff::format::sample::{Sample, Type};
 use std::collections::HashMap;
@@ -133,7 +133,9 @@ impl Drop for Resampler {
 }
 
 enum Source {
-    File { ictx: ff::format::context::Input, stream: usize, tb: f64, start: f64 },
+    /// `bd`: a Blu-ray playlist, sought by libbluray's entry points (FFmpeg's own timestamp
+    /// search doesn't work across its clips); `start` then follows the clip being read.
+    File { ictx: ff::format::context::Input, stream: usize, tb: f64, start: f64, bd: Option<Box<crate::bluray::Seeker>> },
     /// `own_dst`: unpack DST with barfoo's decoder and hand FFmpeg plain DSD. This is the
     /// default; BARFOO_FFMPEG_DST=1 lets FFmpeg decode DST itself, for comparison.
     Sacd { reader: FrameReader, held: Option<Frame>, track: sacd::SacdTrack, first_lsn: u32, own_dst: Option<crate::dst::DstDecoder> },
@@ -201,8 +203,9 @@ fn round_bits(b: i32) -> u8 {
     }
 }
 
+/// A disc: an ISO image, or a Blu-ray folder (added by its BDMV/index.bdmv).
 fn is_iso(path: &str) -> bool {
-    path.to_ascii_lowercase().ends_with(".iso")
+    path.to_ascii_lowercase().ends_with(".iso") || crate::bluray::is_folder_disc(path)
 }
 
 impl Decoder {
@@ -225,7 +228,7 @@ impl Decoder {
         if !unwrap_dts {
             return Ok(d);
         }
-        let candidate = matches!(d.src, Source::File { .. })
+        let candidate = matches!(d.src, Source::File { bd: None, .. })
             && d.resampler.is_none()
             && d.fmt.bits == 16
             && d.fmt.channels == 2
@@ -310,6 +313,8 @@ impl Decoder {
     fn open_plain(path: &str, subtrack: u32, max_rate: Option<u32>) -> Result<Self> {
         // (channel order, valid bits) for sources whose layout FFmpeg cannot know.
         let mut layout: Option<(Vec<i32>, Option<u8>)> = None;
+        // Blu-ray: the chapter's place on the playlist's timeline.
+        let mut range: Option<(f64, f64)> = None;
         let raw_decoder = |id: ff::codec::Id, rate: u32, channels: u16| -> Result<ff::decoder::Audio> {
             let codec = ff::decoder::find(id).ok_or_else(|| anyhow!("FFmpeg lacks a {id:?} decoder"))?;
             let mut ctx = ff::codec::context::Context::new_with_codec(codec);
@@ -342,6 +347,20 @@ impl Decoder {
                 layout = Some((order.to_vec(), None));
             }
             (src, dec, if area.dst { "dst" } else { "dsd" }.to_string())
+        } else if crate::bluray::is_bluray(path) {
+            let (playlist, si, chapter) = crate::bluray::locate(subtrack);
+            let seeker = crate::bluray::Seeker::new(path, playlist)?;
+            let audio = seeker.title.audio.get(si).ok_or_else(|| anyhow!("audio stream {si} missing"))?.clone();
+            let (from, len) = *seeker.title.songs().get(chapter.wrapping_sub(1)).ok_or_else(|| anyhow!("chapter {chapter} missing"))?;
+            range = Some((from, from + len));
+            let start = seeker.title.offset_at(0.0);
+            let (ictx, stream) = crate::bluray::open_input(path, playlist, audio.pid)?;
+            let st = ictx.stream(stream).unwrap();
+            let tb = f64::from(st.time_base());
+            let ctx = ff::codec::context::Context::from_parameters(st.parameters())?;
+            let codec = ctx.id().name().to_string();
+            let dec = ctx.decoder().audio()?;
+            (Source::File { ictx, stream, tb, start, bd: Some(Box::new(seeker)) }, dec, codec)
         } else if is_iso(path) {
             let titles = dvda::open_disc(path)?;
             let (ts, tn, track) = (subtrack / 10000, subtrack / 100 % 100, (subtrack % 100) as usize);
@@ -371,7 +390,7 @@ impl Decoder {
             let ctx = ff::codec::context::Context::from_parameters(st.parameters())?;
             let codec = ctx.id().name().to_string();
             let dec = ctx.decoder().audio()?;
-            (Source::File { ictx, stream, tb, start }, dec, codec)
+            (Source::File { ictx, stream, tb, start, bd: None }, dec, codec)
         };
         let mut d = Decoder {
             src,
@@ -436,6 +455,9 @@ impl Decoder {
             d.skip = reader.pre_units as u64 * d.frame.samples() as u64;
         }
         d.pending = Some(d.produce());
+        if let Some((from, to)) = range {
+            d.set_range(from, to)?;
+        }
         Ok(d)
     }
 
@@ -573,7 +595,10 @@ impl Decoder {
 
     /// Turn the frame in `self.frame` into interleaved output samples.
     fn produce(&mut self) -> Vec<i32> {
-        if self.resync {
+        // Position from the frame's own timestamp after a seek, and on every frame until the
+        // seek target is reached: a decoder finding its feet after a jump (TrueHD waits for a
+        // major sync) can drop or hold frames, so counted samples alone drift.
+        if self.resync || self.trim_to.is_some() {
             if let (Source::File { tb, start, .. }, Some(pts)) = (&self.src, self.frame.pts()) {
                 self.pos = (pts as f64 * tb - start).max(0.0);
             }
@@ -666,6 +691,13 @@ impl Decoder {
         }
     }
 
+    /// Output frames from `from` to `to`, each rounded to a whole frame of the file, so tracks
+    /// that meet share the frame between them exactly.
+    fn frames_between(&self, from: f64, to: f64) -> u64 {
+        let rate = self.fmt.rate as f64;
+        ((to * rate).round() - (from * rate).round()).max(0.0) as u64
+    }
+
     /// Confine playback to [start, end) seconds of the file (cue-sheet tracks).
     pub fn set_range(&mut self, start: f64, end: f64) -> Result<()> {
         if end <= start {
@@ -676,7 +708,7 @@ impl Decoder {
         if start > 0.0 {
             return self.seek(0.0);
         }
-        self.remain = Some(((end - start) * self.fmt.rate as f64).round() as u64);
+        self.remain = Some(self.frames_between(start, end));
         Ok(())
     }
 
@@ -684,10 +716,15 @@ impl Decoder {
     pub fn seek(&mut self, rel: f64) -> Result<()> {
         let secs = rel + self.range_start;
         if let Some(len) = self.range_len {
-            self.remain = Some(((len - rel).max(0.0) * self.fmt.rate as f64).round() as u64);
+            self.remain = Some(self.frames_between(secs, self.range_start + len));
             self.trim_to = Some(secs);
         }
         match &mut self.src {
+            Source::File { ictx, start, bd: Some(bd), .. } => {
+                *start = bd.seek(ictx, secs)?;
+                self.pos = secs;
+                self.resync = true;
+            }
             Source::File { ictx, start, .. } => {
                 let ts = ((secs + *start) * ff::ffi::AV_TIME_BASE as f64) as i64;
                 ictx.seek(ts, ..ts + 1)?;
@@ -746,6 +783,10 @@ impl Stream {
             if let Some(s) = crate::spdif::Spdif::try_open(path, sink)? {
                 return Ok(Stream::Spdif(s));
             }
+        } else if crate::bluray::is_bluray(path) {
+            if let Some(s) = crate::spdif::Spdif::try_open_bluray(path, subtrack, sink)? {
+                return Ok(Stream::Spdif(s));
+            }
         }
         // A sink that decodes DTS gets DTS-CD rips as untouched PCM and unwraps them itself.
         let sink_does_dts = sink.iter().any(|c| c == "dts");
@@ -788,7 +829,7 @@ pub fn probe(path: &str) -> Result<Vec<Track>> {
         let mut tracks = probe_disc(path)?;
         // Titles and tags edited in barfoo or foobar2000 live in the XML beside the image.
         crate::metabase::overlay(path, &mut tracks);
-        for t in tracks.iter_mut() {
+        for t in tracks.iter_mut().filter(|t| t.bitrate == 0) {
             // Uncompressed rate, and this track's share of the image.
             t.bitrate = (t.rate as u64 * t.bits.max(1) as u64 * t.channels as u64 / 1000) as u32;
             t.size = (t.bitrate as f64 * 125.0 * t.duration) as u64;
@@ -851,7 +892,88 @@ pub fn probe_file(path: &str) -> Result<Vec<Track>> {
 
 /// A disc image's tracks as the disc itself describes them (its own text, no metabase XML).
 pub fn probe_disc(path: &str) -> Result<Vec<Track>> {
-    if sacd::Image::open(path).is_ok() { probe_sacd(path) } else { probe_dvda(path) }
+    if crate::bluray::is_folder_disc(path) {
+        probe_bluray(path)
+    } else if sacd::Image::open(path).is_ok() {
+        probe_sacd(path)
+    } else if crate::bluray::is_bluray(path) {
+        probe_bluray(path)
+    } else {
+        probe_dvda(path)
+    }
+}
+
+/// A Blu-ray disc's songs: each chapter of each playlist worth listing, once per audio
+/// stream (the lossless ones, when there are any: a TrueHD or DTS-HD stream's lossy twin, or
+/// a Dolby Digital copy, is left out).
+fn probe_bluray(path: &str) -> Result<Vec<Track>> {
+    let disc = crate::bluray::open_disc(path)?;
+    let name = if !disc.name.is_empty() {
+        disc.name.clone()
+    } else if crate::bluray::is_folder_disc(path) {
+        // The folder's name, or the image's.
+        let root = crate::bluray::root(path);
+        std::path::Path::new(&root).file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
+    } else {
+        std::path::Path::new(path).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
+    };
+    let mut out = Vec::new();
+    for title in &disc.titles {
+        let mut opts = ff::Dictionary::new();
+        opts.set("playlist", &title.playlist.to_string());
+        let Ok(ictx) = ff::format::input_with_dictionary(&crate::bluray::url(path), opts) else { continue };
+        let lossless = title.audio.iter().any(|a| a.lossless());
+        let songs = title.songs();
+        for (si, a) in title.audio.iter().enumerate() {
+            if si > 39 || (lossless && !a.lossless()) {
+                continue;
+            }
+            // FFmpeg's stream for this PID (not a TrueHD stream's AC-3 core).
+            let Some(st) = ictx
+                .streams()
+                .filter(|s| s.id() == a.pid as i32 && s.parameters().medium() == ff::media::Type::Audio)
+                .max_by_key(|s| s.parameters().id() != ff::codec::Id::AC3)
+            else {
+                continue;
+            };
+            let par = st.parameters();
+            let (rate, channels, bits, bit_rate) = unsafe {
+                let p = par.as_ptr();
+                let raw = if (*p).bits_per_raw_sample > 0 { (*p).bits_per_raw_sample } else { (*p).bits_per_coded_sample };
+                ((*p).sample_rate as u32, (*p).ch_layout.nb_channels as u16, raw.clamp(0, 32) as u8, (*p).bit_rate)
+            };
+            let codec = match a.coding {
+                0x80 => "pcm".to_string(),
+                0x83 => "truehd".to_string(),
+                0x85 => "dts-hd hra".to_string(),
+                0x86 => "dts-hd ma".to_string(),
+                _ => par.id().name().to_string(),
+            };
+            // Lossless streams report no rate: their uncompressed rate stands in.
+            let kbps = if bit_rate > 0 { (bit_rate / 1000) as u32 } else { rate * bits.max(16) as u32 * channels as u32 / 1000 };
+            for (ci, (_, len)) in songs.iter().enumerate() {
+                out.push(Track {
+                    subtrack: crate::bluray::subtrack(title.playlist, si, ci + 1),
+                    path: path.to_string(),
+                    title: format!("Track {}", ci + 1),
+                    album: name.clone(),
+                    track_no: (ci + 1).to_string(),
+                    duration: *len,
+                    codec: codec.clone(),
+                    rate,
+                    bits,
+                    channels,
+                    bitrate: kbps,
+                    size: (kbps as f64 * 125.0 * len) as u64,
+                    ..Default::default()
+                });
+            }
+        }
+    }
+    if out.is_empty() {
+        bail!("no music found on {path}");
+    }
+    Ok(out)
 }
 
 fn probe_sacd(path: &str) -> Result<Vec<Track>> {

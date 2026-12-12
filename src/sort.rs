@@ -77,12 +77,20 @@ fn disc_number(t: &Track) -> u32 {
 }
 
 /// Album, then its format, then disc and track.
+/// Which part of a disc image a track is in, so two parts alike in name and format don't mix:
+/// a DVD-Audio title, a Blu-ray playlist's audio stream, an SACD area.
+fn disc_part(t: &Track) -> u32 {
+    let disc = t.path.to_lowercase().ends_with(".iso") || crate::bluray::is_folder_disc(&t.path);
+    if disc { t.subtrack / 100 } else { 0 }
+}
+
 fn album_order(a: &Track, b: &Track) -> Ordering {
     natural(&a.album, &b.album)
         .then_with(|| natural(&a.codec, &b.codec))
         .then_with(|| a.bits.cmp(&b.bits))
         .then_with(|| a.rate.cmp(&b.rate))
         .then_with(|| a.channels.cmp(&b.channels))
+        .then_with(|| disc_part(a).cmp(&disc_part(b)))
         .then_with(|| disc_number(a).cmp(&disc_number(b)))
         .then_with(|| track_number(a).cmp(&track_number(b)))
         .then_with(|| a.subtrack.cmp(&b.subtrack))

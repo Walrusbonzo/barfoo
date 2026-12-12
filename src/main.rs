@@ -1,5 +1,6 @@
 #[cfg(feature = "gui")]
 mod art;
+mod bluray;
 mod columns;
 mod config;
 mod convert;
@@ -226,6 +227,23 @@ fn main() {
                 Err(e) => eprintln!("{e:#}"),
             }
         }
+        // bluray <image.iso|BDMV/index.bdmv>: the playlists, chapters and audio streams barfoo uses
+        Some("bluray") if args.len() > 1 => match bluray::open_disc(&args[1]) {
+            Ok(d) => {
+                println!("name: {:?}", d.name);
+                for t in &d.titles {
+                    let clips: Vec<&str> = t.clips.iter().map(|c| c.id.as_str()).collect();
+                    println!("playlist {:05}: {:.0} s, clips {clips:?}, {} songs", t.playlist, t.duration, t.songs().len());
+                    for a in &t.audio {
+                        println!("  audio pid {:#x} coding {:#x} {} {}", a.pid, a.coding, a.lang, if a.lossless() { "lossless" } else { "" });
+                    }
+                    for (i, (s, l)) in t.songs().iter().enumerate() {
+                        println!("  {:2}. {:8.2} +{:7.2}", i + 1, s, l);
+                    }
+                }
+            }
+            Err(e) => eprintln!("{e:#}"),
+        },
         Some("sacd") if args.len() > 1 => match sacd::open_disc(&args[1]) {
             Ok(d) => {
                 println!("{} / {} / {}", d.artist, d.album, d.year);

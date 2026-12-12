@@ -83,6 +83,10 @@ pub struct Spdif {
     mux: Mux,
     dts_hd: bool,
     pos: f64,
+    /// Blu-ray: the playlist's seeker, and the chapter's (start, length) on its timeline.
+    bd: Option<(Box<crate::bluray::Seeker>, f64, f64)>,
+    /// Packets before this time (on the playlist) are passed over after a seek.
+    skip_to: f64,
     pub fmt: PcmFormat,
     pub codec: String,
 }
@@ -96,6 +100,27 @@ impl Spdif {
             return Ok(None);
         }
         let (ictx, stream) = open_input(path)?;
+        Self::from_input(ictx, stream, sink)
+    }
+
+    /// A Blu-ray track for passthrough (see `try_open`).
+    pub fn try_open_bluray(path: &str, subtrack: u32, sink: &[String]) -> Result<Option<Self>> {
+        if sink.is_empty() {
+            return Ok(None);
+        }
+        let (playlist, si, chapter) = crate::bluray::locate(subtrack);
+        let seeker = crate::bluray::Seeker::new(path, playlist)?;
+        let pid = seeker.title.audio.get(si).ok_or_else(|| anyhow!("audio stream {si} missing"))?.pid;
+        let (from, len) = *seeker.title.songs().get(chapter.wrapping_sub(1)).ok_or_else(|| anyhow!("chapter {chapter} missing"))?;
+        let (ictx, stream) = crate::bluray::open_input(path, playlist, pid)?;
+        let Some(mut s) = Self::from_input(ictx, stream, sink)? else { return Ok(None) };
+        s.start = seeker.title.offset_at(0.0);
+        s.bd = Some((Box::new(seeker), from, len));
+        s.seek(0.0)?;
+        Ok(Some(s))
+    }
+
+    fn from_input(ictx: ff::format::context::Input, stream: usize, sink: &[String]) -> Result<Option<Self>> {
         let st = ictx.stream(stream).unwrap();
         let par = st.parameters();
         let (rate, profile) = unsafe { ((*par.as_ptr()).sample_rate as u32, (*par.as_ptr()).profile) };
@@ -124,6 +149,8 @@ impl Spdif {
             mux,
             dts_hd,
             pos: 0.0,
+            bd: None,
+            skip_to: 0.0,
             fmt: PcmFormat { rate: carrier, channels, bits: 16, chmap: Vec::new(), spdif: true },
             codec: key.to_string(),
         }))
@@ -143,6 +170,16 @@ impl Spdif {
             }
             if let Some(pts) = pkt.pts() {
                 self.pos = (pts as f64 * self.tb - self.start).max(0.0);
+                if let Some((_, from, len)) = &self.bd {
+                    // On the playlist's timeline: before the chapter (or the seek target), or
+                    // past its end.
+                    if self.pos + 0.001 < self.skip_to {
+                        continue;
+                    }
+                    if self.pos >= from + len {
+                        return Ok(None);
+                    }
+                }
             }
             let bytes = unsafe { self.mux.write(pkt.as_mut_ptr()) };
             if !bytes.is_empty() {
@@ -153,6 +190,10 @@ impl Spdif {
 
     pub fn next(&mut self) -> Result<Option<Chunk>> {
         let pos = self.pos;
+        let pos = match &self.bd {
+            Some((_, from, _)) => (pos - from).max(0.0),
+            None => pos,
+        };
         Ok(self.next_bytes()?.map(|b| Chunk {
             data: b.chunks_exact(2).map(|w| (i16::from_le_bytes([w[0], w[1]]) as i32) << 16).collect(),
             pos,
@@ -160,12 +201,18 @@ impl Spdif {
     }
 
     pub fn seek(&mut self, secs: f64) -> Result<()> {
-        let ts = ((secs + self.start) * ff::ffi::AV_TIME_BASE as f64) as i64;
-        self.ictx.seek(ts, ..ts + 1)?;
+        if let Some((bd, from, _)) = &mut self.bd {
+            let at = *from + secs;
+            self.start = bd.seek(&mut self.ictx, at)?;
+            self.skip_to = at;
+        } else {
+            let ts = ((secs + self.start) * ff::ffi::AV_TIME_BASE as f64) as i64;
+            self.ictx.seek(ts, ..ts + 1)?;
+        }
         // A fresh muxer drops any half-assembled burst.
         let par = self.ictx.stream(self.stream).unwrap().parameters();
         self.mux = unsafe { Mux::new(par.as_ptr(), self.dts_hd)? };
-        self.pos = secs;
+        self.pos = self.bd.as_ref().map(|b| b.1).unwrap_or(0.0) + secs;
         Ok(())
     }
 }

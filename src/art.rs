@@ -13,6 +13,10 @@ pub const THUMB: i32 = 500;
 
 /// The folder a track's picture is looked for in.
 pub fn folder_of(track_path: &str) -> String {
+    // A Blu-ray folder's picture sits beside BDMV/, not in it.
+    if crate::bluray::is_folder_disc(track_path) {
+        return crate::bluray::root(track_path);
+    }
     Path::new(track_path).parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default()
 }
 

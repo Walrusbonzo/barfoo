@@ -6,6 +6,10 @@ use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 
 pub fn is_audio(p: &Path) -> bool {
+    // A Blu-ray folder joins by its BDMV/index.bdmv (not the copy in BDMV/BACKUP/).
+    if crate::bluray::is_folder_disc(&p.to_string_lossy()) {
+        return true;
+    }
     p.extension()
         .and_then(|e| e.to_str())
         .map(|e| crate::config::AUDIO_EXTS.contains(&e.to_ascii_lowercase().as_str()))

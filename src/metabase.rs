@@ -17,6 +17,11 @@
 //! MD5 of AUDIO_TS.IFO as the store id and its own track numbering (titleset·10000 +
 //! title·100 + track) as track ids.
 //!
+//! Blu-ray discs (an ISO, or a folder holding BDMV/ with the XML beside BDMV/ named after the
+//! folder) use type "BD", the MD5 of the listed playlists' .mpls files as the store id, and
+//! barfoo's subtrack numbers as track ids. Tags typed for one audio stream's track show on the
+//! same chapter of the disc's other streams and mixes too.
+//!
 //! Audio files barfoo can't write tags into (DTS, WAV, AC3, TrueHD...) use the same layout too,
 //! in one "barfoo.xml" per folder: a store of type "FILE" per audio file, its id the file's
 //! name, so an album of one file per track has one XML, not one per track. Track id 0 is the
@@ -33,6 +38,7 @@ use std::path::{Path, PathBuf};
 enum Kind {
     Sacd,
     Dvda,
+    Bluray,
     File,
 }
 
@@ -41,6 +47,7 @@ impl Kind {
         match self {
             Kind::Sacd => "SACD",
             Kind::Dvda => "DVDA",
+            Kind::Bluray => "BD",
             Kind::File => "FILE",
         }
     }
@@ -48,6 +55,7 @@ impl Kind {
         match self {
             Kind::Sacd => "SACD metabase file",
             Kind::Dvda => "DVD-Audio metabase file",
+            Kind::Bluray => "Blu-ray metabase file",
             Kind::File => "barfoo tag file",
         }
     }
@@ -81,10 +89,14 @@ pub struct Metabase {
     after: Vec<String>,
     /// SACD: tracks in the stereo and multichannel areas (0 when the area is missing).
     areas: (u32, u32),
+    /// Blu-ray: for each listed playlist, its streams' track-id bases (subtrack less chapter),
+    /// grouped with the playlists holding the same songs.
+    bd_links: Vec<Vec<u32>>,
 }
 
+/// A disc: an ISO image, or a Blu-ray folder (added by its BDMV/index.bdmv).
 fn is_iso(path: &str) -> bool {
-    path.to_lowercase().ends_with(".iso")
+    path.to_lowercase().ends_with(".iso") || crate::bluray::is_folder_disc(path)
 }
 
 /// Is this a track whose tags live in a metabase (a disc-image track, or a track of a file
@@ -100,7 +112,11 @@ pub fn sidecar(path: &str) -> bool {
 }
 
 pub fn xml_path(path: &str) -> PathBuf {
-    if is_iso(path) {
+    if crate::bluray::is_folder_disc(path) {
+        let root = PathBuf::from(crate::bluray::root(path));
+        let name = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "disc".into());
+        root.join(format!("{name}.xml"))
+    } else if is_iso(path) {
         Path::new(path).with_extension("xml")
     } else {
         Path::new(path).parent().unwrap_or(Path::new(".")).join("barfoo.xml")
@@ -140,8 +156,13 @@ impl Metabase {
     /// Load (or start) the metabase of an image or file. Fails when an image is neither an
     /// SACD nor a DVD-Audio disc, or when the XML beside it belongs to another disc.
     pub fn open(path: &str) -> Result<Self> {
+        let mut bd_links = Vec::new();
         let (kind, store_id, areas) = if !is_iso(path) {
             (Kind::File, file_name(path), (0, 0))
+        } else if crate::bluray::is_folder_disc(path) || (crate::sacd::Image::open(path).is_err() && crate::bluray::is_bluray(path)) {
+            let (id, links) = bluray_identity(path)?;
+            bd_links = links;
+            (Kind::Bluray, id, (0, 0))
         } else if let Ok(mut img) = crate::sacd::Image::open(path) {
             let toc = img.master_toc()?;
             let disc = img.disc()?;
@@ -160,6 +181,7 @@ impl Metabase {
             before: Vec::new(),
             after: Vec::new(),
             areas,
+            bd_links,
         };
         let Ok(text) = std::fs::read_to_string(&xml) else { return Ok(mb) };
         let doc = roxmltree::Document::parse(&text).with_context(|| format!("read {}", xml.display()))?;
@@ -219,9 +241,13 @@ impl Metabase {
 
     /// The same track in the other area, when both areas hold the same tracks (the plugin's
     /// "linked tags": titles typed for the stereo track show on the multichannel one too).
-    fn linked_id(&self, id: u32) -> Option<u32> {
+    fn linked_ids(&self, id: u32) -> Vec<u32> {
+        if self.kind == Kind::Bluray {
+            let (base, chapter) = (id - id % 100, id % 100);
+            return self.bd_links.iter().find(|g| g.contains(&base)).into_iter().flatten().filter(|b| **b != base).map(|b| b + chapter).collect();
+        }
         let (st, mc) = self.areas;
-        (self.kind == Kind::Sacd && st > 0 && st == mc).then(|| if id <= st { id + st } else { id - st })
+        (self.kind == Kind::Sacd && st > 0 && st == mc).then(|| if id <= st { id + st } else { id - st }).into_iter().collect()
     }
 
     fn entries(&self, id: u32) -> Option<&Vec<Entry>> {
@@ -265,10 +291,10 @@ impl Metabase {
     /// Apply changes (an empty value removes the field) to a track.
     pub fn set(&mut self, subtrack: u32, changes: &Fields) {
         let id = self.track_id(subtrack);
-        let linked = self.linked_id(id);
+        let linked = self.linked_ids(id);
         for (field, value) in changes {
             let rg = field.starts_with("replaygain_");
-            let targets: Vec<u32> = if rg { vec![id] } else { std::iter::once(id).chain(linked).collect() };
+            let targets: Vec<u32> = if rg { vec![id] } else { std::iter::once(id).chain(linked.iter().copied()).collect() };
             for target in targets {
                 let entries = self.entries_mut(target);
                 // Keep the spelling already in the file ("performer"), else upper case.
@@ -381,6 +407,34 @@ impl Metabase {
     }
 }
 
+/// A Blu-ray disc's store id (MD5 of its listed playlists' .mpls files, in order) and its
+/// linked track-id bases: per group of playlists holding the same songs (as many, as long
+/// within 2%), every listed stream of each.
+fn bluray_identity(path: &str) -> Result<(String, Vec<Vec<u32>>)> {
+    let disc = crate::bluray::open_disc(path)?;
+    let mut playlists: Vec<u32> = disc.titles.iter().map(|t| t.playlist).collect();
+    playlists.sort();
+    let names: Vec<String> = playlists.iter().map(|p| format!("BDMV/PLAYLIST/{p:05}.mpls")).collect();
+    let data = crate::bluray::read_files(path, &names)?;
+    let id = hex_md5(&data.concat());
+    let mut groups: Vec<(usize, f64, Vec<u32>)> = Vec::new();
+    for t in &disc.titles {
+        let lossless = t.audio.iter().any(|a| a.lossless());
+        let bases = t
+            .audio
+            .iter()
+            .enumerate()
+            .filter(|(si, a)| *si <= 39 && (!lossless || a.lossless()))
+            .map(|(si, _)| crate::bluray::subtrack(t.playlist, si, 0));
+        let (songs, len) = (t.songs().len(), t.duration);
+        match groups.iter_mut().find(|g| g.0 == songs && (g.1 - len).abs() <= g.1 * 0.02) {
+            Some(g) => g.2.extend(bases),
+            None => groups.push((songs, len, bases.collect())),
+        }
+    }
+    Ok((id, groups.into_iter().map(|g| g.2).collect()))
+}
+
 /// foobar2000 field name of a metabase tag name.
 fn field_name(name: &str) -> String {
     let n = name.to_lowercase();
@@ -403,7 +457,8 @@ fn meta_name(field: &str) -> String {
 fn disc_fields(t: &Track) -> Fields {
     let mut f = Fields::new();
     let Ok(tracks) = crate::decode::probe_disc(&t.path) else { return f };
-    let total = tracks.len();
+    // Tracks in this track's part of the disc (SACD area, DVD-Audio title, Blu-ray stream).
+    let total = tracks.iter().filter(|d| d.subtrack / 100 == t.subtrack / 100).count();
     let Some(d) = tracks.iter().find(|d| d.subtrack == t.subtrack) else { return f };
     // "Track 3" / "Title 1.2 Track 3" are barfoo's stand-ins for a disc without text, not titles.
     let placeholder = d.title == format!("Track {}", d.track_no) || (d.title.starts_with("Title ") && d.title.contains(" Track "));
