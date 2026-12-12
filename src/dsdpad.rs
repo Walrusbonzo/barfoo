@@ -262,6 +262,28 @@ pub struct DsfStream {
     header: Vec<u8>,
     /// The most recently fetched source frame: DSD bytes interleaved by channel, MSB first.
     cached: Option<(u64, Vec<u8>)>,
+    /// For the decode-problem log: the track's name there, and the source frames that could
+    /// not be read or unpacked (sent as silence).
+    label: String,
+    bad: std::collections::BTreeSet<u64>,
+}
+
+impl Drop for DsfStream {
+    fn drop(&mut self) {
+        if let Some(first) = self.bad.first() {
+            let n = self.bad.len();
+            // Source frames are 1/75 s; where the first fell within this track.
+            let at = (*first as f64 - (self.first / FRAME as u64) as f64).max(0.0) / 75.0;
+            crate::errlog::report(
+                &self.label,
+                &format!(
+                    "{n} DSD frame{} couldn't be read or unpacked and went to the amp as silence, the first at {}",
+                    if n == 1 { "" } else { "s" },
+                    crate::track::fmt_time(at)
+                ),
+            );
+        }
+    }
 }
 
 impl DsfStream {
@@ -302,7 +324,7 @@ impl DsfStream {
         }
         let groups = total.div_ceil(BLOCK as u64);
         let header = dsf_header(out_ch as u32, total * 8, groups * (out_ch * BLOCK) as u64);
-        Ok(Some(DsfStream { src, in_ch, out_ch, first, total, header, cached: None }))
+        Ok(Some(DsfStream { src, in_ch, out_ch, first, total, header, cached: None, label: crate::errlog::source(path, subtrack), bad: Default::default() }))
     }
 
     /// Channels in the source, and in the DSF (3 to 5 become 5.1, the missing ones silent).
@@ -323,21 +345,23 @@ impl DsfStream {
         let size = FRAME * self.in_ch;
         let mut dsd = vec![SILENCE; size];
         match &mut self.src {
-            Frames::Sacd { frames, dst } => {
-                if let Some(f) = frames.frame_at(index as u32)? {
-                    match dst {
-                        Some(d) => {
-                            if d.decode(&f.data, &mut dsd).is_err() {
-                                dsd.fill(SILENCE);
-                            }
-                        }
-                        None => {
-                            let n = f.data.len().min(size);
-                            dsd[..n].copy_from_slice(&f.data[..n]);
+            Frames::Sacd { frames, dst } => match frames.frame_at(index as u32)? {
+                Some(f) => match dst {
+                    Some(d) => {
+                        if d.decode(&f.data, &mut dsd).is_err() {
+                            dsd.fill(SILENCE);
+                            self.bad.insert(index);
                         }
                     }
+                    None => {
+                        let n = f.data.len().min(size);
+                        dsd[..n].copy_from_slice(&f.data[..n]);
+                    }
+                },
+                None => {
+                    self.bad.insert(index);
                 }
-            }
+            },
             Frames::DffDst { file, index: table, dst } => {
                 if let Some((off, len)) = table.get(index as usize) {
                     let mut packed = vec![0u8; *len as usize];
@@ -345,6 +369,7 @@ impl DsfStream {
                     file.read_exact(&mut packed)?;
                     if dst.decode(&packed, &mut dsd).is_err() {
                         dsd.fill(SILENCE);
+                        self.bad.insert(index);
                     }
                 }
             }

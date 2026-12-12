@@ -11,6 +11,7 @@ mod dsdpad;
 mod dst;
 mod dvda;
 mod engine;
+mod errlog;
 mod metabase;
 mod mp3fix;
 #[cfg(feature = "gui")]

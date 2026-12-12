@@ -3,7 +3,7 @@
 
 use crate::dvda;
 use crate::sacd::{self, Frame, FrameReader};
-use crate::track::Track;
+use crate::track::{fmt_time, Track};
 use anyhow::{anyhow, bail, Context, Result};
 use ffmpeg_next as ff;
 use ff::format::sample::{Sample, Type};
@@ -163,8 +163,23 @@ fn pcm16_bytes(samples: &[i32], out: &mut Vec<u8>) {
 const SACD_PREROLL: u32 = 8;
 const SACD_BACKOFF_LSN: u32 = 160;
 
+/// What a decoder notices going wrong, for the decode-problem log (see `errlog`).
+#[derive(Default)]
+struct Diag {
+    /// The track as the log names it.
+    label: String,
+    /// Damaged frames or packets passed over, and where the first was.
+    bad: u64,
+    first_bad: Option<f64>,
+    /// Where the audio should end (file time), when the source says.
+    expected: Option<f64>,
+    /// An early end was already reported.
+    ended: bool,
+}
+
 pub struct Decoder {
     src: Source,
+    diag: Diag,
     dec: ff::decoder::Audio,
     frame: ff::frame::Audio,
     resampler: Option<Resampler>,
@@ -224,6 +239,10 @@ impl Decoder {
     /// stream. With false the PCM is delivered untouched (a receiver fed bit-perfect PCM over
     /// HDMI can decode the DTS itself, and checksums need the raw samples).
     pub fn open_opts(path: &str, subtrack: u32, max_rate: Option<u32>, unwrap_dts: bool) -> Result<Self> {
+        Self::open_checked(path, subtrack, max_rate, unwrap_dts).inspect_err(|e| crate::errlog::report(&crate::errlog::source(path, subtrack), &format!("can't be played: {e:#}")))
+    }
+
+    fn open_checked(path: &str, subtrack: u32, max_rate: Option<u32>, unwrap_dts: bool) -> Result<Self> {
         let mut d = Self::open_plain(path, subtrack, max_rate)?;
         if !unwrap_dts {
             return Ok(d);
@@ -270,7 +289,9 @@ impl Decoder {
             }
         }
         let Some((at, spacing)) = found else {
-            // Not DTS, but samples were consumed while looking: start again cleanly.
+            // Not DTS, but samples were consumed while looking: start again cleanly (the new
+            // decoder reports what it finds; this one's counts would be said twice).
+            d.diag = Diag::default();
             return Self::open_plain(path, subtrack, max_rate);
         };
         bytes.drain(..at);
@@ -278,6 +299,7 @@ impl Decoder {
         let dec = ff::codec::context::Context::new_with_codec(codec).decoder().audio()?;
         let mut w = Decoder {
             src: Source::DtsPcm { inner: Box::new(d), buf: bytes, spacing },
+            diag: Diag { label: crate::errlog::source(path, subtrack), ..Default::default() },
             dec,
             frame: ff::frame::Audio::empty(),
             resampler: None,
@@ -315,6 +337,8 @@ impl Decoder {
         let mut layout: Option<(Vec<i32>, Option<u8>)> = None;
         // Blu-ray: the chapter's place on the playlist's timeline.
         let mut range: Option<(f64, f64)> = None;
+        // Where the audio should end, when the source says (for spotting data that runs out).
+        let mut expected: Option<f64> = None;
         let raw_decoder = |id: ff::codec::Id, rate: u32, channels: u16| -> Result<ff::decoder::Audio> {
             let codec = ff::decoder::find(id).ok_or_else(|| anyhow!("FFmpeg lacks a {id:?} decoder"))?;
             let mut ctx = ff::codec::context::Context::new_with_codec(codec);
@@ -335,6 +359,7 @@ impl Decoder {
             let id = if area.dst && own_dst.is_none() { ff::codec::Id::DST } else { ff::codec::Id::DSD_MSBF };
             let dec = raw_decoder(id, area.dsd_rate / 8, area.channels)?;
             let reader = FrameReader::new(path, area, track.start_lsn)?;
+            expected = Some(track.frames as f64 / sacd::FRAMES_PER_SEC as f64);
             let src = Source::Sacd { reader, held: None, track: track.clone(), first_lsn: area.first_lsn, own_dst };
             let order: &[i32] = match area.channels {
                 3 => &[0, 1, 2],
@@ -381,9 +406,17 @@ impl Decoder {
                 first_pts: info.first_pts,
                 duration: info.pts_len as f64 / 90000.0,
             };
+            expected = Some(info.pts_len as f64 / 90000.0);
             (src, dec, if title.mlp { "mlp" } else { "pcm" }.to_string())
         } else {
             let (ictx, stream) = open_input(path)?;
+            // A length estimated from the bitrate (MP3 without a VBR header) is too rough to
+            // tell a short file from a damaged one.
+            expected = unsafe {
+                let p = ictx.as_ptr();
+                ((*p).duration > 0 && (*p).duration_estimation_method != ff::ffi::AVDurationEstimationMethod::AVFMT_DURATION_FROM_BITRATE)
+                    .then(|| (*p).duration as f64 / ff::ffi::AV_TIME_BASE as f64)
+            };
             let st = ictx.stream(stream).unwrap();
             let tb = f64::from(st.time_base());
             let start = if st.start_time() == ff::ffi::AV_NOPTS_VALUE { 0.0 } else { st.start_time() as f64 * tb };
@@ -394,6 +427,7 @@ impl Decoder {
         };
         let mut d = Decoder {
             src,
+            diag: Diag { label: crate::errlog::source(path, subtrack), expected, ..Default::default() },
             dec,
             frame: ff::frame::Audio::empty(),
             resampler: None,
@@ -503,7 +537,12 @@ impl Decoder {
                 Ok(()) => return Ok(true),
                 Err(ff::Error::Eof) => return Ok(false),
                 Err(ff::Error::Other { errno }) if errno == libc::EAGAIN => {}
-                Err(_) => continue, // corrupt frame: skip
+                Err(_) => {
+                    // A damaged frame: passed over, and counted for the log.
+                    self.diag.bad += 1;
+                    self.diag.first_bad.get_or_insert(self.pos);
+                    continue;
+                }
             }
             if self.eof_sent {
                 return Ok(false);
@@ -511,8 +550,9 @@ impl Decoder {
             match &mut self.src {
                 Source::File { ictx, stream, .. } => match pkt.read(ictx) {
                     Ok(()) => {
-                        if pkt.stream() == *stream {
-                            let _ = self.dec.send_packet(&pkt);
+                        if pkt.stream() == *stream && refused(self.dec.send_packet(&pkt)) {
+                            self.diag.bad += 1;
+                            self.diag.first_bad.get_or_insert(self.pos);
                         }
                     }
                     Err(ff::Error::Eof) => {
@@ -573,8 +613,10 @@ impl Decoder {
                         Some(f) => match own_dst {
                             Some(dst) => {
                                 let mut dsd = vec![0x69u8; dst.frame_bytes()];
-                                if let Err(e) = dst.decode(&f.data, &mut dsd) {
-                                    eprintln!("barfoo: {e:#}");
+                                if dst.decode(&f.data, &mut dsd).is_err() {
+                                    // Silence for a DST frame that won't unpack, counted.
+                                    self.diag.bad += 1;
+                                    self.diag.first_bad.get_or_insert(self.pos);
                                     dsd.fill(0x69);
                                 }
                                 let _ = self.dec.send_packet(&ff::Packet::copy(&dsd));
@@ -649,6 +691,33 @@ impl Decoder {
     }
 
     pub fn next(&mut self) -> Result<Option<Chunk>> {
+        match self.next_inner() {
+            Ok(None) => {
+                self.check_end();
+                Ok(None)
+            }
+            Err(e) => {
+                let at = fmt_time((self.pos - self.range_start).max(0.0));
+                crate::errlog::report(&self.diag.label, &format!("decoding stopped at {at}: {e:#}"));
+                Err(e)
+            }
+            ok => ok,
+        }
+    }
+
+    /// At the end of the audio: if it ended more than a second before the source said it
+    /// would (a damaged or incomplete file or disc image), report it.
+    fn check_end(&mut self) {
+        if std::mem::replace(&mut self.diag.ended, true) || self.remain == Some(0) {
+            return;
+        }
+        let expected = self.range_len.map(|l| self.range_start + l).or(self.diag.expected);
+        if let Some(exp) = expected.filter(|e| self.pos + 1.0 < *e) {
+            crate::errlog::report(&self.diag.label, &crate::errlog::early_end(self.pos, exp, self.range_start));
+        }
+    }
+
+    fn next_inner(&mut self) -> Result<Option<Chunk>> {
         let ch = self.fmt.channels.max(1) as usize;
         loop {
             if self.remain == Some(0) {
@@ -714,6 +783,10 @@ impl Decoder {
 
     /// Seek to `rel` seconds from the start of the track.
     pub fn seek(&mut self, rel: f64) -> Result<()> {
+        self.seek_inner(rel).inspect_err(|e| crate::errlog::report(&self.diag.label, &format!("can't go to {}: {e:#}", fmt_time(rel.max(0.0)))))
+    }
+
+    fn seek_inner(&mut self, rel: f64) -> Result<()> {
         let secs = rel + self.range_start;
         if let Some(len) = self.range_len {
             self.remain = Some(self.frames_between(secs, self.range_start + len));
@@ -769,6 +842,29 @@ impl Decoder {
     }
 }
 
+impl Drop for Decoder {
+    /// Damaged frames are summed up once per track rather than reported one by one.
+    fn drop(&mut self) {
+        if self.diag.bad > 0 {
+            let first = fmt_time((self.diag.first_bad.unwrap_or(0.0) - self.range_start).max(0.0));
+            let n = self.diag.bad;
+            crate::errlog::report(
+                &self.diag.label,
+                &format!("{n} damaged frame{} passed over (heard as a gap or a click), the first at {first}", if n == 1 { "" } else { "s" }),
+            );
+        }
+    }
+}
+
+/// Did the decoder refuse a packet as damaged (as opposed to asking for it again later)?
+fn refused(r: Result<(), ff::Error>) -> bool {
+    match r {
+        Ok(()) | Err(ff::Error::Eof) => false,
+        Err(ff::Error::Other { errno }) => errno != libc::EAGAIN,
+        Err(_) => true,
+    }
+}
+
 /// What the engine plays: decoded PCM, or an untouched bitstream when the sink accepts it.
 pub enum Stream {
     Pcm(Decoder),
@@ -779,13 +875,19 @@ impl Stream {
     /// `sink` lists the compressed formats the output accepts (empty = always decode).
     pub fn open(track: &Track, sink: &[String]) -> Result<Self> {
         let (path, subtrack) = (track.path.as_str(), track.subtrack);
-        if subtrack == 0 && !is_iso(path) {
-            if let Some(s) = crate::spdif::Spdif::try_open(path, sink)? {
-                return Ok(Stream::Spdif(s));
-            }
+        let passthrough = if subtrack == 0 && !is_iso(path) {
+            crate::spdif::Spdif::try_open(path, sink)
         } else if crate::bluray::is_bluray(path) {
-            if let Some(s) = crate::spdif::Spdif::try_open_bluray(path, subtrack, sink)? {
-                return Ok(Stream::Spdif(s));
+            crate::spdif::Spdif::try_open_bluray(path, subtrack, sink)
+        } else {
+            Ok(None)
+        };
+        match passthrough {
+            Ok(Some(s)) => return Ok(Stream::Spdif(s)),
+            Ok(None) => {}
+            Err(e) => {
+                crate::errlog::report(&crate::errlog::source(path, subtrack), &format!("can't be played: {e:#}"));
+                return Err(e);
             }
         }
         // A sink that decodes DTS gets DTS-CD rips as untouched PCM and unwraps them itself.
@@ -815,7 +917,7 @@ impl Stream {
     pub fn seek(&mut self, secs: f64) -> Result<()> {
         match self {
             Stream::Pcm(d) => d.seek(secs),
-            Stream::Spdif(s) => s.seek(secs),
+            Stream::Spdif(s) => s.seek(secs).inspect_err(|e| crate::errlog::report(&s.label, &format!("can't go to {}: {e:#}", fmt_time(secs.max(0.0))))),
         }
     }
 }
@@ -1042,4 +1144,53 @@ fn probe_dvda(path: &str) -> Result<Vec<Track>> {
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod problem_cases {
+    /// Plays cases through `Stream` (as the engine does) and prints the problems reported.
+    /// BARFOO_CASES="path|subtrack|seconds into the track|passthrough codecs;..."
+    /// cargo test problem_cases -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn report_problems() {
+        super::init();
+        for case in std::env::var("BARFOO_CASES").unwrap().split(';').filter(|c| !c.trim().is_empty()) {
+            let f: Vec<&str> = case.split('|').collect();
+            // The tracks as barfoo lists them (a cue sheet's point into its audio file).
+            let listed = super::probe(f[0]).unwrap_or_default();
+            let tracks: Vec<super::Track> = if f[1] == "all" {
+                listed.clone()
+            } else {
+                let sub: u32 = f[1].parse().unwrap();
+                vec![listed.iter().find(|t| t.subtrack == sub).cloned().unwrap_or(super::Track { path: f[0].to_string(), subtrack: sub, ..Default::default() })]
+            };
+            for track in tracks {
+            let mut at: f64 = f[2].parse().unwrap();
+            if at < 0.0 {
+                // Seconds before the end of the track.
+                at = (track.duration + at).max(0.0);
+            }
+            let sink: Vec<String> = f[3].split(',').filter(|s| !s.is_empty()).map(str::to_string).collect();
+            let name = std::path::Path::new(&track.path).file_name().unwrap().to_string_lossy().into_owned();
+            let mut frames = 0usize;
+            let r = (|| -> anyhow::Result<()> {
+                let mut s = super::Stream::open(&track, &sink)?;
+                if at > 0.0 {
+                    s.seek(at)?;
+                }
+                let ch = s.fmt().channels.max(1) as usize;
+                while let Some(c) = s.next()? {
+                    frames += c.data.len() / ch;
+                }
+                Ok(())
+            })();
+            println!("== {name} #{} from {at}s {}: {} frames{}", track.subtrack, if sink.is_empty() { "decoded" } else { "passthrough" }, frames,
+                r.err().map(|e| format!(", error: {e:#}")).unwrap_or_default());
+            for p in crate::errlog::take_new() {
+                println!("     REPORTED [{}] {}", p.source.rsplit(" · ").next().unwrap_or(""), p.what);
+            }
+            }
+        }
+    }
 }

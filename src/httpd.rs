@@ -189,7 +189,7 @@ fn wav_decoder(track: &Track) -> Result<Decoder> {
 
 /// The format a track's WAV will have (for the status line, before the renderer asks).
 fn wav_format(track: &Track) -> Result<crate::decode::PcmFormat> {
-    Ok(Decoder::open_limited(&track.path, track.subtrack, Some(crate::config::DLNA_MAX_RATE))?.fmt)
+    Ok(Decoder::open_limited(&track.path, track.subtrack, Some(crate::config::DLNA_MAX_RATE))?.fmt.clone())
 }
 
 /// Sample size in the WAV: 32-bit only arises from lossy codecs decoded in float; 24 bits

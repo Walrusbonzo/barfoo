@@ -22,6 +22,7 @@ mod changes;
 mod search;
 mod dialogs;
 mod lookup;
+mod problems;
 
 /// Called on a right-click in a playlist row: row, widget clicked, position within it.
 type MenuFn = Rc<dyn Fn(u32, &gtk::Widget, f64, f64)>;
@@ -61,6 +62,8 @@ struct Ui {
     notebook: gtk::Notebook,
     status: gtk::Label,
     progress: gtk::Label,
+    /// Decode problems: a warning in the status bar while there are new ones.
+    problems: problems::Indicator,
     /// What the playlist refresh says in the progress label (adds report beside it).
     refresh_text: RefCell<String>,
     /// Folders being added, for the progress label.
@@ -826,6 +829,9 @@ impl Ui {
         add.append(Some("Add folder(s)…"), Some("app.add-folder"));
         add.append(Some("Clear playlist"), Some("app.clear"));
         menu.append_section(None, &add);
+        let logs = gio::Menu::new();
+        logs.append(Some("Decode problem log…"), Some("app.decode-log"));
+        menu.append_section(None, &logs);
         let pop = gtk::PopoverMenu::from_model_full(&menu, gtk::PopoverMenuFlags::NESTED);
         // Anchored to the playlist area, not the small tab label, so it isn't squeezed.
         let anchor: gtk::Widget = self.notebook.clone().upcast();
@@ -1380,6 +1386,10 @@ impl Ui {
 
     fn tick(self: &Rc<Self>) {
         self.art_poll();
+        let new = crate::errlog::take_new();
+        if !new.is_empty() {
+            self.problems.add(&new);
+        }
         while let Ok(req) = self.calls.try_recv() {
             let _ = req.reply.send(self.remote(req.call));
         }
@@ -1736,9 +1746,11 @@ fn build(app: &gtk::Application) {
     progress.set_xalign(1.0);
     progress.set_margin_end(8);
     progress.add_css_class("dim-label");
+    let problems = problems::Indicator::new();
     let status_row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
     status_row.append(&status);
     status_row.append(&progress);
+    status_row.append(&problems.button);
 
     let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
     root.append(&toolbar);
@@ -1758,6 +1770,7 @@ fn build(app: &gtk::Application) {
         notebook,
         status,
         progress,
+        problems,
         refresh_text: RefCell::new(String::new()),
         scans: RefCell::new(Vec::new()),
         seek: seek.clone(),
@@ -1889,6 +1902,7 @@ fn build(app: &gtk::Application) {
     action("auto-track", &[], Box::new(|ui| actions::auto_track_number(ui)));
     action("format-fields", &[], Box::new(|ui| actions::format_from_fields(ui)));
     action("fill-values", &[], Box::new(|ui| actions::fill_values(ui)));
+    action("decode-log", &[], Box::new(|ui| problems::open(ui)));
     action("mb-lookup", &[], Box::new(|ui| lookup::open(ui)));
     action("optimize", &[], Box::new(|ui| actions::optimize(ui, false)));
     action("minimize", &[], Box::new(|ui| actions::optimize(ui, true)));

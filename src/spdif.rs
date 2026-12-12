@@ -87,6 +87,11 @@ pub struct Spdif {
     bd: Option<(Box<crate::bluray::Seeker>, f64, f64)>,
     /// Packets before this time (on the playlist) are passed over after a seek.
     skip_to: f64,
+    /// For the decode-problem log: the track's name there, where its audio should end (file
+    /// time, when the file says), and whether an early end was already reported.
+    pub label: String,
+    expected: Option<f64>,
+    ended: bool,
     pub fmt: PcmFormat,
     pub codec: String,
 }
@@ -100,7 +105,16 @@ impl Spdif {
             return Ok(None);
         }
         let (ictx, stream) = open_input(path)?;
-        Self::from_input(ictx, stream, sink)
+        let expected = unsafe {
+            let p = ictx.as_ptr();
+            ((*p).duration > 0 && (*p).duration_estimation_method != ff::ffi::AVDurationEstimationMethod::AVFMT_DURATION_FROM_BITRATE)
+                .then(|| (*p).duration as f64 / ff::ffi::AV_TIME_BASE as f64)
+        };
+        Ok(Self::from_input(ictx, stream, sink)?.map(|mut s| {
+            s.label = crate::errlog::source(path, 0);
+            s.expected = expected;
+            s
+        }))
     }
 
     /// A Blu-ray track for passthrough (see `try_open`).
@@ -114,6 +128,8 @@ impl Spdif {
         let (from, len) = *seeker.title.songs().get(chapter.wrapping_sub(1)).ok_or_else(|| anyhow!("chapter {chapter} missing"))?;
         let (ictx, stream) = crate::bluray::open_input(path, playlist, pid)?;
         let Some(mut s) = Self::from_input(ictx, stream, sink)? else { return Ok(None) };
+        s.label = crate::errlog::source(path, subtrack);
+        s.expected = Some(from + len);
         s.start = seeker.title.offset_at(0.0);
         s.bd = Some((Box::new(seeker), from, len));
         s.seek(0.0)?;
@@ -151,6 +167,9 @@ impl Spdif {
             pos: 0.0,
             bd: None,
             skip_to: 0.0,
+            label: String::new(),
+            expected: None,
+            ended: false,
             fmt: PcmFormat { rate: carrier, channels, bits: 16, chmap: Vec::new(), spdif: true },
             codec: key.to_string(),
         }))
@@ -162,8 +181,15 @@ impl Spdif {
         loop {
             match pkt.read(&mut self.ictx) {
                 Ok(()) => {}
-                Err(ff::Error::Eof) => return Ok(None),
-                Err(e) => return Err(e.into()),
+                Err(ff::Error::Eof) => {
+                    self.check_end();
+                    return Ok(None);
+                }
+                Err(e) => {
+                    let at = crate::track::fmt_time(self.track_pos());
+                    crate::errlog::report(&self.label, &format!("reading stopped at {at}: {e}"));
+                    return Err(e.into());
+                }
             }
             if pkt.stream() != self.stream {
                 continue;
@@ -185,6 +211,22 @@ impl Spdif {
             if !bytes.is_empty() {
                 return Ok(Some(bytes));
             }
+        }
+    }
+
+    /// Where in the track the stream is.
+    fn track_pos(&self) -> f64 {
+        (self.pos - self.bd.as_ref().map(|b| b.1).unwrap_or(0.0)).max(0.0)
+    }
+
+    /// The data ran out: if more than a second before the track should end, report it.
+    fn check_end(&mut self) {
+        if std::mem::replace(&mut self.ended, true) {
+            return;
+        }
+        let start = self.bd.as_ref().map(|b| b.1).unwrap_or(0.0);
+        if let Some(exp) = self.expected.filter(|e| self.pos + 1.0 < *e) {
+            crate::errlog::report(&self.label, &crate::errlog::early_end(self.pos.max(start), exp, start));
         }
     }
 
