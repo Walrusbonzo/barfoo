@@ -252,6 +252,10 @@ fn play(paths: Vec<PathBuf>) {
         .map(Arc::new)
         .collect();
     *player.queue.lock().unwrap() = tracks;
+    // BARFOO_REPLAYGAIN=track|album|auto applies ReplayGain (System output only).
+    if let Some(g) = std::env::var("BARFOO_REPLAYGAIN").ok().and_then(|v| engine::Gain::from_key(&v)) {
+        player.send(Cmd::ReplayGain(g));
+    }
     player.send(Cmd::Play(0));
     for ev in player.events.iter() {
         match ev {

@@ -1,7 +1,7 @@
 //! The Converter, Properties and File Operations dialogs, laid out after foobar2000's.
 
 use super::Ui;
-use crate::convert::{self, Progress, Settings};
+use crate::convert::{self, Codec, Progress, Settings};
 use crate::fileops::{self, Op};
 use crate::tags;
 use crate::titlefmt::Fields;
@@ -95,47 +95,29 @@ impl Remember<'_> {
 // ---------------------------------------------------------------------------------------
 // Converter
 
-/// The settings of the last conversion, as the dialog remembered them.
-fn remembered(ui: &Ui) -> Settings {
-    let mem = Remember(ui, "convert");
-    let c = mem.num("codec", 0).min(3) as usize;
-    let codec = convert::CODECS[c].0;
-    let pick = |key: &str, n: usize| mem.num(key, 0) as usize % (n + 1);
-    Settings {
-        codec,
-        quality: mem.get(&format!("qual{c}")).and_then(|v| v.parse().ok()).unwrap_or(codec.qualities().1),
-        bits: Some(pick("bits", convert::BITS.len())).filter(|&i| i > 0).map(|i| convert::BITS[i - 1]),
-        rate: Some(pick("rate", convert::RATES.len())).filter(|&i| i > 0).map(|i| convert::RATES[i - 1]),
-        layout: Some(pick("layout", convert::LAYOUTS.len())).filter(|&i| i > 0).map(|i| i - 1),
-        foobar_downmix: mem.num("downmix", 0) == 1,
-        folder: (mem.num("dest", 0) == 0).then(|| PathBuf::from(mem.get("folder").unwrap_or_else(|| home().join("Music/Converted").to_string_lossy().into_owned()))),
-        pattern: mem.get("pattern").unwrap_or_else(|| convert::DEFAULT_PATTERN.into()),
-        overwrite: mem.num("overwrite", 0) == 1,
-    }
-}
-
-/// Convert > [last used]: run again with the last settings, no questions.
-pub fn convert_last(ui: &Rc<Ui>) {
-    let tracks: Vec<Track> = ui.selected().iter().map(|t| (**t).clone()).collect();
-    if tracks.is_empty() {
-        return message(ui, "Select the tracks to convert first.");
-    }
-    if Remember(ui, "convert").get("codec").is_none() {
-        return convert(ui, false);
-    }
-    run_conversion(ui, tracks, remembered(ui));
-}
-
-/// Converter setup, or with `quick` the short form: output format and destination only, the
-/// audio otherwise left as it is.
-pub fn convert(ui: &Rc<Ui>, quick: bool) {
+/// The converter dialog.
+pub fn convert(ui: &Rc<Ui>) {
     let tracks: Vec<Track> = ui.selected().iter().map(|t| (**t).clone()).collect();
     if tracks.is_empty() {
         return message(ui, "Select the tracks to convert first.");
     }
     let mem = Remember(ui, "convert");
     let what = format!("{} track{}", tracks.len(), if tracks.len() == 1 { "" } else { "s" });
-    let win = window(ui, &if quick { format!("Quick convert {what}") } else { format!("Convert {what}") }, 620);
+    let win = window(ui, &format!("Convert {what}"), 760);
+    win.set_resizable(true);
+    // Opens at the size it was last left at.
+    win.set_default_size(mem.num("width", 760) as i32, mem.num("height", 680) as i32);
+    {
+        let ui = ui.clone();
+        win.connect_close_request(move |w| {
+            let mem = Remember(&ui, "convert");
+            if w.width() > 0 && w.height() > 0 && !w.is_maximized() {
+                mem.set("width", w.width());
+                mem.set("height", w.height());
+            }
+            glib::Propagation::Proceed
+        });
+    }
     let g = grid();
 
     let codec_names: Vec<&str> = convert::CODECS.iter().map(|c| c.1).collect();
@@ -181,10 +163,10 @@ pub fn convert(ui: &Rc<Ui>, quick: bool) {
     let choose = gtk::Button::with_label("Choose…");
     let pattern = gtk::Entry::new();
     pattern.set_text(&mem.get("pattern").unwrap_or_else(|| convert::DEFAULT_PATTERN.into()));
-    let preview = label("");
-    preview.add_css_class("dim-label");
-    preview.set_ellipsize(gtk::pango::EllipsizeMode::Start);
-    preview.set_selectable(true);
+    // Every output file, one per line, in a list that grows with the window.
+    let preview = gtk::TextView::builder().editable(false).cursor_visible(false).monospace(true).wrap_mode(gtk::WrapMode::None).build();
+    preview.buffer().set_text("Reading tags…");
+    let preview_scroll = gtk::ScrolledWindow::builder().child(&preview).vexpand(true).hexpand(true).min_content_height(160).build();
     let exists = gtk::DropDown::from_strings(&["Skip existing files", "Overwrite existing files"]);
     exists.set_selected(mem.num("overwrite", 0));
 
@@ -194,18 +176,7 @@ pub fn convert(ui: &Rc<Ui>, quick: bool) {
     row(&g, 3, "Sample rate", &rate);
     row(&g, 4, "Channels", &layout);
     row(&g, 5, "Downmix", &downmix);
-    if quick {
-        // Quick convert keeps the audio as it is, apart from what the format needs.
-        for (w, r) in [(bits.upcast_ref::<gtk::Widget>(), 2), (rate.upcast_ref(), 3), (layout.upcast_ref(), 4), (downmix.upcast_ref(), 5)] {
-            w.set_visible(false);
-            if let Some(l) = g.child_at(0, r) {
-                l.set_visible(false);
-            }
-        }
-        bits.set_selected(0);
-        rate.set_selected(0);
-        layout.set_selected(0);
-    }
+    let downmix_label = g.child_at(0, 5);
     g.attach(&gtk::Separator::new(gtk::Orientation::Horizontal), 0, 6, 3, 1);
     row(&g, 7, "Output path", &dest_kind);
     g.attach(&label("Folder"), 0, 8, 1, 1);
@@ -213,7 +184,8 @@ pub fn convert(ui: &Rc<Ui>, quick: bool) {
     g.attach(&folder, 1, 8, 1, 1);
     g.attach(&choose, 2, 8, 1, 1);
     row(&g, 9, "File name", &pattern);
-    g.attach(&preview, 1, 10, 2, 1);
+    g.attach(&label("Output files"), 0, 10, 1, 1);
+    g.attach(&preview_scroll, 1, 10, 2, 1);
     row(&g, 11, "If a file exists", &exists);
     let note = label("Changed audio is worked on in 64-bit float and dithered (TPDF) when the bit depth goes down. \
                       MP3 and AAC take 24-bit input; MP3 is limited to stereo at 48 kHz, AAC to 96 kHz.");
@@ -224,8 +196,8 @@ pub fn convert(ui: &Rc<Ui>, quick: bool) {
     g.attach(&bbox, 0, 13, 3, 1);
     win.set_child(Some(&g));
 
-    let first = tracks[0].clone();
-    let first_fields = Rc::new(tags::fields(&first));
+    // Tags of every track, read in the background (they can be many, on the NAS).
+    let all_fields: Rc<RefCell<Option<Vec<Fields>>>> = Rc::default();
     let settings = {
         let (codec, quality, bits, rate, layout, downmix, dest_kind, folder, pattern, exists) =
             (codec.clone(), quality.clone(), bits.clone(), rate.clone(), layout.clone(), downmix.clone(), dest_kind.clone(), folder.clone(), pattern.clone(), exists.clone());
@@ -242,15 +214,49 @@ pub fn convert(ui: &Rc<Ui>, quick: bool) {
         })
     };
     let refresh = {
-        let (settings, preview, folder, choose, bits, first, ff) = (settings.clone(), preview.clone(), folder.clone(), choose.clone(), bits.clone(), first.clone(), first_fields.clone());
+        let (settings, preview, folder, choose, bits, tracks, ff) = (settings.clone(), preview.clone(), folder.clone(), choose.clone(), bits.clone(), tracks.clone(), all_fields.clone());
+        let (downmix, downmix_label) = (downmix.clone(), downmix_label.clone());
         Rc::new(move || {
             let s = settings();
+            // The downmix choice matters whenever some track loses channels: a smaller
+            // layout picked, or MP3 (stereo at most) given a surround track.
+            let target = match (s.layout, s.codec) {
+                (Some(i), Codec::Mp3) => convert::LAYOUTS[i].1.len().min(2),
+                (Some(i), _) => convert::LAYOUTS[i].1.len(),
+                (None, Codec::Mp3) => 2,
+                (None, _) => usize::MAX,
+            };
+            let folds = tracks.iter().any(|t| t.channels as usize > target);
+            downmix.set_visible(folds);
+            if let Some(l) = &downmix_label {
+                l.set_visible(folds);
+            }
             folder.set_sensitive(s.folder.is_some());
             choose.set_sensitive(s.folder.is_some());
             bits.set_sensitive(!s.codec.lossy());
-            preview.set_text(&convert::output_path(&first, &ff, &s).to_string_lossy());
+            if let Some(fields) = ff.borrow().as_ref() {
+                let text: Vec<String> = tracks.iter().zip(fields).map(|(t, f)| convert::output_path(t, f, &s).to_string_lossy().into_owned()).collect();
+                preview.buffer().set_text(&text.join("\n"));
+            }
         })
     };
+    {
+        let (tx, rx) = channel();
+        let list = tracks.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(list.iter().map(tags::fields).collect::<Vec<_>>());
+        });
+        let (ff, r) = (all_fields.clone(), refresh.clone());
+        glib::timeout_add_local(Duration::from_millis(50), move || match rx.try_recv() {
+            Ok(f) => {
+                *ff.borrow_mut() = Some(f);
+                r();
+                glib::ControlFlow::Break
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
+            Err(_) => glib::ControlFlow::Break,
+        });
+    }
     {
         let (r, sq) = (refresh.clone(), set_qualities);
         codec.connect_selected_notify(move |d| {
@@ -258,7 +264,7 @@ pub fn convert(ui: &Rc<Ui>, quick: bool) {
             r();
         });
     }
-    for d in [&dest_kind] {
+    for d in [&dest_kind, &layout] {
         let r = refresh.clone();
         d.connect_selected_notify(move |_| r());
     }
@@ -287,12 +293,10 @@ pub fn convert(ui: &Rc<Ui>, quick: bool) {
             let mem = Remember(&ui, "convert");
             mem.set("codec", codec.selected());
             mem.set(&format!("qual{}", codec.selected()), quality.selected());
-            if !quick {
-                mem.set("bits", bits.selected());
-                mem.set("rate", rate.selected());
-                mem.set("layout", layout.selected());
-                mem.set("downmix", downmix.selected());
-            }
+            mem.set("bits", bits.selected());
+            mem.set("rate", rate.selected());
+            mem.set("layout", layout.selected());
+            mem.set("downmix", downmix.selected());
             mem.set("dest", dest_kind.selected());
             mem.set("folder", folder.text());
             mem.set("pattern", pattern.text());
@@ -454,7 +458,8 @@ pub fn properties(ui: &Rc<Ui>) {
         }
     }
     let title = if tracks.len() == 1 { tracks[0].display_title() } else { format!("{} items", tracks.len()) };
-    let win = window(ui, &format!("Properties - {title}"), 640);
+    let read_only = ui.read_only.get();
+    let win = window(ui, &format!("Properties - {title}{}", if read_only { " (read only)" } else { "" }), 640);
     win.set_default_height(600);
     let notebook = gtk::Notebook::new();
 
@@ -481,6 +486,7 @@ pub fn properties(ui: &Rc<Ui>) {
             } else {
                 entry.set_placeholder_text(Some(MULTIPLE));
             }
+            entry.set_editable(!read_only);
             let edited = Rc::new(Cell::new(false));
             let e2 = edited.clone();
             entry.connect_changed(move |_| e2.set(true));
@@ -503,7 +509,9 @@ pub fn properties(ui: &Rc<Ui>) {
     let add = gtk::Button::with_label("Add field");
     add_bar.append(&new_name);
     add_bar.append(&add);
-    meta.append(&add_bar);
+    if !read_only {
+        meta.append(&add_bar);
+    }
     {
         let (add_row, entries, new_name) = (add_row.clone(), entries.clone(), new_name.clone());
         add.connect_clicked(move |_| {
@@ -564,6 +572,11 @@ pub fn properties(ui: &Rc<Ui>) {
     status.set_margin_start(14);
     root.append(&status);
     let (bbox, cancel, ok) = buttons("OK");
+    if read_only {
+        // Playlist mode is read only: look, don't touch.
+        ok.set_visible(false);
+        cancel.set_label("Close");
+    }
     bbox.set_margin_end(14);
     bbox.set_margin_bottom(14);
     root.append(&bbox);

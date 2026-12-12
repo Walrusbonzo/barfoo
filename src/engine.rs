@@ -19,10 +19,91 @@ pub enum Cmd {
     Seek(f64),
     Next,
     Prev,
-    /// Switch between HDMI (false) and the DLNA renderer (true). Stops playback.
-    Output(bool),
+    /// Switch output. Stops playback.
+    Output(Out),
     /// Play the queue in random order (each track once) instead of top to bottom.
     Shuffle(bool),
+    /// ReplayGain on playback (System output only). Takes effect at once.
+    ReplayGain(Gain),
+    /// Stop now, dropping buffered audio (and stopping the renderer), then answer.
+    Quit(Sender<()>),
+}
+
+/// ReplayGain playback mode, as foobar2000's "source mode".
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Gain {
+    Off,
+    Track,
+    Album,
+    /// Album gain playing in order, track gain on shuffle.
+    Auto,
+}
+
+impl Gain {
+    pub const ALL: [Gain; 4] = [Gain::Off, Gain::Track, Gain::Album, Gain::Auto];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Gain::Off => "off",
+            Gain::Track => "track",
+            Gain::Album => "album",
+            Gain::Auto => "auto",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Gain::Off => "ReplayGain off",
+            Gain::Track => "ReplayGain: track",
+            Gain::Album => "ReplayGain: album",
+            Gain::Auto => "ReplayGain: by order",
+        }
+    }
+
+    pub fn from_key(k: &str) -> Option<Gain> {
+        Gain::ALL.into_iter().find(|g| g.key() == k)
+    }
+}
+
+/// Where the audio goes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Out {
+    /// Exclusive, bit-perfect ALSA HDMI device (with bitstream passthrough).
+    Hdmi,
+    /// The desktop's sound server: PipeWire converts rate, channels and format for the sink.
+    PipeWire,
+    /// The network renderer.
+    Dlna,
+}
+
+impl Out {
+    /// In the order the drop-down shows them.
+    pub const ALL: [Out; 3] = [Out::PipeWire, Out::Hdmi, Out::Dlna];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Out::Hdmi => "hdmi",
+            Out::PipeWire => "pipewire",
+            Out::Dlna => "dlna",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Out::Hdmi => "HDMI (bit-perfect)",
+            Out::PipeWire => "System (PipeWire)",
+            Out::Dlna => "DLNA amp",
+        }
+    }
+
+    pub fn from_key(k: &str) -> Option<Out> {
+        Out::ALL.into_iter().find(|o| o.key() == k)
+    }
+
+    /// The output asked for with BARFOO_OUTPUT, if any.
+    pub fn from_env() -> Option<Out> {
+        std::env::var("BARFOO_OUTPUT").ok().and_then(|v| Out::from_key(&v))
+    }
 }
 
 pub enum Event {
@@ -52,9 +133,13 @@ impl Player {
             .name("playback".into())
             .spawn(move || {
                 let sink = crate::output::passthrough_codecs(&device);
-                let dlna = std::env::var("BARFOO_OUTPUT").is_ok_and(|v| v == "dlna");
-                Engine { rx, etx, queue: q, device, buffer_ms, cur: None, sink, out: None, paused: false, dlna, link: None, remote: None, shuffle: false, order: Vec::new() }
-                    .run()
+                let mut e = Engine {
+                    rx, etx, queue: q, hdmi: (device.clone(), sink.clone()), device, buffer_ms, cur: None, sink, out: None,
+                    paused: false, dlna: false, link: None, remote: None, shuffle: false, order: Vec::new(),
+                    pipewire: false, gain_mode: Gain::Off, gain: 1.0, gain_info: String::new(),
+                };
+                e.select(Out::from_env().unwrap_or(Out::PipeWire));
+                e.run()
             })
             .expect("spawn playback thread");
         Player { tx, events, queue }
@@ -63,13 +148,24 @@ impl Player {
     pub fn send(&self, cmd: Cmd) {
         let _ = self.tx.send(cmd);
     }
+
+    /// Silence the output straight away, waiting briefly for it to happen.
+    pub fn quit(&self) {
+        let (tx, rx) = channel();
+        if self.tx.send(Cmd::Quit(tx)).is_ok() {
+            let _ = rx.recv_timeout(Duration::from_millis(1500));
+        }
+    }
 }
 
 struct Engine {
     rx: Receiver<Cmd>,
     etx: Sender<Event>,
     queue: Queue,
+    /// The ALSA device in use: the HDMI device, or PipeWire's.
     device: String,
+    /// The HDMI device and the bitstreams it accepts, kept while another output is chosen.
+    hdmi: (String, Vec<String>),
     buffer_ms: u32,
     cur: Option<(usize, Stream)>,
     /// Compressed formats the sink accepts as a bitstream.
@@ -83,6 +179,12 @@ struct Engine {
     shuffle: bool,
     /// Random playing order (queue indices) while shuffle is on; rebuilt when stale.
     order: Vec<usize>,
+    /// The System (PipeWire) output is chosen: the only one ReplayGain applies to.
+    pipewire: bool,
+    gain_mode: Gain,
+    /// Linear factor for the current track (1.0: untouched), and how it was chosen.
+    gain: f64,
+    gain_info: String,
 }
 
 /// What the renderer is playing on our behalf.
@@ -306,8 +408,64 @@ impl Engine {
                     }
                 }
             }
-            Cmd::Output(_) | Cmd::Shuffle(_) => {}
+            Cmd::Output(_) | Cmd::Shuffle(_) | Cmd::ReplayGain(_) | Cmd::Quit(_) => {}
         }
+    }
+
+    fn select(&mut self, o: Out) {
+        // Let go of the device so the next track opens the new one.
+        self.out = None;
+        self.dlna = o == Out::Dlna;
+        self.pipewire = o == Out::PipeWire;
+        match o {
+            Out::PipeWire => {
+                self.device = crate::config::PIPEWIRE_DEVICE.to_string();
+                // PipeWire takes PCM only: compressed formats are decoded.
+                self.sink = Vec::new();
+            }
+            _ => (self.device, self.sink) = self.hdmi.clone(),
+        }
+    }
+
+    /// The format the device is opened with. PipeWire always gets 32-bit samples, so a
+    /// gain can be applied (or changed mid-track) without losing precision or reopening.
+    fn device_fmt(&self, f: &crate::decode::PcmFormat) -> crate::decode::PcmFormat {
+        let mut f = f.clone();
+        if self.pipewire && !f.spdif {
+            f.bits = 32;
+        }
+        f
+    }
+
+    /// The ReplayGain factor for a track: its track or album gain, lowered if needed so the
+    /// peak doesn't clip. Tracks without ReplayGain tags play as they are.
+    fn replaygain(&self, t: &Track) -> (f64, String) {
+        if !self.pipewire || self.gain_mode == Gain::Off || t.subtrack != 0 || t.path.to_lowercase().ends_with(".cue") {
+            return (1.0, String::new());
+        }
+        let Ok(tags) = crate::tags::read(&t.path) else { return (1.0, String::new()) };
+        let num = |k: &str| tags.get(k).and_then(|v| v.trim().trim_end_matches("dB").trim().parse::<f64>().ok());
+        let album = match self.gain_mode {
+            Gain::Album => true,
+            Gain::Auto => !self.shuffle,
+            _ => false,
+        };
+        let (g, p, which) = match (album, num("replaygain_album_gain")) {
+            (true, Some(g)) => (g, num("replaygain_album_peak"), "album"),
+            _ => match num("replaygain_track_gain") {
+                Some(g) => (g, num("replaygain_track_peak"), "track"),
+                None => return (1.0, "no ReplayGain info".into()),
+            },
+        };
+        let mut factor = 10f64.powf(g / 20.0);
+        let mut note = format!("{which} gain {g:+.2} dB");
+        if let Some(p) = p.filter(|p| *p > 0.0) {
+            if factor * p > 1.0 {
+                factor = 1.0 / p;
+                note.push_str(&format!(", held to {:+.2} dB by the peak", 20.0 * factor.log10()));
+            }
+        }
+        (factor, note)
     }
 
     fn emit(&self, e: Event) {
@@ -341,7 +499,8 @@ impl Engine {
                     continue;
                 }
             };
-            let reuse = self.out.as_ref().is_some_and(|o| o.fmt == *dec.fmt());
+            let want = self.device_fmt(dec.fmt());
+            let reuse = self.out.as_ref().is_some_and(|o| o.fmt == want);
             if reuse {
                 if discard {
                     self.out.as_mut().unwrap().flush();
@@ -354,7 +513,7 @@ impl Engine {
                         o.drain();
                     }
                 }
-                match AlsaOut::open(&self.device, dec.fmt(), self.buffer_ms) {
+                match AlsaOut::open(&self.device, &want, self.buffer_ms) {
                     Ok(o) => self.out = Some(o),
                     Err(e) => {
                         self.emit(Event::Error(format!("{e:#}")));
@@ -376,6 +535,8 @@ impl Engine {
                     o.sample_format
                 )
             };
+            (self.gain, self.gain_info) = self.replaygain(&track);
+            let info = if self.gain_info.is_empty() { info } else { format!("{info} | ReplayGain: {}", self.gain_info) };
             self.cur = Some((idx, dec));
             self.paused = false;
             self.emit(Event::TrackStarted(idx, info));
@@ -384,15 +545,38 @@ impl Engine {
     }
 
     fn handle(&mut self, cmd: Cmd) {
-        if let Cmd::Output(dlna) = cmd {
+        if let Cmd::Quit(done) = cmd {
+            if self.remote.is_some() {
+                self.remote_stop();
+            } else {
+                // Drop what is queued in the device rather than letting it play out.
+                self.stop(true);
+            }
+            self.out = None;
+            let _ = done.send(());
+            return;
+        }
+        if let Cmd::Output(o) = cmd {
             if self.remote.is_some() {
                 self.remote_stop();
             } else if self.cur.is_some() {
                 self.stop(true);
             }
-            self.dlna = dlna;
-            let name = if dlna { format!("DLNA {}", crate::config::DLNA_RENDERER) } else { format!("HDMI {}", self.device) };
+            self.select(o);
+            let name = match o {
+                Out::Dlna => format!("DLNA {}", crate::config::DLNA_RENDERER),
+                Out::PipeWire => "PipeWire (system output)".to_string(),
+                Out::Hdmi => format!("HDMI {}", self.device),
+            };
             return self.emit(Event::Output(name));
+        }
+        if let Cmd::ReplayGain(g) = cmd {
+            self.gain_mode = g;
+            let track = self.cur.as_ref().and_then(|(i, _)| self.queue.lock().unwrap().get(*i).cloned());
+            if let Some(t) = track {
+                (self.gain, self.gain_info) = self.replaygain(&t);
+            }
+            return;
         }
         if let Cmd::Shuffle(on) = cmd {
             self.shuffle = on;
@@ -407,7 +591,7 @@ impl Engine {
             return self.remote_handle(cmd);
         }
         match cmd {
-            Cmd::Output(_) | Cmd::Shuffle(_) => {}
+            Cmd::Output(_) | Cmd::Shuffle(_) | Cmd::ReplayGain(_) | Cmd::Quit(_) => {}
             Cmd::Play(i) => {
                 self.order.clear();
                 self.start(i, true)
@@ -483,7 +667,13 @@ impl Engine {
             let (idx, dec) = self.cur.as_mut().unwrap();
             let idx = *idx;
             match dec.next() {
-                Ok(Some(chunk)) => {
+                Ok(Some(mut chunk)) => {
+                    if self.gain != 1.0 {
+                        let g = self.gain;
+                        for v in chunk.data.iter_mut() {
+                            *v = (*v as f64 * g).round().clamp(i32::MIN as f64, i32::MAX as f64) as i32;
+                        }
+                    }
                     let out = self.out.as_mut().unwrap();
                     let frames = chunk.data.len() / out.fmt.channels as usize;
                     if let Err(e) = out.write(&chunk.data) {

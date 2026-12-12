@@ -173,9 +173,20 @@ fun PlayerScreen(remote: Remote, browse: () -> Unit) {
                 label = { Text("Shuffle") },
             )
             Spacer(Modifier.width(8.dp))
+            // Tapping steps through the player's outputs.
             AssistChip(
-                onClick = { val dlna = status?.output != "dlna"; remote.act { it.output(dlna) } },
-                label = { Text(if (status?.output == "dlna") "DLNA amp" else "HDMI") },
+                onClick = {
+                    val order = listOf("pipewire", "hdmi", "dlna")
+                    val next = order[(order.indexOf(status?.output ?: "pipewire") + 1) % order.size]
+                    remote.act { it.output(next) }
+                },
+                label = {
+                    Text(when (status?.output) {
+                        "dlna" -> "DLNA amp"
+                        "pipewire" -> "System"
+                        else -> "HDMI"
+                    })
+                },
             )
             Box {
                 TextButton(onClick = { menu = true }) { Text("⋮", style = MaterialTheme.typography.titleLarge) }

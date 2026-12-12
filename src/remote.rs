@@ -3,7 +3,7 @@
 //! answered by whoever owns the player (the window, or `Headless` when there is none).
 
 use crate::db::Db;
-use crate::engine::{Cmd, Event, Player};
+use crate::engine::{Cmd, Event, Out, Player};
 use crate::track::Track;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -31,7 +31,7 @@ pub enum Call {
     Next,
     Prev,
     Seek(f64),
-    Output(bool),
+    Output(Out),
     Shuffle(bool),
 }
 
@@ -62,7 +62,7 @@ pub struct Snapshot<'a> {
     pub position: f64,
     pub paused: bool,
     pub info: &'a str,
-    pub dlna: bool,
+    pub output: Out,
     pub shuffle: bool,
     /// Changes whenever a playlist or the list of playlists changes.
     pub rev: u64,
@@ -80,7 +80,7 @@ pub fn state_json(s: &Snapshot) -> Value {
         "playlist": s.playing.map(|p| p.0), "index": s.playing.map(|p| p.1),
         "track": s.track.map(track_json), "position": s.position,
         "duration": s.track.map(|t| t.duration).unwrap_or(0.0), "info": s.info,
-        "output": if s.dlna { "dlna" } else { "hdmi" }, "shuffle": s.shuffle, "rev": s.rev,
+        "output": s.output.key(), "shuffle": s.shuffle, "rev": s.rev,
         "error": s.error,
     })
 }
@@ -187,7 +187,13 @@ fn route(method: &str, path: &str, body: &Value, tx: &Sender<Request>) -> Reply 
         ("POST", ["api", "next"]) => Call::Next,
         ("POST", ["api", "prev"]) => Call::Prev,
         ("POST", ["api", "seek"]) => Call::Seek(body["position"].as_f64().ok_or("position is required")?),
-        ("POST", ["api", "output"]) => Call::Output(body["dlna"].as_bool().ok_or("dlna is required")?),
+        // {"output": "hdmi" | "pipewire" | "dlna"}; the older {"dlna": bool} still works.
+        ("POST", ["api", "output"]) => Call::Output(match (body["output"].as_str(), body["dlna"].as_bool()) {
+            (Some(k), _) => Out::from_key(k).ok_or("output must be hdmi, pipewire or dlna")?,
+            (None, Some(true)) => Out::Dlna,
+            (None, Some(false)) => Out::Hdmi,
+            _ => return Err("output is required".into()),
+        }),
         ("POST", ["api", "shuffle"]) => Call::Shuffle(body["on"].as_bool().ok_or("on is required")?),
         ("POST", ["api", "browse"]) => return browse(body["path"].as_str().unwrap_or("")),
         _ => return Err(format!("no such call: {method} {path}")),
@@ -248,7 +254,7 @@ struct Headless {
     position: f64,
     paused: bool,
     info: String,
-    dlna: bool,
+    output: Out,
     shuffle: bool,
     rev: u64,
     error: String,
@@ -261,11 +267,12 @@ pub fn run_headless() -> anyhow::Result<()> {
         db.create_playlist("Default")?;
     }
     let (scan_tx, scan_rx) = channel();
-    let dlna = !std::env::var("BARFOO_OUTPUT").is_ok_and(|v| v == "hdmi");
+    // Without a window the amp is the usual target; BARFOO_OUTPUT picks another.
+    let output = Out::from_env().unwrap_or(Out::Dlna);
     let player = Player::new(crate::config::device(), crate::config::BUFFER_MS);
-    player.send(Cmd::Output(dlna));
+    player.send(Cmd::Output(output));
     let mut h = Headless {
-        db, player, loaded: 0, index: None, position: 0.0, paused: false, info: String::new(), dlna,
+        db, player, loaded: 0, index: None, position: 0.0, paused: false, info: String::new(), output,
         shuffle: false, rev: 1, error: String::new(), scan_tx,
     };
     let calls = start();
@@ -324,7 +331,7 @@ impl Headless {
                     position: self.position,
                     paused: self.paused,
                     info: &self.info,
-                    dlna: self.dlna,
+                    output: self.output,
                     shuffle: self.shuffle,
                     rev: self.rev,
                     error: &self.error,
@@ -379,9 +386,9 @@ impl Headless {
             Call::Next => return { self.player.send(Cmd::Next); ok },
             Call::Prev => return { self.player.send(Cmd::Prev); ok },
             Call::Seek(p) => return { self.player.send(Cmd::Seek(p)); ok },
-            Call::Output(dlna) => {
-                self.dlna = dlna;
-                self.player.send(Cmd::Output(dlna));
+            Call::Output(o) => {
+                self.output = o;
+                self.player.send(Cmd::Output(o));
                 return ok;
             }
             Call::Shuffle(on) => {

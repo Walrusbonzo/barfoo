@@ -39,6 +39,10 @@ pub const DSD_GAIN_DB: f64 = 0.0;
 /// same programme, add the multichannel tracks rather than the stereo ones.
 pub const PREFER_MULTICHANNEL: bool = true;
 
+/// ALSA device for the System output: PipeWire's ALSA plugin, which hands the stream to
+/// PipeWire to convert for whatever the desktop's sink is.
+pub const PIPEWIRE_DEVICE: &str = "pipewire";
+
 /// Port of the remote-control API used by the companion app (advertised over mDNS).
 pub const REMOTE_PORT: u16 = 8974;
 

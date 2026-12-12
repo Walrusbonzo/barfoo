@@ -103,7 +103,7 @@ class Api(private val player: Player) {
     fun next() = post("next")
     fun prev() = post("prev")
     fun seek(position: Double) = post("seek", "position" to position)
-    fun output(dlna: Boolean) = post("output", "dlna" to dlna)
+    fun output(name: String) = post("output", "output" to name)
     fun shuffle(on: Boolean) = post("shuffle", "on" to on)
     fun create(name: String) = post("playlists", "name" to name)
     fun rename(playlist: Long, name: String) = post("playlists/$playlist/rename", "name" to name)

@@ -200,6 +200,13 @@ fn source_layout(chmap: &[i32]) -> Vec<i32> {
 /// that receive several channels are scaled so they cannot clip, and surround outputs that
 /// merge side and back channels (7.1 to 5.1) add them at -3 dB each.
 pub fn matrix(input: &[i32], output: &[i32]) -> Vec<Vec<f64>> {
+    fold(input, output, false)
+}
+
+/// The same folding as `matrix`, but with `foobar` in foobar2000's manner: nothing is scaled
+/// down to prevent clipping and a missing LFE is mixed into the fronts at full level. Used for
+/// targets foobar2000's own stereo/mono table doesn't cover (5.1 or 7.1 to 4.0, 7.1 to 5.1).
+pub fn fold(input: &[i32], output: &[i32], foobar: bool) -> Vec<Vec<f64>> {
     const H: f64 = std::f64::consts::FRAC_1_SQRT_2;
     let has = |id: i32| output.contains(&id);
     let mut m = vec![vec![0.0; input.len()]; output.len()];
@@ -226,6 +233,11 @@ pub fn matrix(input: &[i32], output: &[i32]) -> Vec<Vec<f64>> {
         let left = matches!(id, 0 | 4 | 6 | 9);
         let pair = |l: i32, r: i32| if left { l } else { r };
         match id {
+            3 if foobar && has(0) => {
+                put(&mut m, 0, i, 1.0);
+                put(&mut m, 1, i, 1.0);
+            }
+            3 if foobar && has(2) => put(&mut m, 2, i, 1.0),
             3 => {} // LFE
             2 | 8 if has(0) => {
                 // Centre or back centre into the front pair (or the back pair for back centre).
@@ -259,7 +271,7 @@ pub fn matrix(input: &[i32], output: &[i32]) -> Vec<Vec<f64>> {
         let count = row.iter().filter(|w| **w != 0.0).count();
         if count > 1 && matches!(output[o], 4 | 5 | 9 | 10) && row.iter().all(|w| *w == 0.0 || *w == 1.0) {
             row.iter_mut().for_each(|w| *w *= H);
-        } else if sum > 1.0 {
+        } else if sum > 1.0 && !foobar {
             row.iter_mut().for_each(|w| *w /= sum);
         }
     }
@@ -516,7 +528,11 @@ fn convert(t: &Track, s: &Settings, cancel: &AtomicBool, progress: &dyn Fn(f64))
     dec.set_range(t.start, t.end)?;
     let fmt = dec.fmt.clone();
     let p = plan(&fmt, s);
-    let mix = if s.foobar_downmix && p.layout.len() <= 2 { foobar_matrix(&fmt.chmap, &p.layout).unwrap_or_else(|| matrix(&fmt.chmap, &p.layout)) } else { matrix(&fmt.chmap, &p.layout) };
+    let mix = match s.foobar_downmix {
+        // foobar2000's own table where it has one (stereo, mono), its manner elsewhere.
+        true => foobar_matrix(&fmt.chmap, &p.layout).unwrap_or_else(|| fold(&fmt.chmap, &p.layout, true)),
+        false => matrix(&fmt.chmap, &p.layout),
+    };
     let perm = as_permutation(&mix);
     let mut swr = if p.rate != fmt.rate { Some(Swr::new(p.layout.len(), fmt.rate, p.rate)?) } else { None };
     let float = perm.is_none() || swr.is_some() || p.bits < fmt.bits;
@@ -654,6 +670,15 @@ mod tests {
         let f = foobar_matrix(LAYOUTS[3].1, LAYOUTS[1].1).unwrap();
         assert_eq!(f[0], vec![1.0, 0.0, h, 1.0, h, 0.0]);
         assert!(foobar_matrix(LAYOUTS[1].1, LAYOUTS[1].1).is_none());
+        // 5.1 to 4.0: normalised, centre at -3 dB and LFE dropped; foobar2000 manner sums
+        // centre and LFE into the fronts unscaled.
+        let m = matrix(LAYOUTS[3].1, LAYOUTS[2].1);
+        assert!((m[0][0] - 1.0 / (1.0 + h)).abs() < 1e-12 && m[0][3] == 0.0 && m[2][4] == 1.0);
+        let f = fold(LAYOUTS[3].1, LAYOUTS[2].1, true);
+        assert_eq!(f[0], vec![1.0, 0.0, h, 1.0, 0.0, 0.0]);
+        // 7.1 to 4.0: sides and backs merge into the backs either way.
+        let f = fold(LAYOUTS[4].1, LAYOUTS[2].1, true);
+        assert_eq!((f[2][4], f[2][6]), (h, h));
         // Mono feeds both fronts at full level.
         assert_eq!(matrix(&[2], LAYOUTS[1].1), vec![vec![1.0], vec![1.0]]);
     }
