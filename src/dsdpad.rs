@@ -222,12 +222,43 @@ enum Frames {
     DffDst { file: File, index: Vec<(u64, u32)>, dst: crate::dst::DstDecoder },
 }
 
+/// Bytes per channel (on the area's timeline) a DSF of tracks `first`..=`last` covers: cut on
+/// whole 4096-byte blocks, so it needs no padding and the next track's DSF starts where this
+/// one ends. The area's last track is rounded up rather than down.
+fn sacd_span(area: &crate::sacd::Area, first: &crate::sacd::SacdTrack, last: &crate::sacd::SacdTrack) -> (u64, u64) {
+    let (start, end) = (first.start as u64 * FRAME as u64, (last.start + last.frames) as u64 * FRAME as u64);
+    let final_track = area.tracks.iter().all(|t| t.start <= last.start);
+    let from = start / BLOCK as u64 * BLOCK as u64;
+    let to = if final_track { end.div_ceil(BLOCK as u64) } else { end / BLOCK as u64 } * BLOCK as u64;
+    (from, to.max(from))
+}
+
+/// Where each SACD track from `first` to `last` starts in the DSF `open_span` makes of them,
+/// in seconds.
+pub fn span_offsets(path: &str, first: u32, last: u32) -> Result<Vec<(u32, f64)>> {
+    let disc = crate::sacd::open_disc(path)?;
+    let (area, track) = disc.locate(first)?;
+    let (origin, _) = sacd_span(area, track, track);
+    let mut out = Vec::new();
+    for sub in first..=last {
+        let (_, t) = disc.locate(sub)?;
+        let (from, _) = sacd_span(area, t, t);
+        out.push((sub, (from - origin) as f64 * 8.0 / area.dsd_rate as f64));
+    }
+    Ok(out)
+}
+
 pub struct DsfStream {
     src: Frames,
     /// Channels in the source, and in the DSF we emit (5 becomes 6 with a silent LFE).
     in_ch: usize,
     out_ch: usize,
-    frames: u64,
+    /// Where this DSF's audio starts on the source's timeline, and how long it is, in bytes
+    /// per channel. SACD tracks are cut on whole 4096-byte blocks of the area's timeline, so
+    /// the DSF needs no padding and consecutive tracks join without a gap. A track's edges move
+    /// by under one block (11.6 ms at DSD64); the area's last track is rounded up, not down.
+    first: u64,
+    total: u64,
     header: Vec<u8>,
     /// The most recently fetched source frame: DSD bytes interleaved by channel, MSB first.
     cached: Option<(u64, Vec<u8>)>,
@@ -237,8 +268,14 @@ impl DsfStream {
     /// Some when the track can be sent as native DSD: an SACD ISO track or a DST-compressed
     /// DFF, at DSD64, in stereo, 5.0 or 5.1.
     pub fn open(path: &str, subtrack: u32) -> Result<Option<Self>> {
+        Self::open_span(path, subtrack, subtrack)
+    }
+
+    /// Like `open`, but one DSF running from SACD track `subtrack` through track `last` of the
+    /// same area, for renderers that pause between DSD files.
+    pub fn open_span(path: &str, subtrack: u32, last: u32) -> Result<Option<Self>> {
         let lower = path.to_ascii_lowercase();
-        let (src, in_ch, frames) = if lower.ends_with(".iso") {
+        let (src, in_ch, first, total) = if lower.ends_with(".iso") {
             let Ok(disc) = crate::sacd::open_disc(path) else { return Ok(None) };
             let (area, track) = disc.locate(subtrack)?;
             if area.dsd_rate != 2_822_400 {
@@ -246,11 +283,12 @@ impl DsfStream {
             }
             let ch = area.channels as usize;
             let dst = area.dst.then(|| crate::dst::DstDecoder::new(ch, FRAME));
-            (Frames::Sacd { frames: crate::sacd::TrackFrames::new(path, area, track)?, dst }, ch, track.frames as u64)
+            let (from, to) = sacd_span(area, track, disc.locate(last).map(|l| l.1).unwrap_or(track));
+            (Frames::Sacd { frames: crate::sacd::TrackFrames::new(path, area, track)?, dst }, ch, from, to.saturating_sub(from))
         } else if lower.ends_with(".dff") {
             let Some((file, index, ch)) = dff_dst_index(path)? else { return Ok(None) };
             let frames = index.len() as u64;
-            (Frames::DffDst { file, index, dst: crate::dst::DstDecoder::new(ch, FRAME) }, ch, frames)
+            (Frames::DffDst { file, index, dst: crate::dst::DstDecoder::new(ch, FRAME) }, ch, 0, frames * FRAME as u64)
         } else {
             return Ok(None);
         };
@@ -259,19 +297,25 @@ impl DsfStream {
             3..=6 => 6,
             _ => return Ok(None),
         };
-        if frames == 0 {
+        if total == 0 {
             return Ok(None);
         }
-        let groups = (frames * FRAME as u64).div_ceil(BLOCK as u64);
-        let header = dsf_header(out_ch as u32, frames * FRAME as u64 * 8, groups * (out_ch * BLOCK) as u64);
-        Ok(Some(DsfStream { src, in_ch, out_ch, frames, header, cached: None }))
+        let groups = total.div_ceil(BLOCK as u64);
+        let header = dsf_header(out_ch as u32, total * 8, groups * (out_ch * BLOCK) as u64);
+        Ok(Some(DsfStream { src, in_ch, out_ch, first, total, header, cached: None }))
+    }
+
+    /// Channels in the source, and in the DSF (3 to 5 become 5.1, the missing ones silent).
+    pub fn channels(&self) -> (usize, usize) {
+        (self.in_ch, self.out_ch)
     }
 
     pub fn len(&self) -> u64 {
-        HEADER as u64 + (self.frames * FRAME as u64).div_ceil(BLOCK as u64) * (self.out_ch * BLOCK) as u64
+        HEADER as u64 + self.total.div_ceil(BLOCK as u64) * (self.out_ch * BLOCK) as u64
     }
 
-    /// Source frame `index` as plain DSD; silence if it cannot be read or unpacked.
+    /// Source frame `index` as plain DSD (an SACD area's timecode, or a DFF's frame number);
+    /// silence if it cannot be read or unpacked.
     fn fetch(&mut self, index: u64) -> Result<()> {
         if self.cached.as_ref().is_some_and(|c| c.0 == index) {
             return Ok(());
@@ -280,7 +324,7 @@ impl DsfStream {
         let mut dsd = vec![SILENCE; size];
         match &mut self.src {
             Frames::Sacd { frames, dst } => {
-                if let Some(f) = frames.frame(index as u32)? {
+                if let Some(f) = frames.frame_at(index as u32)? {
                     match dst {
                         Some(d) => {
                             if d.decode(&f.data, &mut dsd).is_err() {
@@ -312,13 +356,14 @@ impl DsfStream {
     /// One output group: `out_ch` blocks of 4096 bytes, LSB first.
     fn group(&mut self, g: u64, out: &mut [u8]) -> Result<()> {
         out.fill(SILENCE);
-        let total = self.frames * FRAME as u64;
+        let total = self.total;
         let in_ch = self.in_ch;
         let slot: &[usize] = if in_ch == 2 { &[0, 1] } else { slots(in_ch).unwrap_or(&[]) };
         let mut pos = g * BLOCK as u64;
         let end = (pos + BLOCK as u64).min(total);
         while pos < end {
-            let (frame, off) = (pos / FRAME as u64, (pos % FRAME as u64) as usize);
+            let src = self.first + pos;
+            let (frame, off) = (src / FRAME as u64, (src % FRAME as u64) as usize);
             self.fetch(frame)?;
             let dsd = &self.cached.as_ref().unwrap().1;
             let n = (FRAME - off).min((end - pos) as usize);

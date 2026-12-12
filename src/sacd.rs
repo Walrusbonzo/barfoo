@@ -349,14 +349,15 @@ impl TrackFrames {
         })
     }
 
-    /// Frame `index` of the track (None past the end of the disc area).
-    pub fn frame(&mut self, index: u32) -> Result<Option<Frame>> {
-        let want = self.track.start + index;
+    /// The frame at area time `want` (1/75 s units): this track's, or one just before or after
+    /// it (None where the area has none).
+    pub fn frame_at(&mut self, want: u32) -> Result<Option<Frame>> {
         if self.upcoming != Some(want) {
             // Land a little before the frame by sector estimate, backing off if that overshoots.
-            let guess = self.track.start_lsn as u64
-                + index as u64 * self.track.length_lsn as u64 / self.track.frames.max(1) as u64;
-            let mut est = (guess as u32).saturating_sub(32).max(self.first_lsn);
+            let index = want as i64 - self.track.start as i64;
+            let guess = self.track.start_lsn as i64
+                + index * self.track.length_lsn as i64 / self.track.frames.max(1) as i64;
+            let mut est = (guess.max(0) as u32).saturating_sub(32).max(self.first_lsn);
             loop {
                 self.reader.jump(est);
                 let Some(mut f) = self.reader.next()? else { return Ok(None) };

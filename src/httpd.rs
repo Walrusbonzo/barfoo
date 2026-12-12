@@ -5,6 +5,7 @@
 use crate::decode::Decoder;
 use crate::track::Track;
 use anyhow::Result;
+use ffmpeg_next as ff;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
@@ -51,7 +52,9 @@ pub struct Published {
     pub mime: &'static str,
     pub features: &'static str,
     /// How the track reaches the renderer, for the status line.
-    pub how: &'static str,
+    pub how: String,
+    /// The DSF runs on past this track (to the `last` given to `publish_span`).
+    pub spans: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -60,8 +63,9 @@ enum Delivery {
     Original(&'static str),
     /// 5.0 DSD64 presented as 5.1 DSF with a silent LFE (still native DSD).
     Dsd51,
-    /// SACD ISO track or DST-compressed DFF, sent as native DSD in a DSF built on the fly.
-    Dsf,
+    /// SACD ISO track or DST-compressed DFF, sent as native DSD in a DSF built on the fly;
+    /// for an SACD, running on to track `last` of the same area.
+    Dsf { last: u32 },
     /// Decoded and streamed as WAV.
     Wav,
 }
@@ -94,6 +98,12 @@ impl Server {
 
     /// Make a track fetchable. Only published tracks can be requested; nothing else on disk.
     pub fn publish(&self, track: &Arc<Track>) -> Published {
+        self.publish_span(track, track.subtrack)
+    }
+
+    /// Like `publish`, but an SACD track sent as native DSD runs on through track `last` of the
+    /// same area in one DSF (the renderer pauses between DSD files; one file plays seamlessly).
+    pub fn publish_span(&self, track: &Arc<Track>, last: u32) -> Published {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let mut delivery = native_mime(track).map(Delivery::Original).unwrap_or(Delivery::Wav);
         let ext = track.path.rsplit('.').next().unwrap_or("bin").to_ascii_lowercase();
@@ -115,11 +125,13 @@ impl Server {
             delivery = Delivery::Dsd51;
         }
         // SACD ISO tracks and DST-compressed DFF files: unpacked to plain DSD, not to PCM.
+        let mut dsf_channels = None;
         if (ext == "iso" || (ext == "dff" && track.codec == "dst"))
             && crate::config::DLNA_NATIVE_DSD
-            && crate::dsdpad::DsfStream::open(&track.path, track.subtrack).is_ok_and(|d| d.is_some())
+            && crate::dsdpad::DsfStream::open(&track.path, track.subtrack).ok().flatten().inspect(|d| dsf_channels = Some(d.channels())).is_some()
         {
-            delivery = Delivery::Dsf;
+            let last = if ext == "iso" && last > track.subtrack { last } else { track.subtrack };
+            delivery = Delivery::Dsf { last };
         }
         let mut items = self.items.lock().unwrap();
         items.retain(|k, _| *k + 32 > id);
@@ -127,11 +139,92 @@ impl Server {
         let (path, mime, how) = match delivery {
             Delivery::Original(mime) => (format!("/t/{id}.{ext}"), mime, "original file"),
             Delivery::Dsd51 => (format!("/t/{id}.dsf"), "audio/dsd", "native DSD, padded to 5.1"),
-            Delivery::Dsf => (format!("/t/{id}.dsf"), "audio/dsd", "native DSD"),
+            Delivery::Dsf { .. } => (format!("/t/{id}.dsf"), "audio/dsd", "native DSD"),
             Delivery::Wav => (format!("/t/{id}.wav"), "audio/wav", "decoded to WAV"),
         };
-        Published { path, mime, features: DLNA_FEATURES, how }
+        let how = match delivery {
+            Delivery::Wav => match wav_format(track) {
+                Ok(f) => format!("{how} | {} Hz | {} bit | {}", f.rate, wav_bits(&f), layout_name(&f)),
+                Err(_) => how.to_string(),
+            },
+            // DSD built into a DSF on the fly (from an SACD image or a DST file).
+            Delivery::Dsf { .. } => {
+                let what = if track.codec == "dst" { "DST unpacked to plain DSD, sent as DSF" } else { "native DSD, sent as DSF" };
+                let (i, o) = dsf_channels.unwrap_or((track.channels as usize, track.channels as usize));
+                format!("{what} | DSD64 (2.8224 MHz) | 1 bit | {}", dsd_layout(i, o))
+            }
+            Delivery::Dsd51 => format!("native DSD, sent as DSF | DSD64 (2.8224 MHz) | 1 bit | {}", dsd_layout(track.channels as usize, 6)),
+            // A DSF or DFF as it is.
+            Delivery::Original(_) if track.codec.starts_with("dsd_") => {
+                let multiple = track.rate as u64 * 8 / 44100;
+                format!("{how} | DSD{multiple} ({:.4} MHz) | 1 bit | {}", track.rate as f64 * 8.0 / 1e6, dsd_layout(track.channels as usize, track.channels as usize))
+            }
+            _ => how.to_string(),
+        };
+        let spans = matches!(delivery, Delivery::Dsf { last } if last > track.subtrack);
+        Published { path, mime, features: DLNA_FEATURES, how, spans }
     }
+}
+
+/// "2.0", "5.1", or "5.1 (from 5.0, silent LFE)" when channels were added for the renderer.
+fn dsd_layout(source: usize, sent: usize) -> String {
+    let name = |n: usize| match n {
+        1 => "1.0".to_string(),
+        2 => "2.0".to_string(),
+        3 => "3.0".to_string(),
+        4 => "4.0".to_string(),
+        5 => "5.0".to_string(),
+        6 => "5.1".to_string(),
+        n => format!("{n} ch"),
+    };
+    if source == sent { name(sent) } else { format!("{} (from {}, the rest silent)", name(sent), name(source)) }
+}
+
+/// The decoder a track's WAV is made from.
+fn wav_decoder(track: &Track) -> Result<Decoder> {
+    let mut dec = Decoder::open_limited(&track.path, track.subtrack, Some(crate::config::DLNA_MAX_RATE))?;
+    dec.set_range(track.start, track.end)?;
+    Ok(dec)
+}
+
+/// The format a track's WAV will have (for the status line, before the renderer asks).
+fn wav_format(track: &Track) -> Result<crate::decode::PcmFormat> {
+    Ok(Decoder::open_limited(&track.path, track.subtrack, Some(crate::config::DLNA_MAX_RATE))?.fmt)
+}
+
+/// Sample size in the WAV: 32-bit only arises from lossy codecs decoded in float; 24 bits
+/// carries all of it that matters and is what renderers accept.
+fn wav_bits(fmt: &crate::decode::PcmFormat) -> u8 {
+    fmt.bits.min(24)
+}
+
+/// "2.0", "5.1", "7.1"...: FFmpeg's name for the channel layout, or a channel count.
+fn layout_name(fmt: &crate::decode::PcmFormat) -> String {
+    let ch = fmt.channels as usize;
+    if fmt.chmap.len() == ch {
+        let mask: u64 = fmt.chmap.iter().map(|c| 1u64 << (*c).clamp(0, 63)).sum();
+        unsafe {
+            let mut layout: ff::ffi::AVChannelLayout = std::mem::zeroed();
+            if ff::ffi::av_channel_layout_from_mask(&mut layout, mask) == 0 {
+                let mut buf = [0 as std::ffi::c_char; 64];
+                let n = ff::ffi::av_channel_layout_describe(&layout, buf.as_mut_ptr(), buf.len());
+                ff::ffi::av_channel_layout_uninit(&mut layout);
+                if n > 0 {
+                    let name = std::ffi::CStr::from_ptr(buf.as_ptr()).to_string_lossy().into_owned();
+                    // FFmpeg's bare channel lists ("FL+FR+...") say less than a count does.
+                    if !name.contains('+') && !name.contains("channels") {
+                        return match name.as_str() {
+                            "mono" => "1.0".into(),
+                            "stereo" => "2.0".into(),
+                            "quad" => "4.0 (quad)".into(),
+                            _ => name,
+                        };
+                    }
+                }
+            }
+        }
+    }
+    format!("{ch} ch")
 }
 
 fn serve(mut conn: TcpStream, items: &Items) -> Result<()> {
@@ -173,8 +266,8 @@ fn serve(mut conn: TcpStream, items: &Items) -> Result<()> {
                 out.flush()?;
             }
         }
-        Delivery::Dsf => {
-            let mut dsd = crate::dsdpad::DsfStream::open(&track.path, track.subtrack)?
+        Delivery::Dsf { last } => {
+            let mut dsd = crate::dsdpad::DsfStream::open_span(&track.path, track.subtrack, last)?
                 .ok_or_else(|| anyhow::anyhow!("not a native DSD source"))?;
             let len = dsd.len();
             let (start, end) = span(range, len);
@@ -196,13 +289,10 @@ fn serve(mut conn: TcpStream, items: &Items) -> Result<()> {
             }
         }
         Delivery::Wav => {
-            let mut dec = Decoder::open_limited(&track.path, track.subtrack, Some(crate::config::DLNA_MAX_RATE))?;
-            dec.set_range(track.start, track.end)?;
+            let mut dec = wav_decoder(&track)?;
             let fmt = dec.fmt.clone();
             let ch = fmt.channels as usize;
-            // 32-bit only arises from lossy codecs decoded in float; 24 bits carries all of it
-            // that matters and is what renderers accept.
-            let bits = fmt.bits.min(24);
+            let bits = wav_bits(&fmt);
             // Genuine 32-bit sources are reduced with TPDF dither rather than cut off.
             let mut dither = (fmt.bits == 32).then_some(0x9e37_79b9_7f4a_7c15u64);
             let width = (bits / 8) as usize;

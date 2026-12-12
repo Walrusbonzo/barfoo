@@ -59,6 +59,10 @@ struct Ui {
     notebook: gtk::Notebook,
     status: gtk::Label,
     progress: gtk::Label,
+    /// What the playlist refresh says in the progress label (adds report beside it).
+    refresh_text: RefCell<String>,
+    /// Folders being added, for the progress label.
+    scans: RefCell<Vec<Arc<crate::scan::Progress>>>,
     seek: gtk::Scale,
     tabs: RefCell<Vec<Tab>>,
     db: RefCell<Db>,
@@ -326,7 +330,7 @@ impl Ui {
             if paths.is_empty() {
                 return false;
             }
-            crate::scan::spawn(paths, id, ui.scan_tx.clone());
+            ui.scans.borrow_mut().push(crate::scan::spawn(paths, id, ui.scan_tx.clone()));
             true
         });
         scroll.add_controller(drop);
@@ -450,7 +454,8 @@ impl Ui {
             }
             ui.apply_reprobe_batch(&batch);
             if finished {
-                ui.progress.set_text("");
+                ui.refresh_text.borrow_mut().clear();
+                ui.show_progress();
                 // Rows on screen were updated in place: have them drawn again.
                 for tab in ui.tabs.borrow().iter() {
                     let n = tab.store.n_items();
@@ -474,11 +479,12 @@ impl Ui {
             }
             let n = active.load(std::sync::atomic::Ordering::Relaxed);
             let speed = if rate_shown > 0.0 { format!(" · {rate_shown:.0} files/s") } else { String::new() };
-            ui.progress.set_text(&format!(
+            *ui.refresh_text.borrow_mut() = format!(
                 "{what}: {} of {total} left · {n} file{} at a time{speed}",
                 total - done,
                 if n == 1 { "" } else { "s" }
-            ));
+            );
+            ui.show_progress();
             glib::ControlFlow::Continue
         });
     }
@@ -1092,7 +1098,7 @@ impl Ui {
     fn add_paths(&self, paths: Vec<PathBuf>) {
         let Some(i) = self.current_tab() else { return };
         let id = self.tabs.borrow()[i].id;
-        crate::scan::spawn(paths, id, self.scan_tx.clone());
+        self.scans.borrow_mut().push(crate::scan::spawn(paths, id, self.scan_tx.clone()));
     }
 
     fn pick(self: &Rc<Self>, folders: bool) {
@@ -1271,7 +1277,7 @@ impl Ui {
             }
             Call::Add(id, paths) => {
                 self.tab_index(id)?;
-                crate::scan::spawn(paths, id, self.scan_tx.clone());
+                self.scans.borrow_mut().push(crate::scan::spawn(paths, id, self.scan_tx.clone()));
                 ok
             }
             Call::Remove(id, ids) => {
@@ -1325,11 +1331,46 @@ impl Ui {
         self.status.set_text(&text);
     }
 
+    /// The progress label: a refresh, and folders being added.
+    fn show_progress(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut scans = self.scans.borrow_mut();
+        // An add is over once it has finished and every batch it sent is in the playlist.
+        scans.retain(|s| !s.finished.load(Relaxed));
+        let mut parts = Vec::new();
+        if !scans.is_empty() {
+            if scans.iter().all(|s| s.listed.load(Relaxed)) {
+                let total: usize = scans.iter().map(|s| s.total.load(Relaxed)).sum();
+                let read: usize = scans.iter().map(|s| s.read.load(Relaxed)).sum();
+                let n: usize = scans.iter().map(|s| s.active.load(Relaxed)).sum();
+                let rate: f64 = scans.iter().map(|s| f64::from_bits(s.rate.load(Relaxed))).sum();
+                let speed = if rate > 0.0 { format!(" · {rate:.0} files/s") } else { String::new() };
+                parts.push(format!(
+                    "Adding: {} of {total} files left · {n} file{} at a time{speed}",
+                    total.saturating_sub(read),
+                    if n == 1 { "" } else { "s" }
+                ));
+            } else {
+                let found: usize = scans.iter().map(|s| s.found.load(Relaxed)).sum();
+                parts.push(format!("Adding: looking for files, {found} found"));
+            }
+        }
+        let refresh = self.refresh_text.borrow();
+        if !refresh.is_empty() {
+            parts.push(refresh.clone());
+        }
+        let text = parts.join("   ·   ");
+        if self.progress.text() != text.as_str() {
+            self.progress.set_text(&text);
+        }
+    }
+
     fn tick(self: &Rc<Self>) {
         self.art_poll();
         while let Ok(req) = self.calls.try_recv() {
             let _ = req.reply.send(self.remote(req.call));
         }
+        self.show_progress();
         while let Ok((playlist, mut tracks)) = self.scan_rx.try_recv() {
             self.changed();
             let tabs = self.tabs.borrow();
@@ -1702,6 +1743,8 @@ fn build(app: &gtk::Application) {
         notebook,
         status,
         progress,
+        refresh_text: RefCell::new(String::new()),
+        scans: RefCell::new(Vec::new()),
         seek: seek.clone(),
         tabs: RefCell::new(Vec::new()),
         db: RefCell::new(db),

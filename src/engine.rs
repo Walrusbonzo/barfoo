@@ -201,12 +201,17 @@ struct Engine {
 /// What the renderer is playing on our behalf.
 struct Remote {
     idx: usize,
-    /// Track queued as the gapless follow-on: queue index and URL path.
-    next: Option<(usize, String)>,
+    /// Track queued as the gapless follow-on: queue index, URL path and its span.
+    next: Option<(usize, String, Span)>,
+    /// When the renderer plays several SACD tracks as one stream: each track's queue index
+    /// and where it starts in the stream (seconds). Empty for a stream of one track.
+    span: Span,
     started: Instant,
     seen_playing: bool,
     failures: u32,
 }
+
+type Span = Vec<(usize, f64)>;
 
 impl Engine {
     /// Make `order` a random permutation of the queue that starts with `current`.
@@ -256,15 +261,53 @@ impl Engine {
         format!("http://{}:{}{}", r.local_ip, s.port, path)
     }
 
-    /// Hand track `idx` to the renderer, as the current track or as the queued next one.
-    fn remote_load(&self, idx: usize, next: bool) -> Result<Option<(String, String)>, String> {
+    /// Queue positions from `idx` on that are the same SACD image's following tracks in disc
+    /// order (playing in queue order, not shuffled): what can go to the renderer as one stream.
+    fn sacd_run(&self, idx: usize) -> Vec<usize> {
+        let queue = self.queue.lock().unwrap();
+        let mut run = vec![idx];
+        let Some(first) = queue.get(idx) else { return run };
+        if self.shuffle || first.subtrack == 0 || !first.path.to_lowercase().ends_with(".iso") {
+            return run;
+        }
+        while let (Some(prev), Some(next)) = (queue.get(*run.last().unwrap()), queue.get(run.last().unwrap() + 1)) {
+            if next.path != first.path || next.subtrack != prev.subtrack + 1 {
+                break;
+            }
+            run.push(run.last().unwrap() + 1);
+        }
+        run
+    }
+
+    /// Hand track `idx` to the renderer, as the current track or as the queued next one. SACD
+    /// tracks sent as native DSD go with the tracks after them on the disc as one stream: the
+    /// renderer leaves a gap between DSD files.
+    fn remote_load(&self, idx: usize, next: bool) -> Result<Option<(String, String, Span)>, String> {
         let Some(track) = self.queue.lock().unwrap().get(idx).cloned() else { return Ok(None) };
+        let run = self.sacd_run(idx);
+        let tracks: Vec<Arc<Track>> = {
+            let q = self.queue.lock().unwrap();
+            run.iter().filter_map(|i| q.get(*i).cloned()).collect()
+        };
         let (r, s) = self.link.as_ref().unwrap();
-        let p = s.publish(&track);
-        r.set_uri(next, &self.url(&p.path), p.mime, p.features, &track.display_title(), &track.artist, &track.album, track.duration)
+        let last = tracks.last().map(|t| t.subtrack).unwrap_or(track.subtrack);
+        let p = s.publish_span(&track, last);
+        let span: Span = if p.spans {
+            match crate::dsdpad::span_offsets(&track.path, track.subtrack, last) {
+                Ok(o) if o.len() == run.len() => run.iter().zip(o).map(|(i, (_, at))| (*i, at)).collect(),
+                _ => Vec::new(),
+            }
+        } else {
+            Vec::new()
+        };
+        let duration = match (span.last(), tracks.last()) {
+            (Some((_, at)), Some(t)) => at + t.duration,
+            _ => track.duration,
+        };
+        r.set_uri(next, &self.url(&p.path), p.mime, p.features, &track.display_title(), &track.artist, &track.album, duration)
             .map_err(|e| format!("{e:#}"))?;
-        let how = p.how;
-        Ok(Some((p.path, format!("{} | {} → DLNA {}", track.codec.to_uppercase(), how, r.name))))
+        let how = if span.len() > 1 { format!("{} | tracks {}–{} as one stream", p.how, track.subtrack, last) } else { p.how };
+        Ok(Some((p.path, format!("{} | {} → DLNA {}", track.codec.to_uppercase(), how, r.name), span)))
     }
 
     /// Find the renderer and start our media server, once.
@@ -304,9 +347,9 @@ impl Engine {
             None => Ok(None),
         });
         match loaded {
-            Ok(Some((_, info))) => {
+            Ok(Some((_, info, span))) => {
                 self.paused = false;
-                self.remote = Some(Remote { idx, next: None, started: Instant::now(), seen_playing: false, failures: 0 });
+                self.remote = Some(Remote { idx, next: None, span, started: Instant::now(), seen_playing: false, failures: 0 });
                 self.emit(Event::TrackStarted(idx, info));
                 self.remote_queue_next();
             }
@@ -320,9 +363,10 @@ impl Engine {
 
     /// Queue the following track on the renderer so it can join without a gap.
     fn remote_queue_next(&mut self) {
-        let Some(cur) = self.remote.as_ref().map(|r| r.idx) else { return };
+        // After the last track of the stream now playing.
+        let Some(cur) = self.remote.as_ref().map(|r| r.span.last().map(|s| s.0).unwrap_or(r.idx)) else { return };
         let idx = self.following(cur);
-        let next = self.remote_load(idx, true).ok().flatten().map(|(path, _)| (idx, path));
+        let next = self.remote_load(idx, true).ok().flatten().map(|(path, _, span)| (idx, path, span));
         if let Some(r) = self.remote.as_mut() {
             r.next = next;
         }
@@ -352,11 +396,12 @@ impl Engine {
             }
         };
         rem.failures = 0;
-        if let Some((idx, path)) = rem.next.clone() {
+        if let Some((idx, path, span)) = rem.next.clone() {
             if pos.uri.contains(&path) {
                 // The renderer moved on to the queued track by itself.
                 rem.idx = idx;
                 rem.next = None;
+                rem.span = span;
                 rem.started = Instant::now();
                 let info = self.queue.lock().unwrap().get(idx).map(|t| t.codec.to_uppercase()).unwrap_or_default();
                 let name = r.name.clone();
@@ -367,11 +412,27 @@ impl Engine {
         match state.as_str() {
             "PLAYING" => {
                 rem.seen_playing = true;
+                // In a stream of several tracks: which one is playing, and how far into it.
+                let mut secs = pos.secs;
+                let mut moved = None;
+                if let Some(k) = rem.span.iter().rposition(|(_, at)| *at <= pos.secs + 0.25) {
+                    let (i, at) = rem.span[k];
+                    secs = (pos.secs - at).max(0.0);
+                    if i != rem.idx {
+                        rem.idx = i;
+                        rem.started = Instant::now();
+                        moved = Some(i);
+                    }
+                }
                 if self.paused {
                     self.paused = false;
                     self.emit(Event::Paused(false));
                 }
-                self.emit(Event::Position(pos.secs));
+                if let Some(i) = moved {
+                    let codec = self.queue.lock().unwrap().get(i).map(|t| t.codec.to_uppercase()).unwrap_or_default();
+                    self.emit(Event::TrackStarted(i, format!("{codec} | native DSD, one stream (no gap) → DLNA {}", r.name)));
+                }
+                self.emit(Event::Position(secs));
             }
             "PAUSED_PLAYBACK" => {
                 if !self.paused {
@@ -432,8 +493,10 @@ impl Engine {
                 }
             }
             Cmd::Seek(secs) => {
-                if let (Some(_), Some(r)) = (&self.remote, r) {
-                    match r.seek(secs) {
+                if let (Some(rem), Some(r)) = (&self.remote, r) {
+                    // Within a stream of several tracks, from where this track starts in it.
+                    let at = rem.span.iter().find(|(i, _)| *i == rem.idx).map(|s| s.1).unwrap_or(0.0);
+                    match r.seek(at + secs) {
                         Ok(()) => self.emit(Event::Position(secs)),
                         Err(e) => self.emit(Event::Error(format!("{e:#}"))),
                     }

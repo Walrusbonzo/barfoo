@@ -372,7 +372,7 @@ fn run_conversion(ui: &Rc<Ui>, tracks: Vec<Track>, s: Settings) {
                 Ok(id) => {
                     ui.add_tab(id, &name, Vec::new());
                     ui.notebook.set_current_page(Some(ui.notebook.n_pages() - 1));
-                    crate::scan::spawn(paths, id, ui.scan_tx.clone());
+                    ui.scans.borrow_mut().push(crate::scan::spawn(paths, id, ui.scan_tx.clone()));
                     b.set_sensitive(false);
                     b.set_label("Added");
                 }
