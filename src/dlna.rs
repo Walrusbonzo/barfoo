@@ -6,6 +6,7 @@ use std::net::{IpAddr, SocketAddr, TcpStream, UdpSocket};
 use std::time::{Duration, Instant};
 
 const AVT: &str = "urn:schemas-upnp-org:service:AVTransport:1";
+const RC: &str = "urn:schemas-upnp-org:service:RenderingControl:1";
 
 fn esc(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
@@ -37,6 +38,8 @@ pub struct Renderer {
     pub name: String,
     addr: SocketAddr,
     control: String,
+    /// RenderingControl (volume, mute), when the renderer has it.
+    rendering: Option<String>,
     /// This machine's address on the network that reaches the renderer.
     pub local_ip: IpAddr,
 }
@@ -109,17 +112,27 @@ fn describe(location: &str) -> Result<Renderer> {
     if !control.starts_with('/') {
         control.insert(0, '/');
     }
+    let rendering = xml.split("<service>").find(|s| s.contains(RC)).and_then(|s| tag(s, "controlURL")).map(|mut c| {
+        if !c.starts_with('/') {
+            c.insert(0, '/');
+        }
+        c
+    });
     let name = format!("{} ({})", tag(&xml, "friendlyName").unwrap_or_default(), tag(&xml, "modelName").unwrap_or_default());
     let probe = UdpSocket::bind("0.0.0.0:0")?;
     probe.connect(addr)?;
-    Ok(Renderer { name, addr, control, local_ip: probe.local_addr()?.ip() })
+    Ok(Renderer { name, addr, control, rendering, local_ip: probe.local_addr()?.ip() })
 }
 
 impl Renderer {
     fn soap(&self, action: &str, args: &[(&str, String)]) -> Result<String> {
+        self.soap_to(AVT, &self.control, action, args)
+    }
+
+    fn soap_to(&self, service: &str, control: &str, action: &str, args: &[(&str, String)]) -> Result<String> {
         let mut body = format!(
             "<?xml version=\"1.0\" encoding=\"utf-8\"?><s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" \
-             s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\"><s:Body><u:{action} xmlns:u=\"{AVT}\">\
+             s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\"><s:Body><u:{action} xmlns:u=\"{service}\">\
              <InstanceID>0</InstanceID>"
         );
         for (k, v) in args {
@@ -128,8 +141,8 @@ impl Renderer {
         body += &format!("</u:{action}></s:Body></s:Envelope>");
         let req = format!(
             "POST {} HTTP/1.0\r\nHost: {}\r\nContent-Type: text/xml; charset=\"utf-8\"\r\n\
-             SOAPACTION: \"{AVT}#{action}\"\r\nContent-Length: {}\r\n\r\n{body}",
-            self.control,
+             SOAPACTION: \"{service}#{action}\"\r\nContent-Length: {}\r\n\r\n{body}",
+            control,
             self.addr,
             body.len()
         );
@@ -181,6 +194,29 @@ impl Renderer {
         let r = self.soap("GetTransportInfo", &[])?;
         Ok(tag(&r, "CurrentTransportState").unwrap_or_default())
     }
+    fn rendering(&self, action: &str, args: &[(&str, String)]) -> Result<String> {
+        let control = self.rendering.as_deref().ok_or_else(|| anyhow!("{} has no volume control", self.name))?;
+        let mut all = vec![("Channel", "Master".to_string())];
+        all.extend(args.iter().map(|(k, v)| (*k, v.clone())));
+        self.soap_to(RC, control, action, &all)
+    }
+
+    /// The renderer's own volume, 0 to 100.
+    pub fn volume(&self) -> Result<u32> {
+        let r = self.rendering("GetVolume", &[])?;
+        tag(&r, "CurrentVolume").and_then(|v| v.parse().ok()).ok_or_else(|| anyhow!("no volume in reply"))
+    }
+    pub fn set_volume(&self, level: u32) -> Result<()> {
+        self.rendering("SetVolume", &[("DesiredVolume", level.min(100).to_string())]).map(|_| ())
+    }
+    pub fn muted(&self) -> Result<bool> {
+        let r = self.rendering("GetMute", &[])?;
+        Ok(tag(&r, "CurrentMute").is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true")))
+    }
+    pub fn set_mute(&self, on: bool) -> Result<()> {
+        self.rendering("SetMute", &[("DesiredMute", if on { "1" } else { "0" }.to_string())]).map(|_| ())
+    }
+
     pub fn position(&self) -> Result<Position> {
         let r = self.soap("GetPositionInfo", &[])?;
         Ok(Position { uri: tag(&r, "TrackURI").unwrap_or_default(), secs: parse_hms(&tag(&r, "RelTime").unwrap_or_default()) })

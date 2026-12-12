@@ -48,6 +48,15 @@ struct Ui {
     duration: Cell<f64>,
     paused: Cell<bool>,
     output: gtk::DropDown,
+    /// The amp's volume and mute (DLNA output only).
+    volume: gtk::Scale,
+    mute: gtk::ToggleButton,
+    /// Set while the widgets are updated from the amp, so they don't send it back.
+    volume_sync: Cell<bool>,
+    amp_volume: Cell<Option<(u32, bool)>>,
+    /// When the user last moved the volume or pressed mute: the amp's reports are held off
+    /// for a moment after, so an answer still on its way can't pull the controls back.
+    volume_touched: Cell<Option<std::time::Instant>>,
     shuffle: gtk::ToggleButton,
     /// Calls from the companion app.
     calls: Receiver<remote::Request>,
@@ -655,6 +664,7 @@ impl Ui {
                     paused: self.paused.get(),
                     info: &self.info.borrow(),
                     output: Out::ALL[(self.output.selected() as usize).min(2)],
+                    volume: self.amp_volume.get(),
                     shuffle: self.shuffle.is_active(),
                     rev: self.rev.get(),
                     error: &self.error.borrow(),
@@ -721,6 +731,15 @@ impl Ui {
             // Setting the widgets sends the command, exactly as a click would.
             Call::Output(o) => { self.output.set_selected(Out::ALL.iter().position(|x| *x == o).unwrap_or(0) as u32); ok }
             Call::Shuffle(on) => { self.shuffle.set_active(on); ok }
+            Call::Volume(level, muted) => {
+                if let Some(v) = level {
+                    self.player.send(Cmd::Volume(v.min(100)));
+                }
+                if let Some(m) = muted {
+                    self.player.send(Cmd::Mute(m));
+                }
+                ok
+            }
         }
     }
 
@@ -787,6 +806,18 @@ impl Ui {
                     last_pos = None;
                 }
                 Event::Output(name) => self.status.set_text(&format!("Stopped | output: {name}")),
+                Event::Volume(v, m) => {
+                    self.amp_volume.set(Some((v, m)));
+                    if self.volume_touched.get().is_some_and(|t| t.elapsed() < Duration::from_millis(1500)) {
+                        continue;
+                    }
+                    self.volume_sync.set(true);
+                    self.volume.set_value(v as f64);
+                    self.volume.set_tooltip_text(Some(&format!("Amp volume: {v}")));
+                    self.mute.set_active(m);
+                    self.mute.set_icon_name(if m { "audio-volume-muted-symbolic" } else { "audio-volume-high-symbolic" });
+                    self.volume_sync.set(false);
+                }
                 Event::Error(e) => {
                     eprintln!("barfoo: {e}");
                     self.status.set_text(&e);
@@ -900,8 +931,21 @@ fn build(app: &gtk::Application) {
     let gain = gtk::DropDown::from_strings(&Gain::ALL.map(Gain::label));
     gain.set_tooltip_text(Some("ReplayGain on playback (System output only). Peaks are kept from clipping."));
     gain.set_valign(gtk::Align::Center);
-    gain.set_margin_end(6);
     toolbar.append(&gain);
+    // The amp's own volume and mute, over the network: only for the DLNA output.
+    let mute = gtk::ToggleButton::new();
+    mute.set_icon_name("audio-volume-high-symbolic");
+    mute.set_has_frame(false);
+    mute.set_tooltip_text(Some("Mute the amp"));
+    mute.set_valign(gtk::Align::Center);
+    toolbar.append(&mute);
+    let volume = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, 100.0, 1.0);
+    volume.set_draw_value(false);
+    volume.set_width_request(220);
+    volume.set_tooltip_text(Some("Amp volume"));
+    volume.set_valign(gtk::Align::Center);
+    volume.set_margin_end(6);
+    toolbar.append(&volume);
     for (icon, action) in [
         ("media-playback-stop-symbolic", "app.stop"),
         ("media-playback-start-symbolic", "app.play"),
@@ -1004,6 +1048,11 @@ fn build(app: &gtk::Application) {
         duration: Cell::new(0.0),
         paused: Cell::new(false),
         output: output.clone(),
+        volume: volume.clone(),
+        mute: mute.clone(),
+        volume_sync: Cell::new(false),
+        amp_volume: Cell::new(None),
+        volume_touched: Cell::new(None),
         shuffle: shuffle.clone(),
         calls: remote::start(),
         rev: Cell::new(1),
@@ -1087,6 +1136,8 @@ fn build(app: &gtk::Application) {
     output.connect_selected_notify(move |d| {
         let o = Out::ALL[(d.selected() as usize).min(2)];
         g.set_sensitive(o == Out::PipeWire);
+        u.volume.set_sensitive(o == Out::Dlna);
+        u.mute.set_sensitive(o == Out::Dlna);
         u.player.send(Cmd::Output(o));
         u.db.borrow().set_setting("ui.output", o.key());
     });
@@ -1133,6 +1184,36 @@ fn build(app: &gtk::Application) {
         gain.set_selected(Gain::ALL.iter().position(|x| *x == g).unwrap_or(0) as u32);
         ui.player.send(Cmd::ReplayGain(g));
         gain.set_sensitive(Out::ALL[(output.selected() as usize).min(2)] == Out::PipeWire);
+        let dlna = Out::ALL[(output.selected() as usize).min(2)] == Out::Dlna;
+        ui.volume.set_sensitive(dlna);
+        ui.mute.set_sensitive(dlna);
+        // Slider moves are gathered for 150 ms, so a drag sends a few changes, not dozens.
+        let pending: Rc<Cell<Option<u32>>> = Rc::default();
+        let u = ui.clone();
+        ui.volume.connect_value_changed(move |s| {
+            if u.volume_sync.get() {
+                return;
+            }
+            u.volume_touched.set(Some(std::time::Instant::now()));
+            let first = pending.replace(Some(s.value().round() as u32)).is_none();
+            if first {
+                let (u, pending) = (u.clone(), pending.clone());
+                glib::timeout_add_local_once(Duration::from_millis(150), move || {
+                    if let Some(v) = pending.take() {
+                        u.player.send(Cmd::Volume(v));
+                    }
+                });
+            }
+        });
+        let u = ui.clone();
+        ui.mute.connect_toggled(move |b| {
+            // The icon changes at once; the amp's answer follows and confirms it.
+            b.set_icon_name(if b.is_active() { "audio-volume-muted-symbolic" } else { "audio-volume-high-symbolic" });
+            if !u.volume_sync.get() {
+                u.volume_touched.set(Some(std::time::Instant::now()));
+                u.player.send(Cmd::Mute(b.is_active()));
+            }
+        });
     }
     if let Some(page) = saved("ui.page").and_then(|v| v.parse::<i64>().ok()) {
         let i = ui.tabs.borrow().iter().position(|t| t.id == page);

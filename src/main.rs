@@ -231,11 +231,18 @@ fn main() {
         }
         Some("renderer") => match dlna::discover(config::DLNA_RENDERER) {
             Ok(r) if args.get(1).is_some_and(|a| a == "stop") => println!("stop: {:?}", r.stop().map_err(|e| format!("{e:#}"))),
+            // renderer volume <0-100>: set the amp's volume
+            Ok(r) if args.get(1).is_some_and(|a| a == "volume") && args.len() > 2 => {
+                println!("set: {:?}", r.set_volume(args[2].parse().unwrap_or(0)).map_err(|e| format!("{e:#}")));
+                println!("volume now {:?}", r.volume().map_err(|e| format!("{e:#}")));
+            }
             Ok(r) => println!(
-                "{} | state {} | position {:.0}s | this PC is {}",
+                "{} | state {} | position {:.0}s | volume {} {}| this PC is {}",
                 r.name,
                 r.state().unwrap_or_else(|e| format!("{e:#}")),
                 r.position().map(|p| p.secs).unwrap_or(0.0),
+                r.volume().map(|v| v.to_string()).unwrap_or_else(|e| format!("({e:#})")),
+                if r.muted().unwrap_or(false) { "(muted) " } else { "" },
                 r.local_ip
             ),
             Err(e) => eprintln!("{e:#}"),

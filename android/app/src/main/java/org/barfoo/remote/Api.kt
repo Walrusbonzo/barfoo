@@ -25,6 +25,8 @@ data class Status(
     val name: String, val state: String, val playlist: Long?, val index: Int?, val track: Track?,
     val position: Double, val duration: Double, val info: String, val output: String,
     val shuffle: Boolean, val rev: Long, val error: String,
+    /** The amp's volume (0-100) and mute, when the output is the DLNA amp and it answered. */
+    val volume: Int?, val muted: Boolean?,
 )
 
 data class Entry(val name: String, val path: String)
@@ -81,6 +83,8 @@ class Api(private val player: Player) {
             if (o.isNull("track")) null else track(o.getJSONObject("track")),
             o.getDouble("position"), o.getDouble("duration"), o.getString("info"),
             o.getString("output"), o.getBoolean("shuffle"), o.getLong("rev"), o.getString("error"),
+            if (o.isNull("volume")) null else o.optInt("volume"),
+            if (o.isNull("muted")) null else o.optBoolean("muted"),
         )
     }
 
@@ -105,6 +109,8 @@ class Api(private val player: Player) {
     fun seek(position: Double) = post("seek", "position" to position)
     fun output(name: String) = post("output", "output" to name)
     fun shuffle(on: Boolean) = post("shuffle", "on" to on)
+    fun volume(level: Int) = post("volume", "level" to level)
+    fun mute(on: Boolean) = post("volume", "muted" to on)
     fun create(name: String) = post("playlists", "name" to name)
     fun rename(playlist: Long, name: String) = post("playlists/$playlist/rename", "name" to name)
     fun delete(playlist: Long) = post("playlists/$playlist/delete")

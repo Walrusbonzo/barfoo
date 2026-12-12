@@ -33,6 +33,8 @@ pub enum Call {
     Seek(f64),
     Output(Out),
     Shuffle(bool),
+    /// Amp volume (0-100) and/or mute.
+    Volume(Option<u32>, Option<bool>),
 }
 
 pub type Reply = Result<Value, String>;
@@ -63,6 +65,8 @@ pub struct Snapshot<'a> {
     pub paused: bool,
     pub info: &'a str,
     pub output: Out,
+    /// The amp's volume and mute, once known.
+    pub volume: Option<(u32, bool)>,
     pub shuffle: bool,
     /// Changes whenever a playlist or the list of playlists changes.
     pub rev: u64,
@@ -81,6 +85,7 @@ pub fn state_json(s: &Snapshot) -> Value {
         "track": s.track.map(track_json), "position": s.position,
         "duration": s.track.map(|t| t.duration).unwrap_or(0.0), "info": s.info,
         "output": s.output.key(), "shuffle": s.shuffle, "rev": s.rev,
+        "volume": s.volume.map(|v| v.0), "muted": s.volume.map(|v| v.1),
         "error": s.error,
     })
 }
@@ -195,6 +200,14 @@ fn route(method: &str, path: &str, body: &Value, tx: &Sender<Request>) -> Reply 
             _ => return Err("output is required".into()),
         }),
         ("POST", ["api", "shuffle"]) => Call::Shuffle(body["on"].as_bool().ok_or("on is required")?),
+        // {"level": 0-100} and/or {"muted": bool}: the amp's own volume (DLNA output).
+        ("POST", ["api", "volume"]) => {
+            let (level, muted) = (body["level"].as_u64().map(|v| v.min(100) as u32), body["muted"].as_bool());
+            if level.is_none() && muted.is_none() {
+                return Err("level or muted is required".into());
+            }
+            Call::Volume(level, muted)
+        }
         ("POST", ["api", "browse"]) => return browse(body["path"].as_str().unwrap_or("")),
         _ => return Err(format!("no such call: {method} {path}")),
     };
@@ -255,6 +268,7 @@ struct Headless {
     paused: bool,
     info: String,
     output: Out,
+    volume: Option<(u32, bool)>,
     shuffle: bool,
     rev: u64,
     error: String,
@@ -272,7 +286,7 @@ pub fn run_headless() -> anyhow::Result<()> {
     let player = Player::new(crate::config::device(), crate::config::BUFFER_MS);
     player.send(Cmd::Output(output));
     let mut h = Headless {
-        db, player, loaded: 0, index: None, position: 0.0, paused: false, info: String::new(), output,
+        db, player, loaded: 0, index: None, position: 0.0, paused: false, info: String::new(), output, volume: None,
         shuffle: false, rev: 1, error: String::new(), scan_tx,
     };
     let calls = start();
@@ -303,6 +317,7 @@ pub fn run_headless() -> anyhow::Result<()> {
                 Event::Paused(p) => h.paused = p,
                 Event::Stopped => (h.index, h.position, h.paused) = (None, 0.0, false),
                 Event::Output(_) => {}
+                Event::Volume(v, m) => h.volume = Some((v, m)),
                 Event::Error(e) => {
                     eprintln!("barfoo: {e}");
                     h.error = e;
@@ -332,6 +347,7 @@ impl Headless {
                     paused: self.paused,
                     info: &self.info,
                     output: self.output,
+                    volume: self.volume,
                     shuffle: self.shuffle,
                     rev: self.rev,
                     error: &self.error,
@@ -394,6 +410,15 @@ impl Headless {
             Call::Shuffle(on) => {
                 self.shuffle = on;
                 self.player.send(Cmd::Shuffle(on));
+                return ok;
+            }
+            Call::Volume(level, muted) => {
+                if let Some(v) = level {
+                    self.player.send(Cmd::Volume(v));
+                }
+                if let Some(m) = muted {
+                    self.player.send(Cmd::Mute(m));
+                }
                 return ok;
             }
         }

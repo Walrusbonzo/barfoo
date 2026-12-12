@@ -342,6 +342,27 @@ fun NowPlaying(remote: Remote) {
             Text(time(position.toDouble()), style = MaterialTheme.typography.labelMedium)
             Text(time(status?.duration ?: 0.0), style = MaterialTheme.typography.labelMedium)
         }
+        // The amp's own volume, when it is the output.
+        if (status?.output == "dlna" && status.volume != null) {
+            var level by remember { mutableStateOf<Float?>(null) }
+            val muted = status.muted == true
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                TextButton(onClick = { remote.act { it.mute(!muted) } }) {
+                    Text(if (muted) "Unmute" else "Mute")
+                }
+                Slider(
+                    value = level ?: status.volume.toFloat(),
+                    onValueChange = { level = it },
+                    onValueChangeFinished = {
+                        level?.let { v -> remote.act { it.volume(v.toInt()) } }
+                        level = null
+                    },
+                    valueRange = 0f..100f,
+                    modifier = Modifier.weight(1f),
+                )
+                Text("${(level ?: status.volume.toFloat()).toInt()}", Modifier.width(36.dp), textAlign = TextAlign.End)
+            }
+        }
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly, verticalAlignment = Alignment.CenterVertically) {
             Glyph(Shape.PREV) { remote.act { it.prev() } }
             Glyph(Shape.STOP) { remote.act { it.stop() } }

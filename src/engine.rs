@@ -27,6 +27,9 @@ pub enum Cmd {
     ReplayGain(Gain),
     /// Stop now, dropping buffered audio (and stopping the renderer), then answer.
     Quit(Sender<()>),
+    /// The amp's own volume (0-100) and mute, over the network (DLNA output only).
+    Volume(u32),
+    Mute(bool),
 }
 
 /// ReplayGain playback mode, as foobar2000's "source mode".
@@ -115,6 +118,8 @@ pub enum Event {
     Error(String),
     /// Name of the output now in use.
     Output(String),
+    /// The amp's volume (0-100) and whether it is muted, as it reports them.
+    Volume(u32, bool),
 }
 
 pub struct Player {
@@ -137,6 +142,7 @@ impl Player {
                     rx, etx, queue: q, hdmi: (device.clone(), sink.clone()), device, buffer_ms, cur: None, sink, out: None,
                     paused: false, dlna: false, link: None, remote: None, shuffle: false, order: Vec::new(),
                     pipewire: false, gain_mode: Gain::Off, gain: 1.0, gain_info: String::new(),
+                    volume: None, volume_check: Instant::now(),
                 };
                 e.select(Out::from_env().unwrap_or(Out::PipeWire));
                 e.run()
@@ -185,6 +191,9 @@ struct Engine {
     /// Linear factor for the current track (1.0: untouched), and how it was chosen.
     gain: f64,
     gain_info: String,
+    /// The amp's volume and mute as last read, and when to read them again.
+    volume: Option<(u32, bool)>,
+    volume_check: Instant,
 }
 
 /// What the renderer is playing on our behalf.
@@ -256,7 +265,8 @@ impl Engine {
         Ok(Some((p.path, format!("{} | {} → DLNA {}", track.codec.to_uppercase(), how, r.name))))
     }
 
-    fn remote_start(&mut self, idx: usize) {
+    /// Find the renderer and start our media server, once.
+    fn ensure_link(&mut self) -> bool {
         if self.link.is_none() {
             let found = crate::dlna::discover(crate::config::DLNA_RENDERER)
                 .and_then(|r| Ok((r, Server::start(crate::config::DLNA_PORT)?)));
@@ -264,9 +274,28 @@ impl Engine {
                 Ok(l) => self.link = Some(l),
                 Err(e) => {
                     self.emit(Event::Error(format!("{e:#}")));
-                    return self.emit(Event::Stopped);
+                    return false;
                 }
             }
+        }
+        true
+    }
+
+    /// Read the amp's volume and mute, telling the window when they changed (also when they
+    /// were changed on the amp or by another app).
+    fn poll_volume(&mut self, force: bool) {
+        self.volume_check = Instant::now() + Duration::from_secs(2);
+        let Some((r, _)) = self.link.as_ref() else { return };
+        let (Ok(v), Ok(m)) = (r.volume(), r.muted()) else { return };
+        if force || self.volume != Some((v, m)) {
+            self.volume = Some((v, m));
+            self.emit(Event::Volume(v, m));
+        }
+    }
+
+    fn remote_start(&mut self, idx: usize) {
+        if !self.ensure_link() {
+            return self.emit(Event::Stopped);
         }
         let loaded = self.remote_load(idx, false).and_then(|l| match l {
             Some(l) => self.link.as_ref().unwrap().0.play().map(|_| Some(l)).map_err(|e| format!("{e:#}")),
@@ -408,7 +437,7 @@ impl Engine {
                     }
                 }
             }
-            Cmd::Output(_) | Cmd::Shuffle(_) | Cmd::ReplayGain(_) | Cmd::Quit(_) => {}
+            Cmd::Output(_) | Cmd::Shuffle(_) | Cmd::ReplayGain(_) | Cmd::Quit(_) | Cmd::Volume(_) | Cmd::Mute(_) => {}
         }
     }
 
@@ -417,6 +446,10 @@ impl Engine {
         self.out = None;
         self.dlna = o == Out::Dlna;
         self.pipewire = o == Out::PipeWire;
+        if self.dlna && self.ensure_link() {
+            // Show the amp's volume as soon as it is the output.
+            self.poll_volume(true);
+        }
         match o {
             Out::PipeWire => {
                 self.device = crate::config::PIPEWIRE_DEVICE.to_string();
@@ -546,6 +579,21 @@ impl Engine {
     }
 
     fn handle(&mut self, cmd: Cmd) {
+        if let Cmd::Volume(_) | Cmd::Mute(_) = cmd {
+            if self.dlna && self.ensure_link() {
+                let r = &self.link.as_ref().unwrap().0;
+                let done = match cmd {
+                    Cmd::Volume(v) => r.set_volume(v),
+                    Cmd::Mute(m) => r.set_mute(m),
+                    _ => Ok(()),
+                };
+                if let Err(e) = done {
+                    self.emit(Event::Error(format!("{e:#}")));
+                }
+                self.poll_volume(true);
+            }
+            return;
+        }
         if let Cmd::Quit(done) = cmd {
             if self.remote.is_some() {
                 self.remote_stop();
@@ -592,7 +640,7 @@ impl Engine {
             return self.remote_handle(cmd);
         }
         match cmd {
-            Cmd::Output(_) | Cmd::Shuffle(_) | Cmd::ReplayGain(_) | Cmd::Quit(_) => {}
+            Cmd::Output(_) | Cmd::Shuffle(_) | Cmd::ReplayGain(_) | Cmd::Quit(_) | Cmd::Volume(_) | Cmd::Mute(_) => {}
             Cmd::Play(i) => {
                 self.order.clear();
                 self.start(i, true)
@@ -638,7 +686,12 @@ impl Engine {
             if self.dlna {
                 match self.rx.recv_timeout(Duration::from_millis(500)) {
                     Ok(cmd) => self.handle(cmd),
-                    Err(RecvTimeoutError::Timeout) => self.remote_poll(),
+                    Err(RecvTimeoutError::Timeout) => {
+                        self.remote_poll();
+                        if Instant::now() >= self.volume_check {
+                            self.poll_volume(false);
+                        }
+                    }
                     Err(RecvTimeoutError::Disconnected) => {
                         if let (Some(_), Some((r, _))) = (&self.remote, &self.link) {
                             let _ = r.stop();
