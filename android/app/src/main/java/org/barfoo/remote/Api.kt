@@ -29,6 +29,11 @@ data class Status(
     val volume: Int?, val muted: Boolean?,
 )
 
+data class Hit(val playlist: Long, val index: Int, val track: Track)
+
+/** Search results: at most a few hundred hits, and how many matched in all. */
+data class Results(val count: Int, val hits: List<Hit>)
+
 data class Entry(val name: String, val path: String)
 
 data class Folder(val path: String, val parent: String?, val dirs: List<Entry>, val files: List<Entry>)
@@ -99,6 +104,15 @@ class Api(private val player: Player) {
             o.getString("path"), if (o.isNull("parent")) null else o.getString("parent"),
             entries(o.getJSONArray("dirs")), entries(o.getJSONArray("files")),
         )
+    }
+
+    /** Tracks matching [query]; in one playlist, or in all of them when [playlist] is null. */
+    fun search(query: String, playlist: Long?): Results {
+        val body = JSONObject().put("query", query)
+        if (playlist != null) body.put("playlist", playlist)
+        val o = JSONObject(call("POST", "search", body))
+        val hits = o.getJSONArray("hits").map { Hit(it.getLong("playlist"), it.getInt("index"), track(it.getJSONObject("track"))) }
+        return Results(o.getInt("count"), hits)
     }
 
     fun play(playlist: Long, index: Int) = post("play", "playlist" to playlist, "index" to index)

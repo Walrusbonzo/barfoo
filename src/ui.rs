@@ -1317,6 +1317,17 @@ impl Ui {
                 }
                 ok
             }
+            Call::Search(query, only) => {
+                let mut hits = remote::Hits::default();
+                for tab in self.tabs.borrow().iter().filter(|t| only.is_none_or(|o| o == t.id)) {
+                    for row in 0..tab.store.n_items() {
+                        if let Some(o) = tab.store.item(row) {
+                            hits.check(&query, tab.id, row as usize, &track_of(&o));
+                        }
+                    }
+                }
+                Ok(hits.json())
+            }
         }
     }
 

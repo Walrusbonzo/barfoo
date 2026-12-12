@@ -7,7 +7,7 @@
 //! year, codec, path); a leading '-' excludes a word.
 
 use super::{track_of, Ui};
-use crate::track::{fmt_time, Track};
+use crate::track::{fmt_time, matches, Track};
 use gtk::prelude::*;
 use gtk::glib;
 use gtk4 as gtk;
@@ -22,38 +22,6 @@ struct Hit {
     playlist: i64,
     row: u32,
     track: Arc<Track>,
-}
-
-fn field(t: &Track, name: &str) -> Option<String> {
-    Some(match name {
-        "artist" => t.artist.clone(),
-        "title" => t.display_title(),
-        "album" => t.album.clone(),
-        "year" | "date" => t.year.clone(),
-        "codec" => t.codec.clone(),
-        "path" | "file" => t.path.clone(),
-        _ => return None,
-    })
-}
-
-/// Does `t` match every term of `query`?
-pub fn matches(t: &Track, query: &str) -> bool {
-    let all = format!("{} {} {} {} {} {}", t.artist, t.display_title(), t.album, t.year, t.codec, t.path).to_lowercase();
-    query.split_whitespace().all(|term| {
-        let (negate, term) = match term.strip_prefix('-') {
-            Some(rest) if !rest.is_empty() => (true, rest),
-            _ => (false, term),
-        };
-        let term = term.to_lowercase();
-        let found = match term.split_once(':') {
-            Some((f, v)) if !v.is_empty() => match field(t, f) {
-                Some(text) => text.to_lowercase().contains(v),
-                None => all.contains(&term),
-            },
-            _ => all.contains(&term),
-        };
-        found != negate
-    })
 }
 
 pub fn open(ui: &Rc<Ui>) {
@@ -241,21 +209,4 @@ pub fn open(ui: &Rc<Ui>) {
     }
     win.present();
     entry.grab_focus();
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn query() {
-        let t = Track { artist: "Pink Floyd".into(), title: "Time".into(), album: "The Dark Side of the Moon".into(), year: "1973".into(), codec: "flac".into(), path: "/m/pf/04 Time.flac".into(), ..Default::default() };
-        assert!(matches(&t, "pink time"));
-        assert!(matches(&t, "FLOYD 1973"));
-        assert!(matches(&t, "album:dark"));
-        assert!(!matches(&t, "artist:dark"));
-        assert!(!matches(&t, "floyd -moon"));
-        assert!(matches(&t, "floyd -wall"));
-        assert!(!matches(&t, "zeppelin"));
-    }
 }

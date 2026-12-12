@@ -35,6 +35,33 @@ pub enum Call {
     Shuffle(bool),
     /// Amp volume (0-100) and/or mute.
     Volume(Option<u32>, Option<bool>),
+    /// Tracks matching a query, in one playlist or (None) in all of them.
+    Search(String, Option<i64>),
+}
+
+/// Search results sent at most; the count still covers every match.
+pub const SEARCH_SHOWN: usize = 500;
+
+/// Collects search results as the playlists are walked.
+#[derive(Default)]
+pub struct Hits {
+    count: usize,
+    hits: Vec<Value>,
+}
+
+impl Hits {
+    pub fn check(&mut self, query: &str, playlist: i64, index: usize, t: &Track) {
+        if crate::track::matches(t, query) {
+            self.count += 1;
+            if self.hits.len() < SEARCH_SHOWN {
+                self.hits.push(json!({ "playlist": playlist, "index": index, "track": track_json(t) }));
+            }
+        }
+    }
+
+    pub fn json(self) -> Value {
+        json!({ "count": self.count, "hits": self.hits })
+    }
 }
 
 pub type Reply = Result<Value, String>;
@@ -207,6 +234,14 @@ fn route(method: &str, path: &str, body: &Value, tx: &Sender<Request>) -> Reply 
                 return Err("level or muted is required".into());
             }
             Call::Volume(level, muted)
+        }
+        // {"query": "...", "playlist": id}; without a playlist every playlist is searched.
+        ("POST", ["api", "search"]) => {
+            let q = body["query"].as_str().unwrap_or("").trim().to_string();
+            if q.is_empty() {
+                return Ok(Hits::default().json());
+            }
+            Call::Search(q, body["playlist"].as_i64())
         }
         ("POST", ["api", "browse"]) => return browse(body["path"].as_str().unwrap_or("")),
         _ => return Err(format!("no such call: {method} {path}")),
@@ -421,8 +456,42 @@ impl Headless {
                 }
                 return ok;
             }
+            Call::Search(query, only) => {
+                let mut hits = Hits::default();
+                for (id, _) in self.db.playlists().map_err(e)? {
+                    if only.is_some_and(|o| o != id) {
+                        continue;
+                    }
+                    for (i, t) in self.db.tracks(id).map_err(e)?.iter().enumerate() {
+                        hits.check(&query, id, i, t);
+                    }
+                }
+                return Ok(hits.json());
+            }
         }
         self.rev += 1;
         ok
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn search_hits() {
+        let t = |artist: &str, title: &str| Track { artist: artist.into(), title: title.into(), ..Default::default() };
+        let mut hits = Hits::default();
+        for (i, tr) in [t("Pink Floyd", "Time"), t("Led Zeppelin", "Time"), t("Pink Floyd", "Money")].iter().enumerate() {
+            hits.check("floyd", 7, i, tr);
+        }
+        for i in 0..SEARCH_SHOWN + 5 {
+            hits.check("floyd", 8, i, &t("Pink Floyd", "Echoes"));
+        }
+        let v = hits.json();
+        assert_eq!(v["count"], SEARCH_SHOWN + 7);
+        assert_eq!(v["hits"].as_array().unwrap().len(), SEARCH_SHOWN);
+        assert_eq!((v["hits"][1]["playlist"].as_i64(), v["hits"][1]["index"].as_u64()), (Some(7), Some(2)));
+        assert_eq!(v["hits"][0]["track"]["title"], "Time");
     }
 }

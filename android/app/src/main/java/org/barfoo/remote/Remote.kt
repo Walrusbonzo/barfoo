@@ -23,10 +23,17 @@ class Remote(private val scope: CoroutineScope, private val foreground: () -> Bo
     var tracks by mutableStateOf(listOf<Track>())
         private set
     var message by mutableStateOf<String?>(null)
+    /** The search box's text, kept while the search screen is closed. */
+    var query by mutableStateOf("")
+    /** Goes up each time the playing track changes, so the list can scroll to it. */
+    var follow by mutableStateOf(0L)
+        private set
 
     private var api: Api? = null
     private var poll: Job? = null
     private var rev = -1L
+    /** The playing playlist and track last followed. */
+    private var followed: Pair<Long, Long>? = null
 
     fun connect(p: Player) {
         disconnect()
@@ -62,11 +69,20 @@ class Remote(private val scope: CoroutineScope, private val foreground: () -> Bo
         tracks = listOf()
         selected = null
         rev = -1
+        followed = null
     }
 
     private suspend fun refresh(a: Api) {
         val s = withContext(Dispatchers.IO) { a.status() }
         status = s
+        // Follow playback: a new track brings its playlist up and the list to it.
+        val playing = if (s.playlist != null && s.track != null) s.playlist to s.track.id else null
+        val moved = playing != null && playing != followed
+        followed = playing ?: followed
+        if (moved && selected != s.playlist) {
+            selected = s.playlist
+            rev = -1
+        }
         if (s.rev != rev) {
             val lists = withContext(Dispatchers.IO) { a.playlists() }
             playlists = lists
@@ -75,6 +91,7 @@ class Remote(private val scope: CoroutineScope, private val foreground: () -> Bo
             tracks = if (sel == null) listOf() else withContext(Dispatchers.IO) { a.tracks(sel) }
             rev = s.rev
         }
+        if (moved) follow++
     }
 
     fun select(playlist: Long) {
@@ -95,6 +112,11 @@ class Remote(private val scope: CoroutineScope, private val foreground: () -> Bo
                 message = e.message ?: "Request failed"
             }
         }
+    }
+
+    suspend fun search(query: String, playlist: Long?): Results {
+        val a = api ?: throw IllegalStateException("Not connected")
+        return withContext(Dispatchers.IO) { a.search(query, playlist) }
     }
 
     suspend fun browse(path: String): Folder {

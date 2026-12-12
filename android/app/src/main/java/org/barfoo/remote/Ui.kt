@@ -23,6 +23,9 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
@@ -53,7 +56,12 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.platform.LocalContext
@@ -61,6 +69,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.delay
 
 fun time(seconds: Double): String {
     val s = seconds.coerceAtLeast(0.0).toLong()
@@ -88,11 +97,13 @@ fun App(discovery: Discovery, foreground: () -> Boolean) {
     MaterialTheme(colorScheme = colors) {
         Surface(Modifier.fillMaxSize()) {
             Box(Modifier.fillMaxSize().safeDrawingPadding()) {
-                var browsing by remember { mutableStateOf(false) }
+                // 0 = playlists, 1 = adding music, 2 = search
+                var screen by remember { mutableStateOf(0) }
                 when {
                     remote.player == null -> PlayerList(discovery, remote)
-                    browsing -> Browser(remote) { browsing = false }
-                    else -> PlayerScreen(remote) { browsing = true }
+                    screen == 1 -> Browser(remote) { screen = 0 }
+                    screen == 2 -> Search(remote) { screen = 0 }
+                    else -> PlayerScreen(remote, browse = { screen = 1 }, search = { screen = 2 })
                 }
             }
         }
@@ -149,7 +160,7 @@ fun PlayerList(discovery: Discovery, remote: Remote) {
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-fun PlayerScreen(remote: Remote, browse: () -> Unit) {
+fun PlayerScreen(remote: Remote, browse: () -> Unit, search: () -> Unit) {
     val status = remote.status
     val selected = remote.selected
     var menu by remember { mutableStateOf(false) }
@@ -167,6 +178,7 @@ fun PlayerScreen(remote: Remote, browse: () -> Unit) {
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
+            Glyph(Shape.SEARCH, 48, search)
             FilterChip(
                 selected = status?.shuffle == true,
                 onClick = { val on = status?.shuffle != true; remote.act { it.shuffle(on) } },
@@ -221,7 +233,17 @@ fun PlayerScreen(remote: Remote, browse: () -> Unit) {
         }
 
         val playingId = if (status?.playlist == selected) status?.track?.id else null
-        LazyColumn(Modifier.weight(1f)) {
+        // Follow playback: each new track scrolls the list to it, a couple of rows down.
+        val list = rememberLazyListState()
+        LaunchedEffect(remote.follow) {
+            val s = remote.status ?: return@LaunchedEffect
+            val i = s.index ?: return@LaunchedEffect
+            if (remote.follow == 0L || s.playlist != remote.selected || i >= remote.tracks.size) return@LaunchedEffect
+            val target = (i - 2).coerceAtLeast(0)
+            val near = list.layoutInfo.visibleItemsInfo.any { kotlin.math.abs(it.index - target) < 30 }
+            if (near) list.animateScrollToItem(target) else list.scrollToItem(target)
+        }
+        LazyColumn(Modifier.weight(1f), state = list) {
             if (remote.tracks.isEmpty()) {
                 item {
                     Text(
@@ -375,13 +397,13 @@ fun NowPlaying(remote: Remote) {
     }
 }
 
-enum class Shape { PLAY, PAUSE, STOP, NEXT, PREV }
+enum class Shape { PLAY, PAUSE, STOP, NEXT, PREV, SEARCH }
 
 /** A transport button, drawn rather than taken from an icon font. */
 @Composable
-fun Glyph(shape: Shape, onClick: () -> Unit) {
+fun Glyph(shape: Shape, box: Int = 64, onClick: () -> Unit) {
     val color = MaterialTheme.colorScheme.onSurface
-    IconButton(onClick = onClick, modifier = Modifier.size(64.dp)) {
+    IconButton(onClick = onClick, modifier = Modifier.size(box.dp)) {
         Canvas(Modifier.size(22.dp)) {
             val w = size.width
             val h = size.height
@@ -409,6 +431,11 @@ fun Glyph(shape: Shape, onClick: () -> Unit) {
                 Shape.PREV -> {
                     triangle(w * 0.95f, w * 0.25f)
                     bar(w * 0.05f, w * 0.17f)
+                }
+                Shape.SEARCH -> {
+                    val stroke = w * 0.12f
+                    drawCircle(color, radius = w * 0.3f, center = Offset(w * 0.4f, h * 0.4f), style = Stroke(stroke))
+                    drawLine(color, Offset(w * 0.62f, h * 0.62f), Offset(w * 0.92f, h * 0.92f), strokeWidth = stroke * 1.3f)
                 }
             }
         }
@@ -498,6 +525,123 @@ fun Browser(remote: Remote, close: () -> Unit) {
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Search the player's playlists, with the same rules as its search window: every word must
+ * appear somewhere in the track, `artist:name` limits a word to one field, `-word` excludes it.
+ * Tapping a result plays it; the playlist then follows it.
+ */
+@Composable
+fun Search(remote: Remote, close: () -> Unit) {
+    val prefs = LocalContext.current.getSharedPreferences("barfoo", Context.MODE_PRIVATE)
+    var all by remember { mutableStateOf(prefs.getBoolean("search.all", false)) }
+    var results by remember { mutableStateOf<Results?>(null) }
+    var error by remember { mutableStateOf<String?>(null) }
+    val playlist = remote.selected
+    val query = remote.query
+    val names = remote.playlists.associate { it.id to it.name }
+    val focus = remember { FocusRequester() }
+    val keyboard = LocalSoftwareKeyboardController.current
+    BackHandler(onBack = close)
+
+    LaunchedEffect(Unit) { focus.requestFocus() }
+    LaunchedEffect(query, all, playlist) {
+        if (query.isBlank()) {
+            results = null
+            return@LaunchedEffect
+        }
+        // Wait for a pause in the typing.
+        delay(250)
+        try {
+            results = remote.search(query.trim(), if (all) null else playlist)
+            error = null
+        } catch (e: Exception) {
+            error = e.message ?: "Search failed"
+        }
+    }
+
+    Column(Modifier.fillMaxSize()) {
+        Row(Modifier.padding(horizontal = 4.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+            TextButton(onClick = close) { Text("←", style = MaterialTheme.typography.titleLarge) }
+            OutlinedTextField(
+                value = query,
+                onValueChange = { remote.query = it },
+                placeholder = { Text("Artist, title, album, year…") },
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                keyboardActions = KeyboardActions(onSearch = { keyboard?.hide() }),
+                modifier = Modifier.weight(1f).padding(end = 8.dp).focusRequester(focus),
+            )
+        }
+        Row(Modifier.padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+            FilterChip(
+                selected = !all,
+                onClick = { all = false; prefs.edit().putBoolean("search.all", false).apply() },
+                label = { Text("This playlist") },
+            )
+            Spacer(Modifier.width(8.dp))
+            FilterChip(
+                selected = all,
+                onClick = { all = true; prefs.edit().putBoolean("search.all", true).apply() },
+                label = { Text("All playlists") },
+            )
+            Spacer(Modifier.weight(1f))
+            val r = results
+            Text(
+                when {
+                    query.isBlank() || r == null -> ""
+                    r.count == 0 -> "No matches"
+                    r.count > r.hits.size -> "${r.count} matches, first ${r.hits.size}"
+                    r.count == 1 -> "1 match"
+                    else -> "${r.count} matches"
+                },
+                style = MaterialTheme.typography.labelMedium,
+            )
+        }
+        HorizontalDivider(Modifier.padding(top = 4.dp))
+        error?.let { Text(it, Modifier.padding(16.dp), color = MaterialTheme.colorScheme.error) }
+        if (query.isBlank()) {
+            Text(
+                "Every word must match. artist:name, album:name or year:1973 limit a word to one field; -word leaves matches out.",
+                Modifier.fillMaxWidth().padding(32.dp),
+                textAlign = TextAlign.Center,
+                style = MaterialTheme.typography.bodySmall,
+            )
+        }
+        LazyColumn(Modifier.weight(1f)) {
+            items(results?.hits ?: listOf(), key = { "${it.playlist}:${it.index}" }) { h ->
+                val t = h.track
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .clickable {
+                            keyboard?.hide()
+                            remote.act { it.play(h.playlist, h.index) }
+                            close()
+                        }
+                        .padding(horizontal = 16.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text(t.title, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        val where = if (all) names[h.playlist] ?: "" else ""
+                        Text(
+                            listOf(t.artist, t.album, t.year, where).filter { it.isNotEmpty() }.joinToString(" · "),
+                            style = MaterialTheme.typography.bodySmall,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    Spacer(Modifier.width(12.dp))
+                    Column(horizontalAlignment = Alignment.End) {
+                        Text(time(t.duration), style = MaterialTheme.typography.bodyMedium)
+                        Text(format(t), style = MaterialTheme.typography.labelSmall)
+                    }
                 }
             }
         }
