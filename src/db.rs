@@ -197,6 +197,54 @@ impl Db {
         let _ = self.conn.execute("INSERT OR REPLACE INTO settings(key, value) VALUES(?1, ?2)", params![key, value]);
     }
 
+    /// Tidy up (when barfoo closes): drop cached pictures and picture choices of folders no
+    /// playlist uses any more, let SQLite refresh its query statistics, fold the write-ahead
+    /// log back in, and rewrite the file when over a fifth of it is free space. Returns what
+    /// was done, for the log.
+    pub fn housekeeping(&self) -> Result<String> {
+        use std::collections::HashSet;
+        use std::path::Path;
+        // The folders whose picture a playlist row shows (a Blu-ray folder's sits beside BDMV/).
+        let mut dirs: HashSet<String> = HashSet::new();
+        let mut st = self.conn.prepare("SELECT DISTINCT path FROM tracks")?;
+        for path in st.query_map([], |r| r.get::<_, String>(0))?.flatten() {
+            let dir = if crate::bluray::is_folder_disc(&path) {
+                crate::bluray::root(&path)
+            } else {
+                Path::new(&path).parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default()
+            };
+            dirs.insert(dir);
+        }
+        let parent = |p: &str| Path::new(p).parent().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
+        let art: Vec<String> = self.conn.prepare("SELECT path FROM art")?.query_map([], |r| r.get(0))?.flatten().collect();
+        let stale_art: Vec<&String> = art.iter().filter(|p| !dirs.contains(&parent(p))).collect();
+        let picks: Vec<String> = self.conn.prepare("SELECT key FROM settings WHERE key LIKE 'art.%'")?.query_map([], |r| r.get(0))?.flatten().collect();
+        let stale_picks: Vec<&String> = picks.iter().filter(|k| !dirs.contains(&k[4..])).collect();
+        if !stale_art.is_empty() || !stale_picks.is_empty() {
+            let tx = self.conn.unchecked_transaction()?;
+            for p in &stale_art {
+                tx.execute("DELETE FROM art WHERE path=?1", [p])?;
+            }
+            for k in &stale_picks {
+                tx.execute("DELETE FROM settings WHERE key=?1", [k])?;
+            }
+            tx.commit()?;
+        }
+        let mut done = vec![format!("{} unused pictures and {} picture choices removed", stale_art.len(), stale_picks.len())];
+        self.conn.execute_batch("PRAGMA optimize;")?;
+        let pages: i64 = self.conn.query_row("PRAGMA page_count", [], |r| r.get(0))?;
+        let free: i64 = self.conn.query_row("PRAGMA freelist_count", [], |r| r.get(0))?;
+        if pages > 0 && free * 5 > pages {
+            // Another connection busy reading (the picture loader) just means next time.
+            match self.conn.execute_batch("VACUUM;") {
+                Ok(()) => done.push(format!("rewritten, {} MB freed", free * 4096 / 1_048_576)),
+                Err(e) => done.push(format!("rewrite skipped: {e}")),
+            }
+        }
+        let _ = self.conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+        Ok(done.join("; "))
+    }
+
     /// A file was deleted: drop its entries from every playlist.
     pub fn delete_path(&self, path: &str) -> Result<()> {
         self.conn.execute("DELETE FROM tracks WHERE path=?1", [path])?;

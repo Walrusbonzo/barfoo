@@ -1995,6 +1995,12 @@ fn build(app: &gtk::Application) {
                 db.set_setting("ui.width", &w.width().to_string());
                 db.set_setting("ui.height", &w.height().to_string());
             }
+            // The window goes first; the database is tidied after.
+            w.set_visible(false);
+            match db.housekeeping() {
+                Ok(done) => eprintln!("barfoo: database: {done}"),
+                Err(e) => eprintln!("barfoo: database housekeeping: {e:#}"),
+            }
             glib::Propagation::Proceed
         });
         // Also every few seconds, so a run stopped from the terminal keeps its place.
