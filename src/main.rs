@@ -280,6 +280,66 @@ fn main() {
             }
             Err(e) => eprintln!("{e:#}"),
         },
+        // dstbench <sacd.iso> [frames] [stereo|multi]: time barfoo's DST decoder on frames held in memory
+        Some("dstbench") if args.len() > 1 => match sacd::open_disc(&args[1]) {
+            Ok(d) => {
+                let want: usize = args.get(2).and_then(|n| n.parse().ok()).unwrap_or(1500);
+                println!("decoder build: {}", dst::DstDecoder::tier());
+                for (name, area) in [("stereo", &d.stereo), ("multi", &d.multi)] {
+                    let Some(a) = area.as_ref().filter(|a| a.dst) else { continue };
+                    if args.get(3).is_some_and(|only| only != name) {
+                        continue;
+                    }
+                    let t = &a.tracks[a.tracks.len() / 2];
+                    let mut r = sacd::FrameReader::new(&args[1], a, t.start_lsn + t.length_lsn / 3).unwrap();
+                    let frames: Vec<_> = (0..want).map_while(|_| r.next().ok().flatten()).collect();
+                    let ch = a.channels as usize;
+                    let mut dst = dst::DstDecoder::new(ch, (a.dsd_rate / 8 / 75) as usize);
+                    let mut out = vec![0u8; dst.frame_bytes()];
+                    let (mut best, mut bad, mut plain) = (f64::MAX, 0, 0);
+                    let mut sum = <md5::Md5 as md5::Digest>::new();
+                    let mut tables = [0usize; 17];
+                    for pass in 0..5 {
+                        let t0 = std::time::Instant::now();
+                        for f in &frames {
+                            let ok = dst.decode(&f.data, &mut out).is_ok();
+                            if pass == 0 {
+                                md5::Digest::update(&mut sum, &out);
+                                bad += !ok as usize;
+                                plain += dst.last_orders().is_empty() as usize;
+                                for o in dst.last_orders() {
+                                    tables[o.div_ceil(8)] += 1;
+                                }
+                            }
+                        }
+                        best = best.min(t0.elapsed().as_secs_f64());
+                    }
+                    let n = frames.len() as f64;
+                    let packed: usize = frames.iter().map(|f| f.data.len()).sum();
+                    println!(
+                        "{name}: {ch} ch, {} frames ({:.1} s of audio), ratio {:.2}, {bad} failed, {plain} plain DSD",
+                        frames.len(),
+                        n / 75.0,
+                        n * dst.frame_bytes() as f64 / packed as f64
+                    );
+                    println!(
+                        "  {:.3} s  = {:.1}x real time, {:.0} frames/s, {:.1} ns per bit, {:.1} MB/s of DSD out",
+                        best,
+                        n / 75.0 / best,
+                        n / best,
+                        best * 1e9 / (n * dst.frame_bytes() as f64 * 8.0),
+                        n * dst.frame_bytes() as f64 / best / 1e6
+                    );
+                    let total: usize = tables.iter().sum();
+                    let mean = tables.iter().enumerate().map(|(k, c)| k * c).sum::<usize>() as f64 / total.max(1) as f64;
+                    let hist: Vec<String> = tables.iter().enumerate().filter(|(_, c)| **c > 0).map(|(k, c)| format!("{k}:{:.0}%", 100.0 * *c as f64 / total as f64)).collect();
+                    println!("  lookup tables needed per filter (of 16): mean {mean:.1}  [{}]", hist.join(" "));
+                    let hex: String = md5::Digest::finalize(sum).iter().map(|b| format!("{b:02x}")).collect();
+                    println!("  output md5 {hex}");
+                }
+            }
+            Err(e) => eprintln!("{e:#}"),
+        },
         // serve <paths...>: publish tracks on the media server and print their URLs (testing)
         Some("serve") => {
             let server = httpd::Server::start(config::DLNA_PORT).expect("start server");

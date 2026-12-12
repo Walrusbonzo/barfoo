@@ -1,0 +1,65 @@
+# barfoo: notes for Claude
+
+## FFmpeg: dynamically linked, not bundled
+
+`ffmpeg-next` is built without its `static` feature, so barfoo links against the system's
+FFmpeg shared libraries (`libavcodec`, `libavformat`, `libavutil`, `libswresample`), plus
+`libbluray`. Check with `ldd target/release/barfoo`.
+
+- Decoding is done by the distro's FFmpeg. A minor FFmpeg update is picked up without a
+  rebuild. A major version change (new `.so` number) needs one.
+- The binary is not portable to systems without a compatible FFmpeg.
+- Don't make FFmpeg static or add heavy crates without asking: the user objects to binary
+  growth. External tools (curl, ffmpeg, metaflac, flac, wavpack, lame) are run as subprocesses.
+
+## What FFmpeg decodes vs what barfoo does itself
+
+FFmpeg does all ordinary codec decoding and demuxing: FLAC, ALAC, APE, WavPack, TTA, TAK, WMA
+Lossless, PCM; MP3, AAC, Vorbis, Opus, Musepack, WMA; AC-3, E-AC-3, DTS/DTS-HD (`dca`),
+TrueHD, MLP, DSD, DST; containers such as Matroska, MP4, Ogg, DSF/DFF. Its spdif muxer builds
+the IEC 61937 bursts for HDMI passthrough ([src/spdif.rs](src/spdif.rs)).
+
+barfoo's own code covers what FFmpeg doesn't:
+
+| Area | barfoo | FFmpeg |
+|---|---|---|
+| SACD ISO | TOC, areas, disc text, DSD/DST frame extraction ([src/sacd.rs](src/sacd.rs)) | DSD to PCM |
+| DST | Own decoder ported from libdstdec, the default ([src/dst.rs](src/dst.rs)) | Its `dst` decoder exists but isn't used by default |
+| DVD-Audio ISO | ISO 9660, ATS title tables, AOB demux ([src/dvda.rs](src/dvda.rs)) | MLP / PCM decoding |
+| Blu-ray | Playlists, chapters, streams via libbluray ([src/bluray.rs](src/bluray.rs)) | Demux through `bluray:` and decode |
+| Native DSD over DLNA | DSF packaging on the fly, 5.0 padded to 5.1 ([src/dsdpad.rs](src/dsdpad.rs)) | None |
+| Cue sheets | Parser ([src/cue.rs](src/cue.rs)) | Decodes the underlying file |
+| MP3 repair | Frame scan and Xing/LAME rebuild ([src/mp3fix.rs](src/mp3fix.rs)) | None |
+| ReplayGain | BS.1770 measurement ([src/rg.rs](src/rg.rs)) | Decoding |
+
+Integer PCM from FFmpeg is passed through unchanged, left-justified in i32
+([src/decode.rs](src/decode.rs)), which keeps lossless playback bit-perfect. Only float-output
+codecs (lossy formats, DSD) are converted.
+
+Adding folders only picks up the extensions in `AUDIO_EXTS` ([src/config.rs](src/config.rs)),
+a narrower set than FFmpeg can decode.
+
+## Machines barfoo has to run on
+
+One binary per architecture, no `target-cpu=native`: CPU-specific code is chosen at run time.
+
+- Ryzen 7 7800X3D (Zen 4, has AVX-512): the development machine.
+- A Zen 2 Epyc: AVX2, no AVX-512.
+- An ARM tablet running Fedora for ARM (aarch64): none of the x86 code paths apply.
+
+Any x86-only fast path needs a portable path beside it that stays correct and reasonably fast.
+
+## DST decoder ([src/dst.rs](src/dst.rs))
+
+- Two builds of the bit loop, chosen at run time: AVX2 (+BMI/LZCNT) and a portable one.
+  `BARFOO_DST=plain` forces the portable one, which is how to test it on an x86 machine.
+- `barfoo dstbench <sacd.iso> [frames] [stereo|multi]` times the decoder on frames held in
+  memory and prints an MD5 of the output. The MD5 must not change when the decoder does.
+- `cargo test dst::` checks that every build decodes the same bits, against fixed checksums.
+- Measured on the 7800X3D, stereo / 5.1, as multiples of real time: AVX2 about 41 / 15 to 17,
+  portable about 27 / 9 to 11. The table-lookup decoder this replaced did 24 / 7 to 9.
+- Tried and dropped: an AVX-512 (VNNI) build of the sums was slower than AVX2 on Zen 4.
+- The loop is limited by instructions per bit and by the arithmetic decoder's serial chain.
+  Calls or panics inside the loop push its state onto the stack and cost a lot.
+- Not checked on ARM: the portable path is plain Rust and has only been compiled and run
+  on x86.
