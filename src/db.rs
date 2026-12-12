@@ -168,6 +168,26 @@ impl Db {
         Ok(())
     }
 
+    /// `update_meta` for many tracks in one transaction.
+    pub fn update_meta_many(&mut self, tracks: &[Track]) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        {
+            let mut st = tx.prepare(
+                "UPDATE tracks SET title=?2, artist=?3, album=?4, track_no=?5, year=?6, disc=?8, album_artist=?9,
+                 genre=?10, composer=?11, comment=?12, track_gain=?13, track_peak=?14, album_gain=?15, album_peak=?16,
+                 bitrate=?17, size=?18
+                 WHERE path=?1 AND subtrack=?7",
+            )?;
+            for t in tracks {
+                st.execute(params![t.path, t.title, t.artist, t.album, t.track_no, t.year, t.subtrack, t.disc, t.album_artist,
+                    t.genre, t.composer, t.comment, t.track_gain, t.track_peak, t.album_gain, t.album_peak,
+                    t.bitrate, t.size as i64])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Remembered dialog choices.
     pub fn setting(&self, key: &str) -> Option<String> {
         self.conn.query_row("SELECT value FROM settings WHERE key=?1", [key], |r| r.get(0)).ok()

@@ -58,6 +58,7 @@ struct Ui {
     win: gtk::ApplicationWindow,
     notebook: gtk::Notebook,
     status: gtk::Label,
+    progress: gtk::Label,
     seek: gtk::Scale,
     tabs: RefCell<Vec<Tab>>,
     db: RefCell<Db>,
@@ -358,44 +359,197 @@ impl Ui {
     }
 
     /// Entries added before barfoo kept bitrate, size, ReplayGain and the other column data
-    /// (bitrate 0) are read again from their files in the background, a file at a time, and
-    /// their rows and saved entries filled in.
+    /// (bitrate 0) are read again from their files in the background, two at a time, and
+    /// their rows and saved entries filled in, in batches. The status bar counts down.
     fn fill_details(self: &Rc<Self>) {
+        let mut seen = std::collections::HashSet::new();
         let mut paths: Vec<String> = Vec::new();
         for tab in self.tabs.borrow().iter() {
             for i in 0..tab.store.n_items() {
                 if let Some(o) = tab.store.item(i) {
                     let t = track_of(&o);
-                    if t.bitrate == 0 && !paths.contains(&t.path) {
+                    if t.bitrate == 0 && seen.insert(t.path.clone()) {
                         paths.push(t.path.clone());
                     }
                 }
             }
         }
+        self.refresh_paths(paths, "Updating track details");
+    }
+
+    /// Playlist menu > Refresh playlist: read every file in the playlist again.
+    fn refresh_playlist(self: &Rc<Self>) {
+        let Some(i) = self.current_tab() else { return };
+        let mut seen = std::collections::HashSet::new();
+        let paths: Vec<String> = {
+            let tabs = self.tabs.borrow();
+            let store = &tabs[i].store;
+            (0..store.n_items()).filter_map(|r| store.item(r)).map(|o| track_of(&o).path.clone()).filter(|p| seen.insert(p.clone())).collect()
+        };
+        self.refresh_paths(paths, "Refreshing playlist");
+    }
+
+    /// Read these files again in the background, the number of parallel reads tuned as it
+    /// goes, and fill in their rows and saved entries in batches; progress in the status bar.
+    fn refresh_paths(self: &Rc<Self>, paths: Vec<String>, what: &'static str) {
         if paths.is_empty() {
             return;
         }
-        let (tx, rx) = channel();
-        std::thread::spawn(move || {
-            for p in paths {
-                if let Ok(fresh) = crate::decode::probe(&p) {
-                    if tx.send((p, fresh)).is_err() {
+        let total = paths.len();
+        let queue = Arc::new(std::sync::Mutex::new(paths));
+        let (tx, rx) = channel::<(String, Vec<Track>)>();
+        // Up to MAX readers; only the first `active` work. The number is tuned as it goes:
+        // more while that makes it faster, fewer when it stops helping.
+        const MAX: usize = 24;
+        let active = Arc::new(std::sync::atomic::AtomicUsize::new(2));
+        for n in 0..MAX {
+            let (queue, tx, active) = (queue.clone(), tx.clone(), active.clone());
+            std::thread::spawn(move || loop {
+                if n >= active.load(std::sync::atomic::Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(200));
+                    if queue.lock().unwrap().is_empty() {
                         return;
+                    }
+                    continue;
+                }
+                let Some(p) = queue.lock().unwrap().pop() else { return };
+                let fresh = crate::decode::probe(&p).unwrap_or_default();
+                if tx.send((p, fresh)).is_err() {
+                    return;
+                }
+            });
+        }
+        drop(tx);
+        let weak = Rc::downgrade(self);
+        let mut done = 0usize;
+        // Tuning: files per second over each 4-second window, compared with the last one.
+        let mut window = (std::time::Instant::now(), 0usize);
+        let mut last_rate = 0.0f64;
+        let mut step: i32 = 1;
+        let mut rate_shown = 0.0f64;
+        glib::timeout_add_local(Duration::from_millis(700), move || {
+            let Some(ui) = weak.upgrade() else { return glib::ControlFlow::Break };
+            let mut batch: std::collections::HashMap<String, Vec<Track>> = std::collections::HashMap::new();
+            let mut finished = false;
+            loop {
+                match rx.try_recv() {
+                    Ok((p, fresh)) => {
+                        done += 1;
+                        window.1 += 1;
+                        batch.insert(p, fresh);
+                        if batch.len() >= 5000 {
+                            break;
+                        }
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(_) => {
+                        finished = true;
+                        break;
                     }
                 }
             }
-        });
-        let weak = Rc::downgrade(self);
-        glib::timeout_add_local(Duration::from_millis(250), move || {
-            let Some(ui) = weak.upgrade() else { return glib::ControlFlow::Break };
-            loop {
-                match rx.try_recv() {
-                    Ok((path, fresh)) => ui.apply_reprobe(&path, &fresh),
-                    Err(std::sync::mpsc::TryRecvError::Empty) => return glib::ControlFlow::Continue,
-                    Err(_) => return glib::ControlFlow::Break,
+            ui.apply_reprobe_batch(&batch);
+            if finished {
+                ui.progress.set_text("");
+                // Rows on screen were updated in place: have them drawn again.
+                for tab in ui.tabs.borrow().iter() {
+                    let n = tab.store.n_items();
+                    tab.store.items_changed(0, n, n);
                 }
+                return glib::ControlFlow::Break;
             }
+            let secs = window.0.elapsed().as_secs_f64();
+            if secs >= 4.0 {
+                let rate = window.1 as f64 / secs;
+                let n = active.load(std::sync::atomic::Ordering::Relaxed) as i32;
+                // Hill-climb: keep going the same way while it helps, turn round when it doesn't.
+                if last_rate > 0.0 && rate < last_rate * 0.97 {
+                    step = -step;
+                }
+                let next = (n + step).clamp(1, MAX as i32);
+                active.store(next as usize, std::sync::atomic::Ordering::Relaxed);
+                last_rate = rate;
+                rate_shown = rate;
+                window = (std::time::Instant::now(), 0);
+            }
+            let n = active.load(std::sync::atomic::Ordering::Relaxed);
+            let speed = if rate_shown > 0.0 { format!(" · {rate_shown:.0} files/s") } else { String::new() };
+            ui.progress.set_text(&format!(
+                "{what}: {} of {total} left · {n} file{} at a time{speed}",
+                total - done,
+                if n == 1 { "" } else { "s" }
+            ));
+            glib::ControlFlow::Continue
         });
+    }
+
+    /// Many files' fresh information at once: one pass over the playlists, one transaction.
+    /// Rows are updated in place, so selection and scroll position stay as they are while
+    /// this runs; rows on screen show the new details when next drawn.
+    fn apply_reprobe_batch(&self, batch: &std::collections::HashMap<String, Vec<Track>>) {
+        if batch.is_empty() {
+            return;
+        }
+        let fresh = |t: &Track| -> Track {
+            let found = batch.get(&t.path).map(Vec::as_slice).unwrap_or_default();
+            // A bitrate of at least 1 marks the entry as done, so it isn't read again next start.
+            match found.iter().find(|n| n.subtrack == t.subtrack) {
+                Some(new) => Track {
+                    title: new.title.clone(),
+                    artist: new.artist.clone(),
+                    album: new.album.clone(),
+                    track_no: new.track_no.clone(),
+                    year: new.year.clone(),
+                    disc: new.disc.clone(),
+                    album_artist: new.album_artist.clone(),
+                    genre: new.genre.clone(),
+                    composer: new.composer.clone(),
+                    comment: new.comment.clone(),
+                    track_gain: new.track_gain.clone(),
+                    track_peak: new.track_peak.clone(),
+                    album_gain: new.album_gain.clone(),
+                    album_peak: new.album_peak.clone(),
+                    bitrate: new.bitrate.max(1),
+                    size: new.size,
+                    ..t.clone()
+                },
+                // A cue-sheet track (its audio file read alone is one whole-file track): the
+                // file's details, its share of the size, and its own titles kept.
+                None => match found.iter().find(|n| n.subtrack == 0) {
+                    Some(file) => Track {
+                        album_artist: if t.album_artist.is_empty() { file.album_artist.clone() } else { t.album_artist.clone() },
+                        genre: file.genre.clone(),
+                        composer: file.composer.clone(),
+                        comment: file.comment.clone(),
+                        album_gain: file.album_gain.clone(),
+                        album_peak: file.album_peak.clone(),
+                        bitrate: file.bitrate.max(1),
+                        size: if file.duration > 0.0 { (file.size as f64 * t.duration / file.duration) as u64 } else { 0 },
+                        ..t.clone()
+                    },
+                    // The file couldn't be read (gone, or not audio): marked done as it is.
+                    None => Track { bitrate: t.bitrate.max(1), ..t.clone() },
+                },
+            }
+        };
+        let mut save: Vec<Track> = Vec::new();
+        let mut saved = std::collections::HashSet::new();
+        for tab in self.tabs.borrow().iter() {
+            for i in 0..tab.store.n_items() {
+                let Some(obj) = tab.store.item(i) else { continue };
+                let Some(boxed) = obj.downcast_ref::<glib::BoxedAnyObject>() else { continue };
+                if !batch.contains_key(&boxed.borrow::<Arc<Track>>().path) {
+                    continue;
+                }
+                let t = fresh(&boxed.borrow::<Arc<Track>>());
+                if saved.insert((t.path.clone(), t.subtrack)) {
+                    save.push(t.clone());
+                }
+                *boxed.borrow_mut::<Arc<Track>>() = Arc::new(t);
+            }
+        }
+        let _ = self.db.borrow_mut().update_meta_many(&save);
+        self.changed();
     }
 
     /// Carry on with the track that was playing when barfoo last closed, from where it was
@@ -636,6 +790,7 @@ impl Ui {
         lists.append(Some("Rename playlist…"), Some("app.rename-playlist"));
         lists.append(Some("Remove playlist"), Some("app.remove-playlist"));
         lists.append(Some("Search…"), Some("app.search"));
+        lists.append(Some("Refresh playlist"), Some("app.refresh-playlist"));
         lists.append_submenu(Some("Sort"), &sort_menu());
         menu.append_section(None, &lists);
         let add = gio::Menu::new();
@@ -794,12 +949,28 @@ impl Ui {
     fn update_tracks(&self, f: impl Fn(&Track) -> Option<Track>) {
         let tabs = self.tabs.borrow();
         for tab in tabs.iter() {
-            let mut changed = false;
-            for i in 0..tab.store.n_items() {
+            let n = tab.store.n_items();
+            let mut rows: Vec<glib::Object> = Vec::with_capacity(n as usize);
+            let mut changes = 0;
+            for i in 0..n {
                 let Some(obj) = tab.store.item(i) else { continue };
-                if let Some(t) = f(&track_of(&obj)) {
-                    tab.store.splice(i, 1, &[glib::BoxedAnyObject::new(Arc::new(t))]);
-                    changed = true;
+                match f(&track_of(&obj)) {
+                    Some(t) => {
+                        rows.push(glib::BoxedAnyObject::new(Arc::new(t)).upcast());
+                        changes += 1;
+                    }
+                    None => rows.push(obj),
+                }
+            }
+            let changed = changes > 0;
+            if changes > 50 {
+                // Many rows at once: swap them all in one go rather than one by one.
+                tab.store.splice(0, n, &rows);
+            } else if changed {
+                for (i, obj) in rows.iter().enumerate() {
+                    if tab.store.item(i as u32).as_ref() != Some(obj) {
+                        tab.store.splice(i as u32, 1, std::slice::from_ref(obj));
+                    }
                 }
             }
             if changed && self.playing.get().is_some_and(|(p, _)| p == tab.id) {
@@ -1483,12 +1654,21 @@ fn build(app: &gtk::Application) {
     status.set_margin_top(2);
     status.set_margin_bottom(2);
     status.set_ellipsize(pango::EllipsizeMode::End);
+    status.set_hexpand(true);
+    // Background work (the track-details refresh) reports here, beside the playback status.
+    let progress = gtk::Label::new(None);
+    progress.set_xalign(1.0);
+    progress.set_margin_end(8);
+    progress.add_css_class("dim-label");
+    let status_row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+    status_row.append(&status);
+    status_row.append(&progress);
 
     let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
     root.append(&toolbar);
     root.append(&notebook);
     root.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
-    root.append(&status);
+    root.append(&status_row);
     win.set_child(Some(&root));
 
     let (scan_tx, scan_rx) = channel();
@@ -1501,6 +1681,7 @@ fn build(app: &gtk::Application) {
         win: win.clone(),
         notebook,
         status,
+        progress,
         seek: seek.clone(),
         tabs: RefCell::new(Vec::new()),
         db: RefCell::new(db),
@@ -1561,6 +1742,7 @@ fn build(app: &gtk::Application) {
     };
     action("add-files", &["<Ctrl>o"], Box::new(|ui| ui.pick(false)));
     action("search", &["<Ctrl>f"], Box::new(|ui| search::open(ui)));
+    action("refresh-playlist", &["F5"], Box::new(|ui| ui.refresh_playlist()));
     {
         let a = gio::SimpleAction::new("art-choose", Some(glib::VariantTy::STRING));
         let u = ui.clone();
