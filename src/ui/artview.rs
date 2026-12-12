@@ -244,6 +244,11 @@ impl Ui {
     pub(super) fn art_choose(&self, target: &str) {
         let Some((dir, name)) = target.split_once('\u{1f}') else { return };
         self.db.borrow().set_setting(&format!("art.{dir}"), name);
+        self.art_refresh(dir);
+    }
+
+    /// Load a folder's picture again (after one was added or changed).
+    pub(super) fn art_refresh(&self, dir: &str) {
         self.art.textures.borrow_mut().remove(dir);
         self.art.pending.borrow_mut().remove(dir);
         self.art_request(dir);

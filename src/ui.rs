@@ -20,6 +20,7 @@ mod actions;
 mod artview;
 mod search;
 mod dialogs;
+mod lookup;
 
 /// Called on a right-click in a playlist row: row, widget clicked, position within it.
 type MenuFn = Rc<dyn Fn(u32, &gtk::Widget, f64, f64)>;
@@ -702,7 +703,7 @@ impl Ui {
         for a in ["optimize", "minimize", "rewrite-tags", "remove-tags", "sanitize", "remove-pictures"] {
             enable(a, writable > 0);
         }
-        for a in ["rg-remove", "auto-track", "format-fields", "fill-values", "properties", "rg-tracks", "rg-tags", "rg-folders"] {
+        for a in ["rg-remove", "auto-track", "format-fields", "fill-values", "mb-lookup", "properties", "rg-tracks", "rg-tags", "rg-folders"] {
             enable(a, taggable > 0);
         }
         enable("rg-album", taggable > 1);
@@ -1583,6 +1584,8 @@ fn context_model(read_only: bool) -> gio::Menu {
         ("Auto track number", "app.auto-track"),
         ("Format from other fields…", "app.format-fields"),
         ("Automatically fill values…", "app.fill-values"),
+    ], &[
+        ("Look up on MusicBrainz…", "app.mb-lookup"),
     ]]);
     sub("Utilities", &[
         &[("Optimize file layout", "app.optimize"), ("Optimize file layout + minimize file size", "app.minimize")],
@@ -1885,6 +1888,7 @@ fn build(app: &gtk::Application) {
     action("auto-track", &[], Box::new(|ui| actions::auto_track_number(ui)));
     action("format-fields", &[], Box::new(|ui| actions::format_from_fields(ui)));
     action("fill-values", &[], Box::new(|ui| actions::fill_values(ui)));
+    action("mb-lookup", &[], Box::new(|ui| lookup::open(ui)));
     action("optimize", &[], Box::new(|ui| actions::optimize(ui, false)));
     action("minimize", &[], Box::new(|ui| actions::optimize(ui, true)));
     action("rewrite-tags", &[], Box::new(|ui| actions::rewrite_tags(ui)));

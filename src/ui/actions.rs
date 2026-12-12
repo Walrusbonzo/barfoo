@@ -81,7 +81,7 @@ fn writable(ui: &Ui) -> Vec<Track> {
 
 /// The selection's taggable tracks: files, and SACD / DVD-Audio image tracks (tags in the
 /// XML beside the image), one entry per track.
-fn taggable(ui: &Ui) -> Vec<Track> {
+pub(super) fn taggable(ui: &Ui) -> Vec<Track> {
     let mut seen = HashSet::new();
     selected(ui).into_iter().filter(|t| tags::taggable(t) && seen.insert((t.path.clone(), t.subtrack))).collect()
 }
@@ -89,7 +89,7 @@ fn taggable(ui: &Ui) -> Vec<Track> {
 /// Run `work` on each file in the background with a progress window, then read the files
 /// back so the playlist shows what changed. The window closes by itself unless something
 /// failed.
-fn batch(ui: &Rc<Ui>, title: &str, tracks: Vec<Track>, work: impl Fn(usize, &Track) -> anyhow::Result<()> + Send + 'static) {
+pub(super) fn batch(ui: &Rc<Ui>, title: &str, tracks: Vec<Track>, work: impl Fn(usize, &Track) -> anyhow::Result<()> + Send + 'static) {
     if tracks.is_empty() {
         return message(ui, "None of the selected files can be changed this way (disc images, cue sheets and some formats can't).");
     }

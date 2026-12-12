@@ -13,6 +13,8 @@ mod dst;
 mod dvda;
 mod engine;
 mod metabase;
+#[cfg(feature = "gui")]
+mod musicbrainz;
 mod fileops;
 mod httpd;
 mod output;
