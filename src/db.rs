@@ -28,6 +28,12 @@ impl Db {
         let _ = conn.execute("ALTER TABLE tracks ADD COLUMN subtrack INTEGER NOT NULL DEFAULT 0", []);
         let _ = conn.execute("ALTER TABLE tracks ADD COLUMN start_s REAL NOT NULL DEFAULT 0", []);
         let _ = conn.execute("ALTER TABLE tracks ADD COLUMN end_s REAL NOT NULL DEFAULT 0", []);
+        // Row order within a playlist (sorting); rows added later go after, by id.
+        let _ = conn.execute("ALTER TABLE tracks ADD COLUMN disc TEXT NOT NULL DEFAULT ''", []);
+        let _ = conn.execute("ALTER TABLE tracks ADD COLUMN album_artist TEXT NOT NULL DEFAULT ''", []);
+        if conn.execute("ALTER TABLE tracks ADD COLUMN pos INTEGER", []).is_ok() {
+            conn.execute("UPDATE tracks SET pos=id", [])?;
+        }
         Ok(Db { conn })
     }
 
@@ -55,8 +61,8 @@ impl Db {
 
     pub fn tracks(&self, playlist: i64) -> Result<Vec<Track>> {
         let mut st = self.conn.prepare(
-            "SELECT id, path, title, artist, album, track_no, year, duration, codec, rate, bits, channels, subtrack, start_s, end_s
-             FROM tracks WHERE playlist_id=?1 ORDER BY id",
+            "SELECT id, path, title, artist, album, track_no, year, duration, codec, rate, bits, channels, subtrack, start_s, end_s, disc, album_artist
+             FROM tracks WHERE playlist_id=?1 ORDER BY pos, id",
         )?;
         let rows = st.query_map([playlist], |r| {
             Ok(Track {
@@ -75,6 +81,8 @@ impl Db {
                 subtrack: r.get(12)?,
                 start: r.get(13)?,
                 end: r.get(14)?,
+                disc: r.get(15)?,
+                album_artist: r.get(16)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -85,15 +93,16 @@ impl Db {
         let tx = self.conn.transaction()?;
         {
             let mut st = tx.prepare(
-                "INSERT INTO tracks(playlist_id, path, title, artist, album, track_no, year, duration, codec, rate, bits, channels, subtrack, start_s, end_s)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
+                "INSERT INTO tracks(playlist_id, path, title, artist, album, track_no, year, duration, codec, rate, bits, channels, subtrack, start_s, end_s, disc, album_artist)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
             )?;
             for t in tracks.iter_mut() {
                 st.execute(params![
                     playlist, t.path, t.title, t.artist, t.album, t.track_no, t.year, t.duration, t.codec, t.rate,
-                    t.bits, t.channels, t.subtrack, t.start, t.end
+                    t.bits, t.channels, t.subtrack, t.start, t.end, t.disc, t.album_artist
                 ])?;
                 t.id = tx.last_insert_rowid();
+                tx.execute("UPDATE tracks SET pos=id WHERE id=?1", [t.id])?;
             }
         }
         tx.commit()?;
@@ -126,8 +135,8 @@ impl Db {
     /// A file's tags changed: refresh the cached columns of its entries.
     pub fn update_meta(&self, t: &Track) -> Result<()> {
         self.conn.execute(
-            "UPDATE tracks SET title=?2, artist=?3, album=?4, track_no=?5, year=?6 WHERE path=?1 AND subtrack=?7",
-            params![t.path, t.title, t.artist, t.album, t.track_no, t.year, t.subtrack],
+            "UPDATE tracks SET title=?2, artist=?3, album=?4, track_no=?5, year=?6, disc=?8, album_artist=?9 WHERE path=?1 AND subtrack=?7",
+            params![t.path, t.title, t.artist, t.album, t.track_no, t.year, t.subtrack, t.disc, t.album_artist],
         )?;
         Ok(())
     }
@@ -144,6 +153,19 @@ impl Db {
     /// A file was deleted: drop its entries from every playlist.
     pub fn delete_path(&self, path: &str) -> Result<()> {
         self.conn.execute("DELETE FROM tracks WHERE path=?1", [path])?;
+        Ok(())
+    }
+
+    /// Save a playlist's row order (track ids, top to bottom).
+    pub fn set_order(&mut self, ids: &[i64]) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        {
+            let mut st = tx.prepare("UPDATE tracks SET pos=?1 WHERE id=?2")?;
+            for (i, id) in ids.iter().enumerate() {
+                st.execute(params![i as i64, id])?;
+            }
+        }
+        tx.commit()?;
         Ok(())
     }
 }

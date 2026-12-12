@@ -350,5 +350,11 @@ pub fn overlay(path: &str, tracks: &mut [Track]) {
         if let Some(v) = get("date") {
             t.year = v;
         }
+        if let Some(v) = get("discnumber") {
+            t.disc = v;
+        }
+        if let Some(v) = get("album artist") {
+            t.album_artist = v;
+        }
     }
 }

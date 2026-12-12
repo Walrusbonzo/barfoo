@@ -16,6 +16,7 @@ mod rg;
 mod remote;
 mod sacd;
 mod scan;
+mod sort;
 mod spdif;
 mod tags;
 mod titlefmt;

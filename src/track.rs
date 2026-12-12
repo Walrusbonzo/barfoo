@@ -10,6 +10,10 @@ pub struct Track {
     pub album: String,
     pub track_no: String,
     pub year: String,
+    /// Album artist from the tags (empty when there is none; `artist` then stands in).
+    pub album_artist: String,
+    /// Disc number ("1", "2"...; empty when the tags don't say).
+    pub disc: String,
     pub duration: f64,
     pub codec: String,
     pub rate: u32,

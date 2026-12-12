@@ -30,6 +30,8 @@ pub enum Cmd {
     /// The amp's own volume (0-100) and mute, over the network (DLNA output only).
     Volume(u32),
     Mute(bool),
+    /// The queue was reordered: the playing track is now at this index.
+    Current(usize),
 }
 
 /// ReplayGain playback mode, as foobar2000's "source mode".
@@ -437,7 +439,7 @@ impl Engine {
                     }
                 }
             }
-            Cmd::Output(_) | Cmd::Shuffle(_) | Cmd::ReplayGain(_) | Cmd::Quit(_) | Cmd::Volume(_) | Cmd::Mute(_) => {}
+            Cmd::Output(_) | Cmd::Shuffle(_) | Cmd::ReplayGain(_) | Cmd::Quit(_) | Cmd::Volume(_) | Cmd::Mute(_) | Cmd::Current(_) => {}
         }
     }
 
@@ -579,6 +581,18 @@ impl Engine {
     }
 
     fn handle(&mut self, cmd: Cmd) {
+        if let Cmd::Current(i) = cmd {
+            if let Some(cur) = self.cur.as_mut() {
+                cur.0 = i;
+            }
+            self.order.clear();
+            if let Some(r) = self.remote.as_mut() {
+                r.idx = i;
+                // The follow-on the renderer holds may no longer be the next row.
+                self.remote_queue_next();
+            }
+            return;
+        }
         if let Cmd::Volume(_) | Cmd::Mute(_) = cmd {
             if self.dlna && self.ensure_link() {
                 let r = &self.link.as_ref().unwrap().0;
@@ -640,7 +654,7 @@ impl Engine {
             return self.remote_handle(cmd);
         }
         match cmd {
-            Cmd::Output(_) | Cmd::Shuffle(_) | Cmd::ReplayGain(_) | Cmd::Quit(_) | Cmd::Volume(_) | Cmd::Mute(_) => {}
+            Cmd::Output(_) | Cmd::Shuffle(_) | Cmd::ReplayGain(_) | Cmd::Quit(_) | Cmd::Volume(_) | Cmd::Mute(_) | Cmd::Current(_) => {}
             Cmd::Play(i) => {
                 self.order.clear();
                 self.start(i, true)

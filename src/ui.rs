@@ -23,6 +23,31 @@ mod dialogs;
 /// Called on a right-click in a playlist row: row, widget clicked, position within it.
 type MenuFn = Rc<dyn Fn(u32, &gtk::Widget, f64, f64)>;
 
+#[derive(Clone, Copy)]
+enum Sorting {
+    By(crate::sort::Key, bool),
+    Randomize,
+    Reverse,
+}
+
+/// Column title → sort key, for header clicks.
+fn column_key(title: &str) -> Option<crate::sort::Key> {
+    use crate::sort::Key;
+    Some(match title {
+        "Artist" => Key::Artist,
+        "Year" => Key::Year,
+        "Album" => Key::Album,
+        "Track" => Key::TrackNumber,
+        "Title" => Key::Title,
+        "Duration" => Key::Duration,
+        "Codec" => Key::Codec,
+        "Bits" => Key::Bits,
+        "Hz" => Key::Rate,
+        "Ch" => Key::Channels,
+        _ => return None,
+    })
+}
+
 struct Tab {
     id: i64,
     store: gio::ListStore,
@@ -101,6 +126,8 @@ fn column(title: &str, width: i32, expand: bool, right: bool, menu: &MenuFn, tex
     });
     let c = gtk::ColumnViewColumn::new(Some(title), Some(fac));
     c.set_resizable(true);
+    // A sorter makes the header clickable; barfoo reorders the rows itself when it changes.
+    c.set_sorter(Some(&gtk::CustomSorter::new(|_, _| gtk::Ordering::Equal)));
     c.set_expand(expand);
     if width > 0 {
         c.set_fixed_width(width);
@@ -142,6 +169,18 @@ impl Ui {
 
         let ui = self.clone();
         view.connect_activate(move |_, pos| ui.play_row(id, pos));
+        // Click a column heading to sort by it; click again to reverse.
+        if let Some(sorter) = view.sorter() {
+            let weak = Rc::downgrade(self);
+            sorter.connect_changed(move |s, _| {
+                let Some(ui) = weak.upgrade() else { return };
+                let Some(cvs) = s.downcast_ref::<gtk::ColumnViewSorter>() else { return };
+                let Some(col) = cvs.primary_sort_column() else { return };
+                let Some(key) = col.title().and_then(|t| column_key(&t)) else { return };
+                let descending = cvs.primary_sort_order() == gtk::SortType::Descending;
+                ui.sort_playlist(id, Sorting::By(key, descending), false);
+            });
+        }
 
         let scroll = gtk::ScrolledWindow::builder().child(&view).vexpand(true).hexpand(true).build();
         // Files and folders dropped from the file manager are added to this playlist.
@@ -375,6 +414,8 @@ impl Ui {
                 album: new.album.clone(),
                 track_no: new.track_no.clone(),
                 year: new.year.clone(),
+                disc: new.disc.clone(),
+                album_artist: new.album_artist.clone(),
                 ..t.clone()
             })
         });
@@ -404,6 +445,7 @@ impl Ui {
         lists.append(Some("Rename playlist…"), Some("app.rename-playlist"));
         lists.append(Some("Remove playlist"), Some("app.remove-playlist"));
         lists.append(Some("Search…"), Some("app.search"));
+        lists.append_submenu(Some("Sort"), &sort_menu());
         menu.append_section(None, &lists);
         let add = gio::Menu::new();
         add.append(Some("Add file(s)…"), Some("app.add-files"));
@@ -483,7 +525,54 @@ impl Ui {
 
     fn sync_queue(&self, tab: &Tab) {
         let q: Vec<Arc<Track>> = (0..tab.store.n_items()).filter_map(|i| tab.store.item(i)).map(|o| track_of(&o)).collect();
+        // If the playing track moved (rows removed above it, a sort), tell the player where
+        // it is now so "next" carries on from the right place.
+        let playing = self.playing_track.get();
+        let moved = if self.playing.get().is_some_and(|(p, _)| p == tab.id) && playing != 0 {
+            q.iter().position(|t| t.id == playing)
+        } else {
+            None
+        };
         *self.player.queue.lock().unwrap() = q;
+        if let Some(i) = moved {
+            self.playing.set(Some((tab.id, i as u32)));
+            self.player.send(Cmd::Current(i));
+        }
+    }
+
+    /// Reorder a playlist: by a key, shuffled or reversed. With `only_selection` and more than
+    /// one row selected, only those rows are reordered, within the places they hold (as
+    /// foobar2000 does). The new order is saved.
+    fn sort_playlist(&self, playlist: i64, how: Sorting, only_selection: bool) {
+        let tabs = self.tabs.borrow();
+        let Some(tab) = tabs.iter().find(|t| t.id == playlist) else { return };
+        let n = tab.store.n_items();
+        let mut rows: Vec<Arc<Track>> = (0..n).filter_map(|i| tab.store.item(i)).map(|o| track_of(&o)).collect();
+        let sel = tab.sel.selection();
+        let places: Vec<usize> = if only_selection && sel.size() > 1 {
+            (0..sel.size() as u32).map(|k| sel.nth(k) as usize).collect()
+        } else {
+            (0..rows.len()).collect()
+        };
+        let mut chosen: Vec<Arc<Track>> = places.iter().map(|&i| rows[i].clone()).collect();
+        match how {
+            Sorting::By(key, descending) => chosen.sort_by(|a, b| {
+                let o = crate::sort::compare(key, a, b);
+                if descending { o.reverse() } else { o }
+            }),
+            Sorting::Randomize => crate::sort::shuffle(&mut chosen),
+            Sorting::Reverse => chosen.reverse(),
+        }
+        for (&i, t) in places.iter().zip(chosen) {
+            rows[i] = t;
+        }
+        let items: Vec<glib::BoxedAnyObject> = rows.iter().cloned().map(glib::BoxedAnyObject::new).collect();
+        tab.store.splice(0, n, &items);
+        let _ = self.db.borrow_mut().set_order(&rows.iter().map(|t| t.id).collect::<Vec<_>>());
+        if self.playing.get().is_some_and(|(p, _)| p == playlist) {
+            self.sync_queue(tab);
+        }
+        self.changed();
     }
 
     fn play_row(&self, playlist: i64, pos: u32) {
@@ -833,6 +922,25 @@ impl Ui {
 }
 
 /// The right-click menu, laid out as foobar2000's file commands.
+/// foobar2000's Sort commands. With several rows selected they reorder only those.
+fn sort_menu() -> gio::Menu {
+    let m = gio::Menu::new();
+    for (label, action) in [
+        // Album artist, year, file path, album (with its format), disc, track.
+        ("Default", "app.sort-artist-year"),
+        ("Sort by artist", "app.sort-artist"),
+        ("Sort by album", "app.sort-album"),
+        ("Sort by track number", "app.sort-track"),
+        ("Sort by title", "app.sort-title"),
+        ("Sort by file path", "app.sort-path"),
+        ("Randomize", "app.sort-random"),
+        ("Reverse", "app.sort-reverse"),
+    ] {
+        m.append(Some(label), Some(action));
+    }
+    m
+}
+
 /// Commands that change existing files: hidden and disabled in read-only mode.
 const WRITE_ACTIONS: &[&str] = &[
     "fo-move", "fo-rename", "fo-link", "delete-files", "file-ops", "rg-tracks", "rg-album", "rg-tags", "rg-folders",
@@ -849,7 +957,9 @@ fn context_model(read_only: bool) -> gio::Menu {
         }
         m
     };
-    menu.append_section(None, &section(&[("New playlist", "app.new-playlist")]));
+    let top = section(&[("New playlist", "app.new-playlist")]);
+    top.append_submenu(Some("Sort"), &sort_menu());
+    menu.append_section(None, &top);
     menu.append_section(None, &section(&[
         ("Send to playlist…", "app.send-to-playlist"),
         ("Remove from playlist", "app.remove-selected"),
@@ -1091,6 +1201,26 @@ fn build(app: &gtk::Application) {
     };
     action("add-files", &["<Ctrl>o"], Box::new(|ui| ui.pick(false)));
     action("search", &["<Ctrl>f"], Box::new(|ui| search::open(ui)));
+    {
+        use crate::sort::Key;
+        for (name, how) in [
+            ("sort-artist", Sorting::By(Key::Artist, false)),
+            ("sort-artist-year", Sorting::By(Key::ArtistYearAlbumDiscTrack, false)),
+            ("sort-album", Sorting::By(Key::Album, false)),
+            ("sort-track", Sorting::By(Key::TrackNumber, false)),
+            ("sort-title", Sorting::By(Key::Title, false)),
+            ("sort-path", Sorting::By(Key::Path, false)),
+            ("sort-random", Sorting::Randomize),
+            ("sort-reverse", Sorting::Reverse),
+        ] {
+            action(name, &[], Box::new(move |ui| {
+                if let Some(i) = ui.current_tab() {
+                    let id = ui.tabs.borrow()[i].id;
+                    ui.sort_playlist(id, how, true);
+                }
+            }));
+        }
+    }
     action("add-folder", &["<Ctrl><Shift>o"], Box::new(|ui| ui.pick(true)));
     action("new-playlist", &["<Ctrl>n"], Box::new(|ui| ui.new_playlist()));
     action("rename-playlist", &["F2"], Box::new(|ui| ui.rename_playlist()));
