@@ -130,9 +130,16 @@ fn main() {
                 eprintln!("{e:#}");
             }
         }
-        // disctag <image.iso> <subtrack> [field=value ...]: a disc track's metabase tags
+        // disctag <image.iso|file|cue> <subtrack> [field=value ...]: a track's metabase tags
         Some("disctag") if args.len() > 2 => {
-            let t = track::Track { path: args[1].clone(), subtrack: args[2].parse().unwrap_or(1), ..Default::default() };
+            let sub: u32 = args[2].parse().unwrap_or(1);
+            // The track as a playlist has it (a file's tags seed its first XML entry).
+            let probed = if args[1].to_lowercase().ends_with(".cue") { cue::tracks(&args[1]) } else { decode::probe(&args[1]) };
+            let t = probed.ok().and_then(|v| v.into_iter().find(|t| t.subtrack == sub)).unwrap_or(track::Track {
+                path: args[1].clone(),
+                subtrack: sub,
+                ..Default::default()
+            });
             let changes: titlefmt::Fields = args[3..].iter().filter_map(|a| a.split_once('=')).map(|(k, v)| (k.to_lowercase(), v.to_string())).collect();
             if let Err(e) = tags::write_t(&t, &Default::default(), &changes) {
                 eprintln!("{e:#}");

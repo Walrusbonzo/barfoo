@@ -116,7 +116,8 @@ pub fn tracks(path: &str) -> Result<Vec<Track>> {
             continue;
         }
         let audio = file.path.to_string_lossy().into_owned();
-        let Some(base) = crate::decode::probe(&audio)?.into_iter().next() else { continue };
+        let Some(base) = crate::decode::probe_file(&audio)?.into_iter().next() else { continue };
+        let first = out.len();
         for (i, t) in file.tracks.iter().enumerate() {
             let end = file.tracks.get(i + 1).map(|n| n.start).unwrap_or(base.duration);
             if end <= t.start {
@@ -135,6 +136,10 @@ pub fn tracks(path: &str) -> Result<Vec<Track>> {
                 size: if base.duration > 0.0 { (base.size as f64 * (end - t.start) / base.duration) as u64 } else { 0 },
                 ..base.clone()
             });
+        }
+        // Tags edited in barfoo for these tracks (folder's barfoo.xml, by track number).
+        if crate::metabase::sidecar(&audio) {
+            crate::metabase::overlay(&audio, &mut out[first..]);
         }
     }
     if out.is_empty() {

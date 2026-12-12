@@ -532,6 +532,8 @@ impl Ui {
                 },
             }
         };
+        // barfoo.xml of files with cue-sheet tracks, read once per file.
+        let mut xml: std::collections::HashMap<String, Option<crate::metabase::Metabase>> = std::collections::HashMap::new();
         let mut save: Vec<Track> = Vec::new();
         let mut saved = std::collections::HashSet::new();
         for tab in self.tabs.borrow().iter() {
@@ -541,7 +543,13 @@ impl Ui {
                 if !batch.contains_key(&boxed.borrow::<Arc<Track>>().path) {
                     continue;
                 }
-                let t = fresh(&boxed.borrow::<Arc<Track>>());
+                let mut t = fresh(&boxed.borrow::<Arc<Track>>());
+                if t.subtrack > 0 && crate::metabase::sidecar(&t.path) && !batch[&t.path].iter().any(|n| n.subtrack == t.subtrack) {
+                    let mb = xml.entry(t.path.clone()).or_insert_with(|| crate::metabase::load(&t.path));
+                    if let Some(mb) = mb {
+                        mb.apply(&mut t);
+                    }
+                }
                 if saved.insert((t.path.clone(), t.subtrack)) {
                     save.push(t.clone());
                 }
@@ -739,11 +747,23 @@ impl Ui {
         for new in fresh {
             let _ = self.db.borrow().update_meta(new);
         }
+        // Cue-sheet tracks of a file tagged in barfoo.xml (the file read alone is one
+        // whole-file track): their rows with the XML on top.
+        let mb = if crate::metabase::sidecar(path) { crate::metabase::load(path) } else { None };
+        let cue_saved = std::cell::RefCell::new(std::collections::HashSet::new());
         self.update_tracks(|t| {
             if t.path != path {
                 return None;
             }
-            let new = fresh.iter().find(|n| n.subtrack == t.subtrack)?;
+            let Some(new) = fresh.iter().find(|n| n.subtrack == t.subtrack) else {
+                let mb = mb.as_ref().filter(|_| t.subtrack > 0)?;
+                let mut n = t.clone();
+                mb.apply(&mut n);
+                if cue_saved.borrow_mut().insert(n.subtrack) {
+                    let _ = self.db.borrow().update_meta(&n);
+                }
+                return Some(n);
+            };
             Some(Track {
                 title: new.title.clone(),
                 artist: new.artist.clone(),

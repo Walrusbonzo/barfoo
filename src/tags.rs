@@ -74,7 +74,12 @@ pub fn write_t(t: &Track, current: &Fields, changes: &Fields) -> Result<()> {
 
 /// Can barfoo change this file itself (tags in the file, optimising, pictures)?
 pub fn writable(t: &Track) -> bool {
-    t.subtrack == 0 && matches!(ext(&t.path).as_str(), "flac" | "mp3" | "m4a" | "mp4" | "wv" | "ogg" | "oga" | "opus")
+    t.subtrack == 0 && writes_into(&t.path)
+}
+
+/// Formats whose files barfoo writes tags into.
+pub fn writes_into(path: &str) -> bool {
+    matches!(ext(path).as_str(), "flac" | "mp3" | "m4a" | "mp4" | "wv" | "ogg" | "oga" | "opus")
 }
 
 pub fn ext(path: &str) -> String {

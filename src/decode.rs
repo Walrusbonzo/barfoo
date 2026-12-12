@@ -795,6 +795,16 @@ pub fn probe(path: &str) -> Result<Vec<Track>> {
         }
         return Ok(tracks);
     }
+    let mut tracks = probe_file(path)?;
+    // Tags edited in barfoo for a file it can't tag inside live in the folder's barfoo.xml.
+    if crate::metabase::sidecar(path) {
+        crate::metabase::overlay(path, &mut tracks);
+    }
+    Ok(tracks)
+}
+
+/// An audio file's details and its own tags (no barfoo.xml).
+pub fn probe_file(path: &str) -> Result<Vec<Track>> {
     let (ictx, idx) = open_input(path)?;
     let st = ictx.stream(idx).unwrap();
     let mut tags: HashMap<String, String> = HashMap::new();

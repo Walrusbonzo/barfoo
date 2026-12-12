@@ -16,6 +16,13 @@
 //! DVD-Audio has no such reference format: barfoo uses the same layout with type "DVDA", the
 //! MD5 of AUDIO_TS.IFO as the store id and its own track numbering (titleset·10000 +
 //! title·100 + track) as track ids.
+//!
+//! Audio files barfoo can't write tags into (DTS, WAV, AC3, TrueHD...) use the same layout too,
+//! in one "barfoo.xml" per folder: a store of type "FILE" per audio file, its id the file's
+//! name, so an album of one file per track has one XML, not one per track. Track id 0 is the
+//! file played whole; a cue sheet's tracks use their track numbers. Once a track has an entry
+//! it holds all of that track's tags (the first edit copies in what the file or cue sheet
+//! said), so a field cleared in barfoo stays cleared.
 
 use crate::titlefmt::Fields;
 use crate::track::Track;
@@ -26,6 +33,7 @@ use std::path::{Path, PathBuf};
 enum Kind {
     Sacd,
     Dvda,
+    File,
 }
 
 impl Kind {
@@ -33,12 +41,14 @@ impl Kind {
         match self {
             Kind::Sacd => "SACD",
             Kind::Dvda => "DVDA",
+            Kind::File => "FILE",
         }
     }
     fn comment(self) -> &'static str {
         match self {
             Kind::Sacd => "SACD metabase file",
             Kind::Dvda => "DVD-Audio metabase file",
+            Kind::File => "barfoo tag file",
         }
     }
 }
@@ -65,17 +75,40 @@ pub struct Metabase {
     store_id: String,
     version: String,
     items: Vec<Item>,
+    /// Everything else in the XML (other files' stores in a folder file), before and after
+    /// this store, kept as it was.
+    before: Vec<String>,
+    after: Vec<String>,
     /// SACD: tracks in the stereo and multichannel areas (0 when the area is missing).
     areas: (u32, u32),
 }
 
-/// Is this a disc-image track whose tags live in a metabase?
-pub fn handles(t: &Track) -> bool {
-    t.subtrack != 0 && t.path.to_lowercase().ends_with(".iso")
+fn is_iso(path: &str) -> bool {
+    path.to_lowercase().ends_with(".iso")
 }
 
-pub fn xml_path(iso: &str) -> PathBuf {
-    Path::new(iso).with_extension("xml")
+/// Is this a track whose tags live in a metabase (a disc-image track, or a track of a file
+/// barfoo can't tag inside)?
+pub fn handles(t: &Track) -> bool {
+    if is_iso(&t.path) { t.subtrack != 0 } else { sidecar(&t.path) }
+}
+
+/// Audio files whose tags barfoo keeps in the folder's barfoo.xml.
+pub fn sidecar(path: &str) -> bool {
+    let ext = crate::tags::ext(path);
+    !crate::tags::writes_into(path) && ext != "iso" && ext != "cue" && crate::config::AUDIO_EXTS.contains(&ext.as_str())
+}
+
+pub fn xml_path(path: &str) -> PathBuf {
+    if is_iso(path) {
+        Path::new(path).with_extension("xml")
+    } else {
+        Path::new(path).parent().unwrap_or(Path::new(".")).join("barfoo.xml")
+    }
+}
+
+fn file_name(path: &str) -> String {
+    Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
 fn hex_md5(data: &[u8]) -> String {
@@ -104,46 +137,73 @@ fn escape(v: &str) -> String {
 }
 
 impl Metabase {
-    /// Load (or start) the metabase of an image. Fails when the image is neither an SACD
-    /// nor a DVD-Audio disc, or when the XML beside it belongs to another disc.
-    pub fn open(iso: &str) -> Result<Self> {
-        let (kind, store_id, areas) = if let Ok(mut img) = crate::sacd::Image::open(iso) {
+    /// Load (or start) the metabase of an image or file. Fails when an image is neither an
+    /// SACD nor a DVD-Audio disc, or when the XML beside it belongs to another disc.
+    pub fn open(path: &str) -> Result<Self> {
+        let (kind, store_id, areas) = if !is_iso(path) {
+            (Kind::File, file_name(path), (0, 0))
+        } else if let Ok(mut img) = crate::sacd::Image::open(path) {
             let toc = img.master_toc()?;
             let disc = img.disc()?;
             let count = |a: &Option<crate::sacd::Area>| a.as_ref().map(|a| a.tracks.len() as u32).unwrap_or(0);
             (Kind::Sacd, hex_md5(&toc), (count(&disc.stereo), count(&disc.multi)))
         } else {
-            (Kind::Dvda, hex_md5(&crate::dvda::audio_ts_ifo(iso)?), (0, 0))
+            (Kind::Dvda, hex_md5(&crate::dvda::audio_ts_ifo(path)?), (0, 0))
         };
-        let path = xml_path(iso);
-        let mut mb = Metabase { path: path.clone(), kind, store_id, version: "1.2".into(), items: Vec::new(), areas };
-        let Ok(text) = std::fs::read_to_string(&path) else { return Ok(mb) };
-        let doc = roxmltree::Document::parse(&text).with_context(|| format!("read {}", path.display()))?;
-        let Some(store) = doc.root_element().children().find(|n| n.has_tag_name("store")) else { return Ok(mb) };
-        let (id, ty) = (store.attribute("id").unwrap_or(""), store.attribute("type").unwrap_or(""));
-        if !id.eq_ignore_ascii_case(&mb.store_id) || ty != kind.type_name() {
-            bail!("{} belongs to another disc (store id {id}, this disc is {})", path.display(), mb.store_id);
-        }
-        if let Some(v) = store.attribute("version") {
-            mb.version = v.to_string();
-        }
-        for node in store.children().filter(|n| n.is_element()) {
-            if node.has_tag_name("track") {
-                let mut entries = Vec::new();
-                let mut extra = Vec::new();
-                for e in node.children().filter(|n| n.is_element()) {
-                    match (e.attribute("name"), e.attribute("value")) {
-                        (Some(n), Some(v)) if e.has_tag_name("meta") || e.has_tag_name("replaygain") => entries.push(Entry {
-                            tag: e.tag_name().name().to_string(),
-                            name: n.to_string(),
-                            value: unescape_value(v),
-                        }),
-                        _ => extra.push(text[e.range()].to_string()),
+        let xml = xml_path(path);
+        let mut mb = Metabase {
+            path: xml.clone(),
+            kind,
+            store_id,
+            version: "1.2".into(),
+            items: Vec::new(),
+            before: Vec::new(),
+            after: Vec::new(),
+            areas,
+        };
+        let Ok(text) = std::fs::read_to_string(&xml) else { return Ok(mb) };
+        let doc = roxmltree::Document::parse(&text).with_context(|| format!("read {}", xml.display()))?;
+        let mut found = false;
+        for node in doc.root_element().children().filter(|n| n.is_element()) {
+            let (id, ty) = (node.attribute("id").unwrap_or(""), node.attribute("type").unwrap_or(""));
+            let ours = !found
+                && node.has_tag_name("store")
+                && match kind {
+                    // A folder file: the store of this file.
+                    Kind::File => ty == "FILE" && id == mb.store_id,
+                    // An image's XML: its (only) store, which must be this disc's.
+                    _ => true,
+                };
+            if !ours {
+                let raw = text[node.range()].to_string();
+                if found { mb.after.push(raw) } else { mb.before.push(raw) }
+                continue;
+            }
+            if kind != Kind::File && (!id.eq_ignore_ascii_case(&mb.store_id) || ty != kind.type_name()) {
+                bail!("{} belongs to another disc (store id {id}, this disc is {})", xml.display(), mb.store_id);
+            }
+            found = true;
+            if let Some(v) = node.attribute("version") {
+                mb.version = v.to_string();
+            }
+            for node in node.children().filter(|n| n.is_element()) {
+                if node.has_tag_name("track") {
+                    let mut entries = Vec::new();
+                    let mut extra = Vec::new();
+                    for e in node.children().filter(|n| n.is_element()) {
+                        match (e.attribute("name"), e.attribute("value")) {
+                            (Some(n), Some(v)) if e.has_tag_name("meta") || e.has_tag_name("replaygain") => entries.push(Entry {
+                                tag: e.tag_name().name().to_string(),
+                                name: n.to_string(),
+                                value: unescape_value(v),
+                            }),
+                            _ => extra.push(text[e.range()].to_string()),
+                        }
                     }
+                    mb.items.push(Item::Track { id: node.attribute("id").unwrap_or("").to_string(), entries, extra });
+                } else {
+                    mb.items.push(Item::Raw(text[node.range()].to_string()));
                 }
-                mb.items.push(Item::Track { id: node.attribute("id").unwrap_or("").to_string(), entries, extra });
-            } else {
-                mb.items.push(Item::Raw(text[node.range()].to_string()));
             }
         }
         Ok(mb)
@@ -231,35 +291,93 @@ impl Metabase {
     }
 
     pub fn save(&self) -> Result<()> {
-        let mut x = format!(
-            "<?xml version=\"1.0\" encoding=\"utf-8\"?><!--{}--><root><store id=\"{}\" type=\"{}\" version=\"{}\">",
-            self.kind.comment(),
-            self.store_id,
-            self.kind.type_name(),
-            escape(&self.version)
-        );
-        for item in &self.items {
-            match item {
-                Item::Raw(raw) => x.push_str(raw),
-                Item::Track { id, entries, extra } => {
-                    x.push_str(&format!("<track id=\"{}\">", escape(id)));
-                    // Tags first, then ReplayGain, as the plugin writes them.
-                    for e in entries.iter().filter(|e| e.tag == "meta").chain(entries.iter().filter(|e| e.tag != "meta")) {
-                        x.push_str(&format!("<{} name=\"{}\" value=\"{}\"/>", e.tag, escape(&e.name), escape(&e.value)));
+        let mut x = format!("<?xml version=\"1.0\" encoding=\"utf-8\"?><!--{}--><root>", self.kind.comment());
+        for raw in &self.before {
+            x.push_str(raw);
+        }
+        // A file's store with nothing left in it goes (the folder file keeps the others').
+        if self.kind != Kind::File || !self.items.is_empty() {
+            x.push_str(&format!(
+                "<store id=\"{}\" type=\"{}\" version=\"{}\">",
+                escape(&self.store_id),
+                self.kind.type_name(),
+                escape(&self.version)
+            ));
+            for item in &self.items {
+                match item {
+                    Item::Raw(raw) => x.push_str(raw),
+                    Item::Track { id, entries, extra } => {
+                        x.push_str(&format!("<track id=\"{}\">", escape(id)));
+                        // Tags first, then ReplayGain, as the plugin writes them.
+                        for e in entries.iter().filter(|e| e.tag == "meta").chain(entries.iter().filter(|e| e.tag != "meta")) {
+                            x.push_str(&format!("<{} name=\"{}\" value=\"{}\"/>", e.tag, escape(&e.name), escape(&e.value)));
+                        }
+                        for raw in extra {
+                            x.push_str(raw);
+                        }
+                        x.push_str("</track>");
                     }
-                    for raw in extra {
-                        x.push_str(raw);
-                    }
-                    x.push_str("</track>");
                 }
             }
+            x.push_str("</store>");
         }
-        x.push_str("</store></root>");
+        for raw in &self.after {
+            x.push_str(raw);
+        }
+        x.push_str("</root>");
+        if self.kind == Kind::File && self.items.is_empty() && self.before.is_empty() && self.after.is_empty() {
+            // Nothing left for any file in the folder.
+            return match std::fs::remove_file(&self.path) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e).with_context(|| format!("remove {}", self.path.display())),
+                _ => Ok(()),
+            };
+        }
         // Written beside the original and swapped in, so a failed write can't lose it.
         let tmp = self.path.with_extension("xml.barfoo-tmp");
         std::fs::write(&tmp, x).with_context(|| format!("write {}", tmp.display()))?;
         std::fs::rename(&tmp, &self.path).with_context(|| format!("replace {}", self.path.display()))?;
         Ok(())
+    }
+
+    /// Does the XML hold anything for this track?
+    pub fn has(&self, subtrack: u32) -> bool {
+        self.entries(self.track_id(subtrack)).is_some()
+    }
+
+    /// Put what the XML says over a track's playlist details.
+    pub fn apply(&self, t: &mut Track) {
+        // A file track's entry is complete: a field it lacks is empty.
+        let complete = self.kind == Kind::File;
+        if complete && !self.has(t.subtrack) {
+            return;
+        }
+        let f = self.fields(t.subtrack);
+        let get = |k: &str| f.get(k).cloned().or_else(|| complete.then(String::new));
+        if let Some(v) = get("title") {
+            t.title = v;
+        }
+        let artist = if complete { get("artist") } else { f.get("artist").or_else(|| f.get("album artist")).cloned() };
+        if let Some(v) = artist {
+            t.artist = v;
+        }
+        for (field, slot) in [
+            ("album", &mut t.album),
+            ("tracknumber", &mut t.track_no),
+            ("date", &mut t.year),
+            ("discnumber", &mut t.disc),
+            ("album artist", &mut t.album_artist),
+            ("genre", &mut t.genre),
+            ("composer", &mut t.composer),
+            ("comment", &mut t.comment),
+            ("replaygain_track_gain", &mut t.track_gain),
+            ("replaygain_track_peak", &mut t.track_peak),
+            ("replaygain_album_gain", &mut t.album_gain),
+            ("replaygain_album_peak", &mut t.album_peak),
+        ] {
+            if let Some(v) = get(field) {
+                *slot = v;
+            }
+        }
     }
 }
 
@@ -304,10 +422,48 @@ fn disc_fields(t: &Track) -> Fields {
     f
 }
 
-/// A disc track's fields: the disc's own values, with the XML's on top.
+/// What a file track's playlist entry says (from the file's tags or its cue sheet): where its
+/// tags start before anything is edited.
+fn track_fields(t: &Track) -> Fields {
+    let mut f = Fields::new();
+    // "Track 3" is barfoo's stand-in for a cue track without a title.
+    let placeholder = t.subtrack > 0 && t.title == format!("Track {}", t.subtrack);
+    for (k, v) in [
+        ("title", &t.title),
+        ("artist", &t.artist),
+        ("album", &t.album),
+        ("tracknumber", &t.track_no),
+        ("date", &t.year),
+        ("discnumber", &t.disc),
+        ("album artist", &t.album_artist),
+        ("genre", &t.genre),
+        ("composer", &t.composer),
+        ("comment", &t.comment),
+        ("replaygain_track_gain", &t.track_gain),
+        ("replaygain_track_peak", &t.track_peak),
+        ("replaygain_album_gain", &t.album_gain),
+        ("replaygain_album_peak", &t.album_peak),
+    ] {
+        if !v.is_empty() && !(k == "title" && placeholder) {
+            f.insert(k.into(), v.clone());
+        }
+    }
+    f
+}
+
+/// Where a track's tags start before the XML has anything for it.
+fn base_fields(t: &Track) -> Fields {
+    if is_iso(&t.path) { disc_fields(t) } else { track_fields(t) }
+}
+
+/// A track's fields: the disc's or file's own values, with the XML's on top (a file track's
+/// entry, once it has one, on its own).
 pub fn read(t: &Track) -> Result<Fields> {
     let mb = Metabase::open(&t.path)?;
-    let mut f = disc_fields(t);
+    if mb.kind == Kind::File && mb.has(t.subtrack) {
+        return Ok(mb.fields(t.subtrack));
+    }
+    let mut f = base_fields(t);
     f.extend(mb.fields(t.subtrack));
     Ok(f)
 }
@@ -317,57 +473,25 @@ pub fn write(t: &Track, changes: &Fields) -> Result<()> {
         return Ok(());
     }
     let mut mb = Metabase::open(&t.path)?;
-    // A track's first edit stores everything the disc says too, so the XML is complete (as
-    // foobar2000's plugin writes it); later edits change only what was edited.
-    let id = mb.track_id(t.subtrack);
-    let mut all = if mb.entries(id).is_none() { disc_fields(t) } else { Fields::new() };
+    // A track's first edit stores everything the disc or file says too, so the XML is
+    // complete (as foobar2000's plugin writes it); later edits change only what was edited.
+    let mut all = if mb.has(t.subtrack) { Fields::new() } else { base_fields(t) };
     all.extend(changes.iter().map(|(k, v)| (k.clone(), v.clone())));
     mb.set(t.subtrack, &all);
     mb.save()
 }
 
-/// Put what the XML says over what the disc says, for the playlist columns.
-pub fn overlay(path: &str, tracks: &mut [Track]) {
+/// The metabase of an image or file, when there is an XML for it.
+pub fn load(path: &str) -> Option<Metabase> {
     if !xml_path(path).exists() {
-        return;
+        return None;
     }
-    let Ok(mb) = Metabase::open(path) else { return };
-    for t in tracks.iter_mut() {
-        let f = mb.fields(t.subtrack);
-        let get = |k: &str| f.get(k).cloned();
-        if let Some(v) = get("title") {
-            t.title = v;
-        }
-        if let Some(v) = get("artist").or_else(|| get("album artist")) {
-            t.artist = v;
-        }
-        if let Some(v) = get("album") {
-            t.album = v;
-        }
-        if let Some(v) = get("tracknumber") {
-            t.track_no = v;
-        }
-        if let Some(v) = get("date") {
-            t.year = v;
-        }
-        if let Some(v) = get("discnumber") {
-            t.disc = v;
-        }
-        if let Some(v) = get("album artist") {
-            t.album_artist = v;
-        }
-        for (field, slot) in [
-            ("genre", &mut t.genre),
-            ("composer", &mut t.composer),
-            ("comment", &mut t.comment),
-            ("replaygain_track_gain", &mut t.track_gain),
-            ("replaygain_track_peak", &mut t.track_peak),
-            ("replaygain_album_gain", &mut t.album_gain),
-            ("replaygain_album_peak", &mut t.album_peak),
-        ] {
-            if let Some(v) = get(field) {
-                *slot = v;
-            }
-        }
+    Metabase::open(path).ok()
+}
+
+/// Put what the XML says over what the disc or file says, for the playlist columns.
+pub fn overlay(path: &str, tracks: &mut [Track]) {
+    if let Some(mb) = load(path) {
+        tracks.iter_mut().for_each(|t| mb.apply(t));
     }
 }
