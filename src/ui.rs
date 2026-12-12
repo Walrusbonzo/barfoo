@@ -7,7 +7,7 @@ use crate::remote::{self, Call};
 use serde_json::json;
 use crate::track::{fmt_time, Track};
 use gtk::prelude::*;
-use gtk::{gio, glib, pango};
+use gtk::{gdk, gio, glib, pango};
 use gtk4 as gtk;
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
@@ -15,6 +15,12 @@ use std::rc::Rc;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 use std::time::Duration;
+
+mod actions;
+mod dialogs;
+
+/// Called on a right-click in a playlist row: row, widget clicked, position within it.
+type MenuFn = Rc<dyn Fn(u32, &gtk::Widget, f64, f64)>;
 
 struct Tab {
     id: i64,
@@ -46,19 +52,32 @@ struct Ui {
     /// Bumped on every playlist change so the app knows to reload.
     rev: Cell<u64>,
     error: RefCell<String>,
+    /// Playlists whose remembered scroll position hasn't been put back yet (a tab gets its
+    /// size only once shown); they are left out when positions are saved.
+    unscrolled: RefCell<std::collections::HashSet<i64>>,
 }
 
 fn track_of(obj: &glib::Object) -> Arc<Track> {
     obj.downcast_ref::<glib::BoxedAnyObject>().unwrap().borrow::<Arc<Track>>().clone()
 }
 
-fn column(title: &str, width: i32, expand: bool, right: bool, text: impl Fn(&Track) -> String + 'static) -> gtk::ColumnViewColumn {
+fn column(title: &str, width: i32, expand: bool, right: bool, menu: &MenuFn, text: impl Fn(&Track) -> String + 'static) -> gtk::ColumnViewColumn {
     let fac = gtk::SignalListItemFactory::new();
+    let menu = menu.clone();
     fac.connect_setup(move |_, item| {
         let item = item.downcast_ref::<gtk::ListItem>().unwrap();
         let l = gtk::Label::new(None);
         l.set_xalign(if right { 1.0 } else { 0.0 });
         l.set_ellipsize(pango::EllipsizeMode::End);
+        l.set_hexpand(true);
+        let click = gtk::GestureClick::builder().button(gdk::BUTTON_SECONDARY).build();
+        let (weak, menu) = (item.downgrade(), menu.clone());
+        click.connect_pressed(move |g, _, x, y| {
+            if let (Some(item), Some(w)) = (weak.upgrade(), g.widget()) {
+                menu(item.position(), &w, x, y);
+            }
+        });
+        l.add_controller(click);
         item.set_child(Some(&l));
     });
     fac.connect_bind(move |_, item| {
@@ -88,27 +107,236 @@ impl Ui {
         view.add_css_class("data-table");
 
         let playing = self.playing_track.clone();
+        let weak = Rc::downgrade(self);
+        let menu: MenuFn = Rc::new(move |pos, w, x, y| {
+            if let Some(ui) = weak.upgrade() {
+                ui.context_menu(id, pos, w, x, y);
+            }
+        });
+        let m = &menu;
         // Marks the track that is playing.
-        view.append_column(&column("Playing", 70, false, false, move |t| {
+        view.append_column(&column("Playing", 70, false, false, m, move |t| {
             if t.id == playing.get() { "▶".into() } else { String::new() }
         }));
-        view.append_column(&column("Artist", 0, true, false, |t| t.artist.clone()));
-        view.append_column(&column("Year", 70, false, false, |t| t.year.chars().take(4).collect()));
-        view.append_column(&column("Album", 0, true, false, |t| t.album.clone()));
-        view.append_column(&column("Track", 70, false, true, |t| t.track_no.clone()));
-        view.append_column(&column("Title", 0, true, false, |t| t.display_title()));
-        view.append_column(&column("Duration", 90, false, true, |t| fmt_time(t.duration)));
-        view.append_column(&column("Codec", 90, false, false, |t| t.codec.to_uppercase()));
-        view.append_column(&column("Bits", 60, false, true, |t| if t.bits > 0 { t.bits.to_string() } else { String::new() }));
-        view.append_column(&column("Hz", 100, false, true, |t| t.rate.to_string()));
-        view.append_column(&column("Ch", 50, false, true, |t| t.channels.to_string()));
+        view.append_column(&column("Artist", 0, true, false, m, |t| t.artist.clone()));
+        view.append_column(&column("Year", 70, false, false, m, |t| t.year.chars().take(4).collect()));
+        view.append_column(&column("Album", 0, true, false, m, |t| t.album.clone()));
+        view.append_column(&column("Track", 70, false, true, m, |t| t.track_no.clone()));
+        view.append_column(&column("Title", 0, true, false, m, |t| t.display_title()));
+        view.append_column(&column("Duration", 90, false, true, m, |t| fmt_time(t.duration)));
+        view.append_column(&column("Codec", 90, false, false, m, |t| t.codec.to_uppercase()));
+        view.append_column(&column("Bits", 60, false, true, m, |t| if t.bits > 0 { t.bits.to_string() } else { String::new() }));
+        view.append_column(&column("Hz", 100, false, true, m, |t| t.rate.to_string()));
+        view.append_column(&column("Ch", 50, false, true, m, |t| t.channels.to_string()));
 
         let ui = self.clone();
         view.connect_activate(move |_, pos| ui.play_row(id, pos));
 
         let scroll = gtk::ScrolledWindow::builder().child(&view).vexpand(true).hexpand(true).build();
+        // Files and folders dropped from the file manager are added to this playlist.
+        let drop = gtk::DropTarget::new(gdk::FileList::static_type(), gdk::DragAction::COPY);
+        let weak = Rc::downgrade(self);
+        drop.connect_drop(move |_, value, _, _| {
+            let (Some(ui), Ok(list)) = (weak.upgrade(), value.get::<gdk::FileList>()) else { return false };
+            let paths: Vec<PathBuf> = list.files().iter().filter_map(|f| f.path()).collect();
+            if paths.is_empty() {
+                return false;
+            }
+            crate::scan::spawn(paths, id, ui.scan_tx.clone());
+            true
+        });
+        scroll.add_controller(drop);
         self.notebook.append_page(&scroll, Some(&gtk::Label::new(Some(name))));
         self.tabs.borrow_mut().push(Tab { id, store, sel, page: scroll.upcast() });
+    }
+
+    fn scroller(tab: &Tab) -> Option<gtk::Adjustment> {
+        tab.page.downcast_ref::<gtk::ScrolledWindow>().map(|s| s.vadjustment())
+    }
+
+    /// Remember the current tab and how far down each playlist is scrolled.
+    fn save_view(&self) {
+        let db = self.db.borrow();
+        if let Some(i) = self.current_tab() {
+            let id = self.tabs.borrow()[i].id.to_string();
+            if db.setting("ui.page").as_deref() != Some(id.as_str()) {
+                db.set_setting("ui.page", &id);
+            }
+        }
+        for tab in self.tabs.borrow().iter() {
+            if self.unscrolled.borrow().contains(&tab.id) {
+                continue;
+            }
+            if let Some(adj) = Self::scroller(tab) {
+                let key = format!("ui.scroll.{}", tab.id);
+                let v = format!("{:.0}", adj.value());
+                if db.setting(&key).as_deref() != Some(v.as_str()) {
+                    db.set_setting(&key, &v);
+                }
+            }
+        }
+    }
+
+    /// Scroll each playlist back to where it was. The lists are sized lazily, so this waits
+    /// until a list is tall enough to hold the position (or gives up after a few seconds).
+    fn restore_scroll(self: &Rc<Self>) {
+        let ids: Vec<i64> = self.tabs.borrow().iter().map(|t| t.id).collect();
+        self.unscrolled.borrow_mut().extend(ids);
+        if let Some(i) = self.current_tab() {
+            let id = self.tabs.borrow()[i].id;
+            self.restore_tab_scroll(id);
+        }
+        let weak = Rc::downgrade(self);
+        self.notebook.connect_switch_page(move |_, page, _| {
+            let Some(ui) = weak.upgrade() else { return };
+            let id = ui.tabs.borrow().iter().find(|t| t.page == *page).map(|t| t.id);
+            if let Some(id) = id {
+                ui.restore_tab_scroll(id);
+            }
+        });
+    }
+
+    fn restore_tab_scroll(self: &Rc<Self>, id: i64) {
+        if !self.unscrolled.borrow_mut().remove(&id) {
+            return;
+        }
+        {
+            let tabs = self.tabs.borrow();
+            let Some(tab) = tabs.iter().find(|t| t.id == id) else { return };
+            let Some(target) = self.db.borrow().setting(&format!("ui.scroll.{}", tab.id)).and_then(|v| v.parse::<f64>().ok()) else { return };
+            let Some(adj) = Self::scroller(tab) else { return };
+            if target <= 0.0 {
+                return;
+            }
+            let tries = Rc::new(Cell::new(0));
+            glib::timeout_add_local(Duration::from_millis(100), move || {
+                tries.set(tries.get() + 1);
+                if adj.upper() - adj.page_size() >= target || tries.get() > 50 {
+                    adj.set_value(target.min(adj.upper() - adj.page_size()));
+                    return glib::ControlFlow::Break;
+                }
+                // Asking for the position makes the list lay out further down.
+                adj.set_value(target.min(adj.upper() - adj.page_size()));
+                glib::ControlFlow::Continue
+            });
+        }
+    }
+
+    /// Right-click on a row: make sure it is part of the selection, then offer the actions.
+    fn context_menu(&self, playlist: i64, pos: u32, widget: &gtk::Widget, x: f64, y: f64) {
+        if let Some(tab) = self.tabs.borrow().iter().find(|t| t.id == playlist) {
+            if !tab.sel.is_selected(pos) {
+                tab.sel.select_item(pos, true);
+            }
+        }
+        let menu = context_model();
+        // Grey out what the selection can't take, as foobar2000 does.
+        let sel = self.selected();
+        let writable = sel.iter().filter(|t| crate::tags::writable(t)).count();
+        let plain = sel.iter().filter(|t| t.subtrack == 0 && !t.path.to_lowercase().ends_with(".cue")).count();
+        let enable = |name: &str, on: bool| {
+            if let Some(a) = self.win.application().and_then(|app| app.lookup_action(name)).and_downcast::<gio::SimpleAction>() {
+                a.set_enabled(on);
+            }
+        };
+        let has_ext = |e: &[&str]| sel.iter().any(|t| crate::tags::writable(t) && e.contains(&crate::tags::ext(&t.path).as_str()));
+        enable("optimize-mp4", has_ext(&["m4a", "mp4"]));
+        enable("rebuild-mp3", has_ext(&["mp3"]));
+        for a in ["rg-remove", "auto-track", "format-fields", "fill-values", "optimize", "minimize", "rewrite-tags", "remove-tags", "sanitize", "properties", "remove-pictures"] {
+            enable(a, writable > 0);
+        }
+        for a in ["rg-tracks", "rg-tags", "rg-folders"] {
+            enable(a, writable > 0);
+        }
+        enable("rg-album", writable > 1);
+        for a in ["fo-move", "fo-copy", "fo-rename", "fo-link", "file-ops"] {
+            enable(a, plain > 0);
+        }
+        // Nested: submenus open beside the menu, as on the desktop, and each is sized to its own
+        // items (the default sliding style squeezed the top level into a scrolled box).
+        let pop = gtk::PopoverMenu::from_model_full(&menu, gtk::PopoverMenuFlags::NESTED);
+        // Anchored to the whole playlist area, so the menu has the window's room to open in.
+        let anchor: gtk::Widget = self.notebook.clone().upcast();
+        let at = widget.compute_point(&anchor, &gtk::graphene::Point::new(x as f32, y as f32)).unwrap_or(gtk::graphene::Point::new(x as f32, y as f32));
+        pop.set_parent(&anchor);
+        pop.set_has_arrow(false);
+        pop.set_position(gtk::PositionType::Bottom);
+        pop.set_pointing_to(Some(&gdk::Rectangle::new(at.x() as i32, at.y() as i32, 1, 1)));
+        pop.connect_closed(|p| {
+            let p = p.clone();
+            glib::idle_add_local_once(move || p.unparent());
+        });
+        pop.popup();
+    }
+
+    /// Playlist entries for files that are gone.
+    fn remove_paths(&self, paths: &std::collections::HashSet<String>) {
+        let tabs = self.tabs.borrow();
+        for tab in tabs.iter() {
+            let mut changed = false;
+            for i in (0..tab.store.n_items()).rev() {
+                if tab.store.item(i).is_some_and(|o| paths.contains(&track_of(&o).path)) {
+                    tab.store.remove(i);
+                    changed = true;
+                }
+            }
+            if changed && self.playing.get().is_some_and(|(p, _)| p == tab.id) {
+                self.sync_queue(tab);
+            }
+        }
+        self.changed();
+    }
+
+    /// Fresh information read back from a file after it was changed.
+    fn apply_reprobe(&self, path: &str, fresh: &[Track]) {
+        for new in fresh {
+            if new.subtrack == 0 {
+                let _ = self.db.borrow().update_meta(new);
+            }
+        }
+        self.update_tracks(|t| {
+            if t.path != path {
+                return None;
+            }
+            let new = fresh.iter().find(|n| n.subtrack == t.subtrack)?;
+            Some(Track {
+                title: new.title.clone(),
+                artist: new.artist.clone(),
+                album: new.album.clone(),
+                track_no: new.track_no.clone(),
+                year: new.year.clone(),
+                ..t.clone()
+            })
+        });
+    }
+
+    /// The selected rows of the current playlist, in order.
+    fn selected(&self) -> Vec<Arc<Track>> {
+        let Some(i) = self.current_tab() else { return vec![] };
+        let tabs = self.tabs.borrow();
+        let tab = &tabs[i];
+        let sel = tab.sel.selection();
+        (0..sel.size() as u32).filter_map(|n| tab.store.item(sel.nth(n))).map(|o| track_of(&o)).collect()
+    }
+
+    /// Replace playlist entries in every tab: `f` returns the new entry for the ones that
+    /// change. Keeps the player's queue in step.
+    fn update_tracks(&self, f: impl Fn(&Track) -> Option<Track>) {
+        let tabs = self.tabs.borrow();
+        for tab in tabs.iter() {
+            let mut changed = false;
+            for i in 0..tab.store.n_items() {
+                let Some(obj) = tab.store.item(i) else { continue };
+                if let Some(t) = f(&track_of(&obj)) {
+                    tab.store.splice(i, 1, &[glib::BoxedAnyObject::new(Arc::new(t))]);
+                    changed = true;
+                }
+            }
+            if changed && self.playing.get().is_some_and(|(p, _)| p == tab.id) {
+                self.sync_queue(tab);
+            }
+        }
+        self.changed();
     }
 
     fn current_tab(&self) -> Option<usize> {
@@ -445,6 +673,66 @@ impl Ui {
     }
 }
 
+/// The right-click menu, laid out as foobar2000's file commands.
+fn context_model() -> gio::Menu {
+    let menu = gio::Menu::new();
+    let section = |items: &[(&str, &str)]| {
+        let m = gio::Menu::new();
+        for (label, action) in items {
+            m.append(Some(label), Some(action));
+        }
+        m
+    };
+    menu.append_section(None, &section(&[
+        ("Send to playlist…", "app.send-to-playlist"),
+        ("Open containing folder", "app.open-folder"),
+        ("Properties", "app.properties"),
+    ]));
+    let groups = gio::Menu::new();
+    let sub = |label: &str, sections: &[&[(&str, &str)]]| {
+        let m = gio::Menu::new();
+        for s in sections {
+            m.append_section(None, &section(s));
+        }
+        groups.append_submenu(Some(label), &m);
+    };
+    sub("Convert", &[&[("Quick convert…", "app.quick-convert"), ("[last used]", "app.convert-last")], &[("Converter setup…", "app.convert")]]);
+    sub("File Operations", &[
+        &[("Move to…", "app.fo-move"), ("Copy to…", "app.fo-copy"), ("Rename to…", "app.fo-rename"), ("Link to…", "app.fo-link")],
+        &[("Delete file(s)…", "app.delete-files")],
+    ]);
+    sub("ReplayGain", &[&[
+        ("Scan per-file track gain", "app.rg-tracks"),
+        ("Scan as a single album", "app.rg-album"),
+        ("Scan as albums (by tags)", "app.rg-tags"),
+        ("Scan as albums (by folders)", "app.rg-folders"),
+        ("Remove ReplayGain information from files", "app.rg-remove"),
+    ]]);
+    sub("Tagging", &[&[
+        ("Auto track number", "app.auto-track"),
+        ("Format from other fields…", "app.format-fields"),
+        ("Automatically fill values…", "app.fill-values"),
+    ]]);
+    sub("Utilities", &[
+        &[("Optimize file layout", "app.optimize"), ("Optimize file layout + minimize file size", "app.minimize")],
+        &[
+            ("Rewrite file tags", "app.rewrite-tags"),
+            ("Remove tags from file(s)…", "app.remove-tags"),
+            ("Reload info from file(s)", "app.reload-info"),
+            ("Sanitize tags…", "app.sanitize"),
+            ("Copy name(s)", "app.copy-names"),
+        ],
+        &[
+            ("Optimize MP4 layout", "app.optimize-mp4"),
+            ("Rebuild MP3 stream", "app.rebuild-mp3"),
+            ("Remove all pictures…", "app.remove-pictures"),
+        ],
+    ]);
+    menu.append_section(None, &groups);
+    menu.append_section(None, &section(&[("Remove from playlist", "app.remove-selected")]));
+    menu
+}
+
 fn build(app: &gtk::Application) {
     gtk::Window::set_default_icon_name(APP_ID);
     let db = Db::open().expect("open playlist database");
@@ -472,7 +760,13 @@ fn build(app: &gtk::Application) {
         ("_Remove playlist", "app.remove-playlist"),
         ("_Quit", "app.quit"),
     ]);
-    menu("_Edit", &[("_Remove selected", "app.remove-selected"), ("_Clear playlist", "app.clear")]);
+    menu("_Edit", &[
+        ("_Convert…", "app.convert"),
+        ("_Properties…", "app.properties"),
+        ("_Move, copy or rename…", "app.file-ops"),
+        ("_Remove selected", "app.remove-selected"),
+        ("_Clear playlist", "app.clear"),
+    ]);
     app.set_menubar(Some(&menubar));
 
     let toolbar = gtk::Box::new(gtk::Orientation::Horizontal, 2);
@@ -551,6 +845,7 @@ fn build(app: &gtk::Application) {
         calls: remote::start(),
         rev: Cell::new(1),
         error: RefCell::new(String::new()),
+        unscrolled: RefCell::new(Default::default()),
     });
 
     let mut lists = ui.db.borrow().playlists().unwrap_or_default();
@@ -579,15 +874,81 @@ fn build(app: &gtk::Application) {
     action("quit", &["<Ctrl>q"], Box::new(|ui| ui.win.close()));
     action("remove-selected", &["Delete"], Box::new(|ui| ui.remove_selected(false)));
     action("clear", &[], Box::new(|ui| ui.remove_selected(true)));
+    action("convert", &[], Box::new(|ui| dialogs::convert(ui, false)));
+    action("quick-convert", &[], Box::new(|ui| dialogs::convert(ui, true)));
+    action("convert-last", &[], Box::new(|ui| dialogs::convert_last(ui)));
+    action("properties", &["<Alt>Return"], Box::new(|ui| dialogs::properties(ui)));
+    action("file-ops", &[], Box::new(|ui| dialogs::file_ops(ui, None)));
+    action("fo-move", &[], Box::new(|ui| dialogs::file_ops(ui, Some(crate::fileops::Op::Move))));
+    action("fo-copy", &[], Box::new(|ui| dialogs::file_ops(ui, Some(crate::fileops::Op::Copy))));
+    action("fo-rename", &[], Box::new(|ui| dialogs::file_ops(ui, Some(crate::fileops::Op::Rename))));
+    action("fo-link", &[], Box::new(|ui| dialogs::file_ops(ui, Some(crate::fileops::Op::Link))));
+    action("delete-files", &[], Box::new(|ui| actions::delete(ui)));
+    action("send-to-playlist", &[], Box::new(|ui| actions::send_to_playlist(ui)));
+    action("open-folder", &[], Box::new(|ui| actions::open_folder(ui)));
+    action("rg-tracks", &[], Box::new(|ui| actions::replaygain(ui, crate::rg::Mode::Tracks)));
+    action("rg-album", &[], Box::new(|ui| actions::replaygain(ui, crate::rg::Mode::SingleAlbum)));
+    action("rg-tags", &[], Box::new(|ui| actions::replaygain(ui, crate::rg::Mode::ByTags)));
+    action("rg-folders", &[], Box::new(|ui| actions::replaygain(ui, crate::rg::Mode::ByFolders)));
+    action("rg-remove", &[], Box::new(|ui| actions::remove_replaygain(ui)));
+    action("auto-track", &[], Box::new(|ui| actions::auto_track_number(ui)));
+    action("format-fields", &[], Box::new(|ui| actions::format_from_fields(ui)));
+    action("fill-values", &[], Box::new(|ui| actions::fill_values(ui)));
+    action("optimize", &[], Box::new(|ui| actions::optimize(ui, false)));
+    action("minimize", &[], Box::new(|ui| actions::optimize(ui, true)));
+    action("rewrite-tags", &[], Box::new(|ui| actions::rewrite_tags(ui)));
+    action("remove-tags", &[], Box::new(|ui| actions::remove_tags(ui)));
+    action("reload-info", &[], Box::new(|ui| actions::reload_info(ui)));
+    action("sanitize", &[], Box::new(|ui| actions::sanitize(ui)));
+    action("copy-names", &["<Ctrl>c"], Box::new(|ui| actions::copy_names(ui)));
+    action("optimize-mp4", &[], Box::new(|ui| actions::format_tidy(ui, &["m4a", "mp4"], "Optimizing MP4 layout")));
+    action("rebuild-mp3", &[], Box::new(|ui| actions::format_tidy(ui, &["mp3"], "Rebuilding MP3 streams")));
+    action("remove-pictures", &[], Box::new(|ui| actions::remove_pictures(ui)));
     action("play", &[], Box::new(|ui| ui.play()));
     action("pause", &[], Box::new(|ui| ui.player.send(Cmd::TogglePause)));
     action("stop", &[], Box::new(|ui| ui.player.send(Cmd::Stop)));
     action("prev", &[], Box::new(|ui| ui.player.send(Cmd::Prev)));
     action("next", &[], Box::new(|ui| ui.player.send(Cmd::Next)));
     let u = ui.clone();
-    output.connect_selected_notify(move |d| u.player.send(Cmd::Output(d.selected() == 1)));
+    output.connect_selected_notify(move |d| {
+        u.player.send(Cmd::Output(d.selected() == 1));
+        u.db.borrow().set_setting("ui.output", &d.selected().to_string());
+    });
     let u = ui.clone();
-    shuffle.connect_toggled(move |b| u.player.send(Cmd::Shuffle(b.is_active())));
+    shuffle.connect_toggled(move |b| {
+        u.player.send(Cmd::Shuffle(b.is_active()));
+        u.db.borrow().set_setting("ui.shuffle", if b.is_active() { "1" } else { "0" });
+    });
+
+    // Last session's choices. BARFOO_OUTPUT, when set, still decides the output.
+    let saved = |k: &str| ui.db.borrow().setting(k);
+    if std::env::var("BARFOO_OUTPUT").is_err() {
+        if let Some(o) = saved("ui.output").and_then(|v| v.parse::<u32>().ok()) {
+            output.set_selected(o.min(1));
+        }
+    }
+    shuffle.set_active(saved("ui.shuffle").as_deref() == Some("1"));
+    if let Some(page) = saved("ui.page").and_then(|v| v.parse::<i64>().ok()) {
+        let i = ui.tabs.borrow().iter().position(|t| t.id == page);
+        if let Some(i) = i {
+            let page = ui.tabs.borrow()[i].page.clone();
+            ui.notebook.set_current_page(ui.notebook.page_num(&page));
+        }
+    }
+    ui.restore_scroll();
+    {
+        let u = ui.clone();
+        win.connect_close_request(move |_| {
+            u.save_view();
+            glib::Propagation::Proceed
+        });
+        // Also every few seconds, so a run stopped from the terminal keeps its place.
+        let u = ui.clone();
+        glib::timeout_add_seconds_local(5, move || {
+            u.save_view();
+            glib::ControlFlow::Continue
+        });
+    }
 
     let u = ui.clone();
     seek.connect_change_value(move |_, _, v| {
@@ -637,6 +998,11 @@ fn install_desktop_entry() {
 pub fn run() {
     install_desktop_entry();
     let app = gtk::Application::builder().application_id(APP_ID).build();
-    app.connect_activate(build);
+    // Launching barfoo again activates the running copy: bring its window forward rather than
+    // building a second one (which also tried to open the remote-control port twice).
+    app.connect_activate(|app| match app.windows().first() {
+        Some(w) => w.present(),
+        None => build(app),
+    });
     app.run_with_args::<&str>(&[]);
 }

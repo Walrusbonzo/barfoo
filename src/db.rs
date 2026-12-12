@@ -20,7 +20,9 @@ impl Db {
                  playlist_id INTEGER NOT NULL REFERENCES playlists(id) ON DELETE CASCADE,
                  path TEXT NOT NULL, title TEXT, artist TEXT, album TEXT, track_no TEXT, year TEXT,
                  duration REAL, codec TEXT, rate INTEGER, bits INTEGER, channels INTEGER);
-             CREATE INDEX IF NOT EXISTS tracks_playlist ON tracks(playlist_id, id);",
+             CREATE INDEX IF NOT EXISTS tracks_playlist ON tracks(playlist_id, id);
+             CREATE INDEX IF NOT EXISTS tracks_path ON tracks(path);
+             CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);",
         )?;
         // Added after the first schema; fails harmlessly when the column exists.
         let _ = conn.execute("ALTER TABLE tracks ADD COLUMN subtrack INTEGER NOT NULL DEFAULT 0", []);
@@ -112,6 +114,36 @@ impl Db {
 
     pub fn clear_playlist(&self, playlist: i64) -> Result<()> {
         self.conn.execute("DELETE FROM tracks WHERE playlist_id=?1", [playlist])?;
+        Ok(())
+    }
+
+    /// A file moved: every playlist entry for it follows.
+    pub fn move_path(&self, from: &str, to: &str) -> Result<()> {
+        self.conn.execute("UPDATE tracks SET path=?2 WHERE path=?1", params![from, to])?;
+        Ok(())
+    }
+
+    /// A file's tags changed: refresh the cached columns of its entries.
+    pub fn update_meta(&self, t: &Track) -> Result<()> {
+        self.conn.execute(
+            "UPDATE tracks SET title=?2, artist=?3, album=?4, track_no=?5, year=?6 WHERE path=?1 AND subtrack=0",
+            params![t.path, t.title, t.artist, t.album, t.track_no, t.year],
+        )?;
+        Ok(())
+    }
+
+    /// Remembered dialog choices.
+    pub fn setting(&self, key: &str) -> Option<String> {
+        self.conn.query_row("SELECT value FROM settings WHERE key=?1", [key], |r| r.get(0)).ok()
+    }
+
+    pub fn set_setting(&self, key: &str, value: &str) {
+        let _ = self.conn.execute("INSERT OR REPLACE INTO settings(key, value) VALUES(?1, ?2)", params![key, value]);
+    }
+
+    /// A file was deleted: drop its entries from every playlist.
+    pub fn delete_path(&self, path: &str) -> Result<()> {
+        self.conn.execute("DELETE FROM tracks WHERE path=?1", [path])?;
         Ok(())
     }
 }

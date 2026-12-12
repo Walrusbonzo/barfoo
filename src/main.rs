@@ -1,4 +1,5 @@
 mod config;
+mod convert;
 mod cue;
 mod db;
 mod decode;
@@ -7,12 +8,16 @@ mod dsdpad;
 mod dst;
 mod dvda;
 mod engine;
+mod fileops;
 mod httpd;
 mod output;
+mod rg;
 mod remote;
 mod sacd;
 mod scan;
 mod spdif;
+mod tags;
+mod titlefmt;
 mod track;
 #[cfg(feature = "gui")]
 mod ui;
@@ -43,6 +48,83 @@ fn main() {
     match args.first().map(String::as_str) {
         #[cfg(feature = "gui")]
         None => ui::run(),
+        // convert <flac|wv|mp3|m4a> <quality> <bits|-> <rate|-> <layout index|-> <folder> <paths...>
+        Some("convert") if args.len() > 7 => {
+            let codec = convert::CODECS.iter().find(|(c, _)| c.ext() == args[1]).expect("codec").0;
+            let opt = |s: &str| (s != "-").then(|| s.parse::<u32>().expect("number"));
+            let settings = convert::Settings {
+                codec,
+                quality: args[2].parse().unwrap(),
+                bits: opt(&args[3]).map(|b| b as u8),
+                rate: opt(&args[4]),
+                layout: opt(&args[5]).map(|l| l as usize),
+                foobar_downmix: std::env::var("BARFOO_FOOBAR_DOWNMIX").is_ok(),
+                folder: Some(PathBuf::from(&args[6])),
+                pattern: convert::DEFAULT_PATTERN.into(),
+                overwrite: true,
+            };
+            let tracks: Vec<_> = scan::expand(&args[7..].iter().map(PathBuf::from).collect::<Vec<_>>())
+                .iter()
+                .filter_map(|f| decode::probe(f).ok())
+                .flatten()
+                .collect();
+            let rx = convert::spawn(tracks.clone(), settings, Default::default());
+            while let Ok(p) = rx.recv() {
+                match p {
+                    convert::Progress::Done(i, r) => println!("{} -> {r:?}", tracks[i].path),
+                    convert::Progress::Finished => break,
+                    convert::Progress::At(..) => {}
+                }
+            }
+        }
+        // tag <file> [field=value ...]: write fields (empty value removes), then show the tags
+        Some("tag") if args.len() > 1 => {
+            let cur = tags::read(&args[1]).unwrap_or_default();
+            let changes: titlefmt::Fields = args[2..].iter().filter_map(|a| a.split_once('=')).map(|(k, v)| (k.to_lowercase(), v.to_string())).collect();
+            if let Err(e) = tags::write(&args[1], &cur, &changes) {
+                eprintln!("{e:#}");
+            }
+            for (k, v) in tags::read(&args[1]).unwrap_or_default() {
+                println!("{k} = {v}");
+            }
+        }
+        // rg <paths...>: ReplayGain scan, tracks and the whole set as one album
+        Some("rg") if args.len() > 1 => {
+            let tracks: Vec<_> = scan::expand(&paths()).iter().filter_map(|f| decode::probe(f).ok()).flatten().collect();
+            let mut all = Vec::new();
+            for t in &tracks {
+                match rg::measure(t, &Default::default(), &|_| {}) {
+                    Ok(m) => {
+                        println!("{} {}  {}", rg::gain(&m.blocks).map(rg::fmt_gain).unwrap_or("-".into()), rg::fmt_peak(m.peak), t.path);
+                        all.extend(m.blocks);
+                    }
+                    Err(e) => println!("ERROR {}: {e:#}", t.path),
+                }
+            }
+            println!("album {}", rg::gain(&all).map(rg::fmt_gain).unwrap_or("-".into()));
+        }
+        // util <optimize|minimize|rewrite|remove|sanitize|unpicture> <file>: the Utilities menu
+        Some("util") if args.len() > 2 => {
+            let p = &args[2];
+            let r = match args[1].as_str() {
+                "optimize" => tags::optimize(p, false),
+                "minimize" => tags::optimize(p, true),
+                "rewrite" => tags::rewrite(p),
+                "remove" => tags::remove_all(p),
+                "unpicture" => tags::clear_pictures(p),
+                "sanitize" => tags::sanitize(p, &tags::Sanitize {
+                    retain: tags::SANITIZE_RETAIN.split(',').map(String::from).collect(),
+                    keep_replaygain: true,
+                    year_only: true,
+                    drop_single_disc: true,
+                    pictures: tags::Pictures::MoveToFolder,
+                }),
+                o => Err(anyhow::anyhow!("unknown utility {o}")),
+            };
+            if let Err(e) = r {
+                eprintln!("{e:#}");
+            }
+        }
         Some("daemon") => {
             if let Err(e) = remote::run_headless() {
                 eprintln!("barfoo: {e:#}");
