@@ -89,7 +89,13 @@ pub fn ext(path: &str) -> String {
 /// All tags of a file, by field name. "3/12" track and disc numbers are split into
 /// number and total.
 pub fn read(path: &str) -> Result<Fields> {
+    read_with_pictures(path).map(|(f, _)| f)
+}
+
+/// A file's tags and how many pictures are embedded in it, from one opening of the file.
+pub fn read_with_pictures(path: &str) -> Result<(Fields, usize)> {
     let (ictx, idx) = crate::decode::open_input(path)?;
+    let pictures = ictx.streams().filter(|s| s.disposition().contains(ffmpeg_next::format::stream::Disposition::ATTACHED_PIC)).count();
     let mut f = Fields::new();
     let st = ictx.stream(idx).unwrap();
     for (k, v) in ictx.metadata().iter().chain(st.metadata().iter()) {
@@ -131,7 +137,7 @@ pub fn read(path: &str) -> Result<Fields> {
             }
         }
     }
-    Ok(f)
+    Ok((f, pictures))
 }
 
 /// Tags for naming and for a converted file: the file's own tags when it has them, else
@@ -251,6 +257,8 @@ fn write_flac(path: &str, changes: &Fields) -> Result<()> {
             "totaltracks" => &["TRACKTOTAL"],
             "totaldiscs" => &["DISCTOTAL"],
             "date" => &["YEAR"],
+            // FFmpeg writes a comment as DESCRIPTION, and reads either back as the comment.
+            "comment" => &["DESCRIPTION"],
             _ => &[],
         };
         cmd.arg(format!("--remove-tag={key}"));
@@ -354,6 +362,26 @@ fn write_wavpack(path: &str, current: &Fields, changes: &Fields) -> Result<()> {
     save_ape(path, &ape)
 }
 
+/// After FFmpeg rewrote an MP3 into `tmp`, keep only the tags it wrote and put the original
+/// audio back, byte for byte. FFmpeg writes a fresh Xing/Info header frame of its own, adds one
+/// to files that had none, and labels it "Lavf", which makes decoders skip 529 more samples at
+/// the start: the audio, header frame included, is not FFmpeg's to change.
+fn keep_mp3_audio(path: &str, tmp: &Path) -> Result<()> {
+    let original = std::fs::read(path).with_context(|| format!("read {path}"))?;
+    let rewritten = std::fs::read(tmp).context("read FFmpeg's copy")?;
+    let (s1, e1) = crate::mp3fix::audio_region(&original);
+    let (s2, e2) = crate::mp3fix::audio_region(&rewritten);
+    let mut out = Vec::with_capacity(original.len());
+    out.extend_from_slice(&rewritten[..s2]);
+    out.extend_from_slice(&original[s1..e1]);
+    out.extend_from_slice(&rewritten[e2..]);
+    std::fs::write(tmp, out).context("write the tagged copy")
+}
+
+/// The ID3v2 version barfoo writes MP3 tags as (FFmpeg's `-id3v2_version`): 2.4, as
+/// foobar2000 does, with multiple values and UTF-8 text.
+const MP3_ID3V2: &str = "4";
+
 fn write_ffmpeg(path: &str, current: &Fields, changes: &Fields) -> Result<()> {
     let merged = with_partners(current, changes);
     let p = Path::new(path);
@@ -366,13 +394,19 @@ fn write_ffmpeg(path: &str, current: &Fields, changes: &Fields) -> Result<()> {
         cmd.arg(if ogg { "-metadata:s:a:0" } else { "-metadata" }).arg(format!("{k}={v}"));
     }
     if ext(path) == "mp3" {
-        cmd.args(["-id3v2_version", "3"]);
+        cmd.args(["-id3v2_version", MP3_ID3V2]);
     }
     cmd.arg(&tmp);
     let out = cmd.output().context("run ffmpeg")?;
     if !out.status.success() {
         let _ = std::fs::remove_file(&tmp);
         bail!("ffmpeg: {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    if ext(path) == "mp3" {
+        if let Err(e) = keep_mp3_audio(path, &tmp) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
     }
     if let Ok(meta) = std::fs::metadata(path) {
         let _ = std::fs::set_permissions(&tmp, meta.permissions());
@@ -433,14 +467,22 @@ fn remux(path: &str, extra: &[&str], keep_tags: bool) -> Result<()> {
         cmd.args(["-map", "0", "-map_metadata", "0"]);
     }
     cmd.args(extra);
-    if ext(path) == "mp3" && keep_tags {
-        cmd.args(["-id3v2_version", "3"]);
+    if ext(path) == "mp3" {
+        if keep_tags {
+            cmd.args(["-id3v2_version", MP3_ID3V2]);
+        }
     }
     cmd.arg(&tmp);
     let out = cmd.output().context("run ffmpeg")?;
     if !out.status.success() {
         let _ = std::fs::remove_file(&tmp);
         bail!("ffmpeg: {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    if ext(path) == "mp3" {
+        if let Err(e) = keep_mp3_audio(path, &tmp) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
     }
     if let Ok(meta) = std::fs::metadata(path) {
         let _ = std::fs::set_permissions(&tmp, meta.permissions());
@@ -483,7 +525,7 @@ pub fn optimize(path: &str, minimize: bool) -> Result<()> {
 }
 
 /// Utilities > Rewrite file tags: write the file's tags back out (FLAC Vorbis comments
-/// re-serialised; MP3 as ID3v2.3 without ID3v1; other formats rewritten whole).
+/// re-serialised; MP3 as ID3v2.4 without ID3v1; other formats rewritten whole).
 pub fn rewrite(path: &str) -> Result<()> {
     let current = read(path)?;
     match ext(path).as_str() {
@@ -554,23 +596,38 @@ pub fn clear_pictures(path: &str) -> Result<()> {
     }
 }
 
-/// Save the first embedded picture as `dest` (left alone if it exists). Returns whether one
-/// was written.
-pub fn extract_cover(path: &str, dest: &Path) -> Result<bool> {
-    if dest.exists() || !has_picture(path) {
-        return Ok(false);
+/// Save the file's first embedded picture beside it as folder.jpg, folder.png or folder.bmp
+/// (named for what the picture is), unless the folder already has a picture of its own
+/// (folder, cover or front, in any of those formats). Returns the file written, if any.
+pub fn extract_cover(path: &str) -> Result<Option<std::path::PathBuf>> {
+    use ffmpeg_next::codec::Id;
+    let Some(dir) = Path::new(path).parent() else { return Ok(None) };
+    if crate::art::default_image(&crate::art::images(&dir.to_string_lossy())).is_some() {
+        return Ok(None);
     }
+    let Some(ictx) = ff_input(path) else { return Ok(None) };
+    let pic = ictx.streams().find(|s| s.disposition().contains(ffmpeg_next::format::stream::Disposition::ATTACHED_PIC));
+    let Some(pic) = pic else { return Ok(None) };
+    let ext = match pic.parameters().id() {
+        Id::MJPEG => "jpg",
+        Id::PNG => "png",
+        Id::BMP => "bmp",
+        other => bail!("the embedded picture is {other:?}, which barfoo doesn't use as album art"),
+    };
+    let index = pic.index().to_string();
+    drop(ictx);
+    let dest = dir.join(format!("folder.{ext}"));
     let out = Command::new("ffmpeg")
         .args(["-nostdin", "-v", "error", "-n", "-i"])
         .arg(path)
-        .args(["-map", "0:v:0", "-c", "copy", "-frames:v", "1", "-f", "image2"])
-        .arg(dest)
+        .args(["-map", &format!("0:{index}"), "-c", "copy", "-frames:v", "1", "-f", "image2"])
+        .arg(&dest)
         .output()
         .context("run ffmpeg")?;
     if !out.status.success() {
         bail!("ffmpeg: {}", String::from_utf8_lossy(&out.stderr).trim());
     }
-    Ok(true)
+    Ok(Some(dest))
 }
 
 /// Utilities > Sanitize tags.
@@ -587,7 +644,7 @@ pub struct Sanitize {
 pub enum Pictures {
     Keep,
     Clear,
-    /// Save the front cover as folder.jpg next to the file (unless one exists), then clear.
+    /// Save the front cover beside the file (unless the folder has a picture), then clear.
     MoveToFolder,
 }
 
@@ -624,9 +681,46 @@ pub fn sanitize(path: &str, s: &Sanitize) -> Result<()> {
         Pictures::Keep => Ok(()),
         Pictures::Clear => clear_pictures(path),
         Pictures::MoveToFolder => {
-            let dest = Path::new(path).with_file_name("folder.jpg");
-            extract_cover(path, &dest)?;
+            extract_cover(path)?;
             clear_pictures(path)
         }
+    }
+}
+
+#[cfg(test)]
+mod rewrite_live {
+    /// Runs each MP3 operation on a copy and checks the audio bytes are the original's:
+    /// BARFOO_REWRITE_FILE=<copy> cargo test rewrite_live -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn mp3_operations_keep_audio() {
+        let p = std::env::var("BARFOO_REWRITE_FILE").unwrap();
+        let orig = std::fs::read(&p).unwrap();
+        let (s, e) = crate::mp3fix::audio_region(&orig);
+        let audio = orig[s..e].to_vec();
+        let tags0 = super::read(&p).unwrap();
+        let check = |label: &str| {
+            let d = std::fs::read(&p).unwrap();
+            let (s, e) = crate::mp3fix::audio_region(&d);
+            let v = if d[..3] == *b"ID3" { format!("v2.{}", d[3]) } else { "no ID3v2".into() };
+            let pics = super::read_with_pictures(&p).map(|(_, n)| n).unwrap_or(0);
+            println!("{label:<16} audio {}  {v}  pictures {pics}", if d[s..e] == audio[..] { "SAME" } else { "CHANGED" });
+        };
+        super::rewrite(&p).unwrap();
+        check("rewrite");
+        let mut ch = crate::titlefmt::Fields::new();
+        ch.insert("title".into(), "Edited ✓".into());
+        ch.insert("artist".into(), "A; B".into());
+        super::write(&p, &super::read(&p).unwrap(), &ch).unwrap();
+        check("tag edit");
+        let back = super::read(&p).unwrap();
+        println!("  title {:?} artist {:?}; other tags kept: {}", back.get("title"), back.get("artist"),
+            tags0.iter().filter(|(k, _)| *k != "title" && *k != "artist").all(|(k, v)| back.get(k) == Some(v)));
+        super::optimize(&p, true).unwrap();
+        check("optimize");
+        super::clear_pictures(&p).unwrap();
+        check("remove pictures");
+        super::remove_all(&p).unwrap();
+        check("remove tags");
     }
 }

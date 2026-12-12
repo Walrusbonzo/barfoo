@@ -1,4 +1,3 @@
-#[cfg(feature = "gui")]
 mod art;
 mod bluray;
 mod columns;
@@ -13,6 +12,7 @@ mod dst;
 mod dvda;
 mod engine;
 mod metabase;
+mod mp3fix;
 #[cfg(feature = "gui")]
 mod musicbrainz;
 mod fileops;

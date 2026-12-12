@@ -2,16 +2,21 @@
 //! playlist can show it quickly. Only the default pictures (folder, cover or front) are cached;
 //! one picked by hand from the folder is read from the file each time.
 
+#[cfg(feature = "gui")]
 use anyhow::Result;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(feature = "gui")]
+use std::path::PathBuf;
 
 pub const EXTS: &[&str] = &["jpg", "jpeg", "png", "bmp"];
 /// Names used for a folder's picture, best first.
 const DEFAULT_NAMES: &[&str] = &["folder", "cover", "front"];
 /// Longest side of the cached copy, in pixels.
+#[cfg(feature = "gui")]
 pub const THUMB: i32 = 500;
 
 /// The folder a track's picture is looked for in.
+#[cfg(feature = "gui")]
 pub fn folder_of(track_path: &str) -> String {
     // A Blu-ray folder's picture sits beside BDMV/, not in it.
     if crate::bluray::is_folder_disc(track_path) {
@@ -35,6 +40,7 @@ pub fn images(dir: &str) -> Vec<String> {
 }
 
 /// Is this file name one of the default pictures?
+#[cfg(feature = "gui")]
 pub fn is_default(name: &str) -> bool {
     let stem = Path::new(name).file_stem().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default();
     DEFAULT_NAMES.contains(&stem.as_str())
@@ -56,6 +62,7 @@ pub fn default_image(names: &[String]) -> Option<String> {
 
 /// The picture for a folder (the chosen file when given and still there, else the default),
 /// as an image (JPEG, or PNG when it has transparency) no larger than THUMB, using and filling the cache for default pictures.
+#[cfg(feature = "gui")]
 pub fn load(db: &rusqlite::Connection, dir: &str, chosen: Option<&str>) -> Result<Option<Vec<u8>>> {
     let names = images(dir);
     let file = match chosen.filter(|c| names.iter().any(|n| n == c)) {

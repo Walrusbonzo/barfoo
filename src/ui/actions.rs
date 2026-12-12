@@ -87,18 +87,26 @@ pub(super) fn taggable(ui: &Ui) -> Vec<Track> {
 }
 
 /// Run `work` on each file in the background with a progress window, then read the files
-/// back so the playlist shows what changed. The window closes by itself unless something
-/// failed.
+/// back so the playlist shows what changed. The window stays open with a summary: for each
+/// file what changed (tags, pictures, size...), then the files left as they were.
 pub(super) fn batch(ui: &Rc<Ui>, title: &str, tracks: Vec<Track>, work: impl Fn(usize, &Track) -> anyhow::Result<()> + Send + 'static) {
+    batch_noted(ui, title, tracks, move |i, t| work(i, t).map(|_| None));
+}
+
+/// `batch`, where the work may also say what it did to a file (lines put ahead of the changes
+/// seen in the file).
+fn batch_noted(ui: &Rc<Ui>, title: &str, tracks: Vec<Track>, work: impl Fn(usize, &Track) -> anyhow::Result<Option<String>> + Send + 'static) {
+    use super::changes::{self, Snapshot};
     if tracks.is_empty() {
         return message(ui, "None of the selected files can be changed this way (disc images, cue sheets and some formats can't).");
     }
     let n = tracks.len();
-    let win = window(ui, title, 620, 160);
+    let win = window(ui, title, 760, 160);
     let root = padded(8);
     let status = label(&format!("{title}: 0 of {n}"));
     let bar = gtk::ProgressBar::new();
     let (scroll, log) = text_view();
+    log.set_wrap_mode(gtk::WrapMode::None);
     scroll.set_visible(false);
     let (bbox, b) = button_row(&["Cancel"]);
     root.append(&status);
@@ -127,26 +135,68 @@ pub(super) fn batch(ui: &Rc<Ui>, title: &str, tracks: Vec<Track>, work: impl Fn(
             if c.load(Ordering::Relaxed) {
                 break;
             }
-            let r = work(i, t).map(|_| crate::decode::probe(&t.path).unwrap_or_default());
+            let before = Snapshot::take(t);
+            let r = work(i, t).map(|note| {
+                let after = Snapshot::take(t);
+                let mut lines: Vec<String> = note.iter().flat_map(|n| n.lines().map(str::to_string)).collect();
+                lines.extend(changes::describe(&before, &after));
+                let art = before.folder_picture_changed(&after).then(|| crate::art::folder_of(&t.path));
+                (lines, art, crate::decode::probe(&t.path).unwrap_or_default())
+            });
             let _ = tx.send((i, r.map_err(|e| format!("{e:#}"))));
         }
     });
     let (ui, title) = (ui.clone(), title.to_string());
-    let mut errors = 0;
-    let mut done = 0;
+    let (mut errors, mut changed, mut done) = (0, 0, 0);
+    let mut unchanged: Vec<String> = Vec::new();
+    let mut last_folder = String::new();
+    let show = {
+        let (scroll, win) = (scroll.clone(), win.clone());
+        move || {
+            if !scroll.is_visible() {
+                scroll.set_visible(true);
+                win.set_default_size(760, 520);
+            }
+        }
+    };
     glib::timeout_add_local(Duration::from_millis(50), move || loop {
         match rx.try_recv() {
             Ok((i, r)) => {
                 done += 1;
+                let (folder, name) = changes::place(&tracks[i]);
+                let mut text = String::new();
+                let mut entry = |mark: &str, lines: &[String]| {
+                    if folder != last_folder {
+                        text.push_str(&format!("{}{folder}\n", if last_folder.is_empty() { "" } else { "\n" }));
+                        last_folder = folder.clone();
+                    }
+                    text.push_str(&format!("  {mark} {name}\n"));
+                    for l in lines {
+                        text.push_str(&format!("      {l}\n"));
+                    }
+                };
                 match r {
-                    Ok(fresh) => ui.apply_reprobe(&tracks[i].path, &fresh),
+                    Ok((lines, art, fresh)) => {
+                        ui.apply_reprobe(&tracks[i].path, &fresh);
+                        if let Some(dir) = art {
+                            ui.art_refresh(&dir);
+                        }
+                        if lines.is_empty() {
+                            unchanged.push(name.clone());
+                        } else {
+                            changed += 1;
+                            entry("✓", &lines);
+                        }
+                    }
                     Err(e) => {
                         errors += 1;
-                        scroll.set_visible(true);
-                        win.set_default_size(620, 420);
-                        let buf = log.buffer();
-                        buf.insert(&mut buf.end_iter(), &format!("✗ {}: {e}\n", tracks[i].path));
+                        entry("✗", &[e]);
                     }
+                }
+                if !text.is_empty() {
+                    show();
+                    let buf = log.buffer();
+                    buf.insert(&mut buf.end_iter(), &text);
                 }
                 bar.set_fraction(done as f64 / n as f64);
                 status.set_text(&format!("{title}: {done} of {n}"));
@@ -154,12 +204,23 @@ pub(super) fn batch(ui: &Rc<Ui>, title: &str, tracks: Vec<Track>, work: impl Fn(
             Err(TryRecvError::Empty) => return glib::ControlFlow::Continue,
             Err(TryRecvError::Disconnected) => {
                 finished.set(true);
-                if errors == 0 && !cancel.load(Ordering::Relaxed) {
-                    win.close();
-                } else {
-                    status.set_text(&format!("{title}: {} done, {errors} failed", done - errors));
-                    b[0].set_label("Close");
+                if !unchanged.is_empty() {
+                    show();
+                    let shown = unchanged.iter().take(100).cloned().collect::<Vec<_>>().join(", ");
+                    let more = if unchanged.len() > 100 { format!(" …and {} more", unchanged.len() - 100) } else { String::new() };
+                    let buf = log.buffer();
+                    let gap = if buf.char_count() > 0 { "\n" } else { "" };
+                    buf.insert(&mut buf.end_iter(), &format!("{gap}Unchanged ({}): {shown}{more}\n", unchanged.len()));
                 }
+                let mut parts = vec![format!("{changed} changed"), format!("{} unchanged", unchanged.len())];
+                if errors > 0 {
+                    parts.push(format!("{errors} failed"));
+                }
+                if cancel.load(Ordering::Relaxed) && done < n {
+                    parts.push(format!("stopped, {} not done", n - done));
+                }
+                status.set_text(&format!("{title}: {}", parts.join(", ")));
+                b[0].set_label("Close");
                 return glib::ControlFlow::Break;
             }
         }
@@ -680,14 +741,23 @@ pub fn optimize(ui: &Rc<Ui>, minimize: bool) {
     batch(ui, title, writable(ui), move |_, t| tags::optimize(&t.path, minimize));
 }
 
-/// Utilities > Optimize MP4 layout / Rebuild MP3 stream: the format-specific tidy-ups, on the
-/// selected files of that format.
+/// Utilities > Optimize MP4 layout: the MP4 tidy-up, on the selected files of that format.
 pub fn format_tidy(ui: &Rc<Ui>, ext: &'static [&'static str], title: &'static str) {
     let list: Vec<Track> = writable(ui).into_iter().filter(|t| ext.contains(&tags::ext(&t.path).as_str())).collect();
     if list.is_empty() {
         return message(ui, &format!("{title}: none of the selected files is {}.", ext.join(" or ").to_uppercase()));
     }
     batch(ui, title, list, |_, t| tags::optimize(&t.path, true));
+}
+
+/// Utilities > Rebuild MP3 stream: repair each selected MP3 (see `mp3fix`), listing what was
+/// wrong with which file and leaving sound ones untouched.
+pub fn rebuild_mp3(ui: &Rc<Ui>) {
+    let list: Vec<Track> = writable(ui).into_iter().filter(|t| tags::ext(&t.path) == "mp3").collect();
+    if list.is_empty() {
+        return message(ui, "Rebuilding MP3 streams: none of the selected files is MP3.");
+    }
+    batch_noted(ui, "Rebuilding MP3 streams", list, |_, t| Ok(crate::mp3fix::repair(&t.path)?.note()));
 }
 
 pub fn remove_pictures(ui: &Rc<Ui>) {
@@ -725,9 +795,29 @@ pub fn remove_tags(ui: &Rc<Ui>) {
 }
 
 pub fn reload_info(ui: &Rc<Ui>) {
+    let all = selected(ui);
+    // Every selected entry of each file (a disc image has one per track), to compare with
+    // what the file says now.
+    let mut entries: HashMap<String, Vec<Track>> = HashMap::new();
+    for t in &all {
+        entries.entry(t.path.clone()).or_default().push(t.clone());
+    }
     let mut seen = HashSet::new();
-    let list: Vec<Track> = selected(ui).into_iter().filter(|t| seen.insert(t.path.clone())).collect();
-    batch(ui, "Reloading info", list, |_, _| Ok(()));
+    let list: Vec<Track> = all.into_iter().filter(|t| seen.insert(t.path.clone())).collect();
+    batch_noted(ui, "Reloading info", list, move |_, t| {
+        let fresh = crate::decode::probe(&t.path)?;
+        let mut lines = Vec::new();
+        for old in entries.get(&t.path).into_iter().flatten() {
+            let Some(new) = fresh.iter().find(|n| n.subtrack == old.subtrack) else { continue };
+            let diff = super::changes::entry_changes(old, new);
+            if diff.is_empty() {
+                continue;
+            }
+            let prefix = if old.subtrack > 0 { format!("track {}: ", old.track_no) } else { String::new() };
+            lines.extend(diff.into_iter().map(|d| format!("{prefix}{d}")));
+        }
+        Ok((!lines.is_empty()).then(|| lines.join("\n")))
+    });
 }
 
 pub fn sanitize(ui: &Rc<Ui>) {
@@ -741,7 +831,7 @@ pub fn sanitize(ui: &Rc<Ui>) {
     let retain = gtk::Entry::builder().text(tags::SANITIZE_RETAIN).hexpand(true).build();
     root.append(&retain);
     root.append(&label("Embedded pictures:"));
-    let pictures = gtk::DropDown::from_strings(&["Keep", "Remove all", "Save the front cover as folder.jpg (unless one exists), then remove"]);
+    let pictures = gtk::DropDown::from_strings(&["Keep", "Remove all", "Save the front cover as the folder's picture (unless it has one), then remove"]);
     root.append(&pictures);
     let rg = gtk::CheckButton::with_label("Keep ReplayGain information");
     rg.set_active(true);

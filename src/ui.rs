@@ -18,6 +18,7 @@ use std::time::Duration;
 
 mod actions;
 mod artview;
+mod changes;
 mod search;
 mod dialogs;
 mod lookup;
@@ -1897,7 +1898,7 @@ fn build(app: &gtk::Application) {
     action("sanitize", &[], Box::new(|ui| actions::sanitize(ui)));
     action("copy-names", &["<Ctrl>c"], Box::new(|ui| actions::copy_names(ui)));
     action("optimize-mp4", &[], Box::new(|ui| actions::format_tidy(ui, &["m4a", "mp4"], "Optimizing MP4 layout")));
-    action("rebuild-mp3", &[], Box::new(|ui| actions::format_tidy(ui, &["mp3"], "Rebuilding MP3 streams")));
+    action("rebuild-mp3", &[], Box::new(|ui| actions::rebuild_mp3(ui)));
     action("remove-pictures", &[], Box::new(|ui| actions::remove_pictures(ui)));
     action("play", &[], Box::new(|ui| ui.play()));
     action("pause", &[], Box::new(|ui| ui.player.send(Cmd::TogglePause)));
