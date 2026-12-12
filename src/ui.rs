@@ -17,6 +17,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 mod actions;
+mod artview;
 mod search;
 mod dialogs;
 
@@ -39,12 +40,8 @@ fn column_key(title: &str) -> Option<crate::sort::Key> {
         "Album" => Key::Album,
         "Track" => Key::TrackNumber,
         "Title" => Key::Title,
-        "Duration" => Key::Duration,
-        "Codec" => Key::Codec,
-        "Bits" => Key::Bits,
-        "Hz" => Key::Rate,
-        "Ch" => Key::Channels,
-        _ => return None,
+        "File Path" => Key::Path,
+        _ => Key::Column(crate::columns::ALL.iter().find(|c| c.title == title)?.id),
     })
 }
 
@@ -54,6 +51,7 @@ struct Tab {
     sel: gtk::MultiSelection,
     page: gtk::Widget,
     view: gtk::ColumnView,
+    columns: Vec<(&'static str, gtk::ColumnViewColumn)>,
 }
 
 struct Ui {
@@ -91,6 +89,11 @@ struct Ui {
     /// Playlists whose remembered scroll position hasn't been put back yet (a tab gets its
     /// size only once shown); they are left out when positions are saved.
     unscrolled: RefCell<std::collections::HashSet<i64>>,
+    art: artview::Art,
+    /// Set while columns are moved to match a new order (their own change signals are ignored).
+    reordering: Cell<bool>,
+    /// Ids of the columns shown (columns::ALL order).
+    visible_columns: RefCell<Vec<String>>,
     /// Playlist mode "Read only": nothing that changes existing files is offered.
     read_only: Cell<bool>,
 }
@@ -144,6 +147,7 @@ impl Ui {
         let sel = gtk::MultiSelection::new(Some(store.clone()));
         let view = gtk::ColumnView::new(Some(sel.clone()));
         view.set_show_row_separators(false);
+        // Columns are moved by barfoo's own heading drag (below), not GTK's.
         view.set_reorderable(false);
         // Drag with the left button over rows to select several at once.
         view.set_enable_rubberband(true);
@@ -156,16 +160,143 @@ impl Ui {
             }
         });
         let m = &menu;
-        view.append_column(&column("Artist", 0, true, false, m, |t| t.artist.clone()));
-        view.append_column(&column("Year", 70, false, false, m, |t| t.year.chars().take(4).collect()));
-        view.append_column(&column("Album", 0, true, false, m, |t| t.album.clone()));
-        view.append_column(&column("Track", 70, false, true, m, |t| t.track_no.clone()));
-        view.append_column(&column("Title", 0, true, false, m, |t| t.display_title()));
-        view.append_column(&column("Duration", 90, false, true, m, |t| fmt_time(t.duration)));
-        view.append_column(&column("Codec", 90, false, false, m, |t| t.codec.to_uppercase()));
-        view.append_column(&column("Bits", 60, false, true, m, |t| if t.bits > 0 { t.bits.to_string() } else { String::new() }));
-        view.append_column(&column("Hz", 100, false, true, m, |t| t.rate.to_string()));
-        view.append_column(&column("Ch", 50, false, true, m, |t| t.channels.to_string()));
+        // Every column is made; the chosen ones are shown (right-click the headings to choose).
+        let mut cols = Vec::new();
+        for c in self.column_order() {
+            let id = c.id;
+            let column = if id == "album_art" {
+                self.art_column(&store)
+            } else {
+                column(c.title, c.width, c.width == 0, c.right, m, move |t| crate::columns::text(id, t))
+            };
+            column.set_visible(self.visible_columns.borrow().iter().any(|v| v == id));
+            view.append_column(&column);
+            cols.push((id, column));
+        }
+        // Drag a heading sideways to move its column (barfoo does this itself; clicks still sort
+        // and the edges still resize).
+        {
+            let drag = gtk::GestureDrag::new();
+            drag.set_propagation_phase(gtk::PropagationPhase::Capture);
+            let start: Rc<Cell<Option<(usize, f64)>>> = Rc::default();
+            let (v, st) = (view.clone(), start.clone());
+            drag.connect_drag_begin(move |g, x, y| {
+                st.set(None);
+                let Some((titles, header_h)) = header_titles(&v) else { return };
+                if y > header_h {
+                    return;
+                }
+                for (i, (left, width)) in titles.iter().enumerate() {
+                    if x >= *left && x < left + width {
+                        // Near either edge is a resize handle: leave that to GTK. Anywhere
+                        // else the press is barfoo's from the start (GTK's heading would take
+                        // it and sort on release): a click sorts, a drag moves the column.
+                        if left + width - x > 8.0 && x - left > 6.0 {
+                            st.set(Some((i, x)));
+                            g.set_state(gtk::EventSequenceState::Claimed);
+                        }
+                        break;
+                    }
+                }
+            });
+            let st = start.clone();
+            let v = view.clone();
+            drag.connect_drag_update(move |g, dx, _| {
+                let Some((from, x0)) = st.get() else { return };
+                if dx.abs() <= 12.0 {
+                    return;
+                }
+                if let Some(w) = g.widget() {
+                    w.set_cursor_from_name(Some("grabbing"));
+                }
+                // Show where the column will land: a line on the edge of the heading it will
+                // sit beside, and the dragged heading dimmed.
+                let Some(titles) = header_title_widgets(&v) else { return };
+                let x = x0 + dx;
+                let to = titles.iter().position(|(_, l, w)| x < l + w).unwrap_or(titles.len().saturating_sub(1));
+                for (i, (t, _, _)) in titles.iter().enumerate() {
+                    t.remove_css_class("drop-left");
+                    t.remove_css_class("drop-right");
+                    if i == from {
+                        t.add_css_class("dragging");
+                    }
+                    if i == to && to != from {
+                        t.add_css_class(if to > from { "drop-right" } else { "drop-left" });
+                    }
+                }
+            });
+            let (v, st, weak) = (view.clone(), start.clone(), Rc::downgrade(self));
+            drag.connect_drag_end(move |g, dx, _| {
+                if let Some(w) = g.widget() {
+                    w.set_cursor_from_name(None);
+                }
+                for (t, _, _) in header_title_widgets(&v).unwrap_or_default() {
+                    for c in ["drop-left", "drop-right", "dragging"] {
+                        t.remove_css_class(c);
+                    }
+                }
+                let Some((from, x0)) = st.take() else { return };
+                let all: Vec<gtk::ColumnViewColumn> =
+                    (0..v.columns().n_items()).filter_map(|i| v.columns().item(i).and_downcast::<gtk::ColumnViewColumn>()).collect();
+                let shown: Vec<gtk::ColumnViewColumn> = all.iter().filter(|c| c.is_visible()).cloned().collect();
+                if dx.abs() <= 12.0 {
+                    // A click: sort by this column, the other way round if it already is.
+                    let Some(col) = shown.get(from) else { return };
+                    let sorter = v.sorter().and_downcast::<gtk::ColumnViewSorter>();
+                    let again = sorter.as_ref().is_some_and(|s| s.primary_sort_column().as_ref() == Some(col) && s.primary_sort_order() == gtk::SortType::Ascending);
+                    v.sort_by_column(Some(col), if again { gtk::SortType::Descending } else { gtk::SortType::Ascending });
+                    return;
+                }
+                let Some((titles, _)) = header_titles(&v) else { return };
+                let x = x0 + dx;
+                let to = titles
+                    .iter()
+                    .position(|(left, width)| x < left + width)
+                    .unwrap_or(titles.len().saturating_sub(1));
+                if to == from {
+                    return;
+                }
+                // Move the dragged column to the target's place.
+                let (Some(col), Some(target)) = (shown.get(from).cloned(), shown.get(to)) else { return };
+                let Some(target_pos) = all.iter().position(|c| c == target) else { return };
+                if weak.upgrade().is_some() {
+                    v.insert_column(target_pos as u32, &col);
+                }
+            });
+            view.add_controller(drag);
+            // Right-click on the headings: the column chooser (caught before GTK's headings
+            // can swallow it).
+            let pick = gtk::GestureClick::builder().button(gdk::BUTTON_SECONDARY).build();
+            pick.set_propagation_phase(gtk::PropagationPhase::Capture);
+            let (v, weak) = (view.clone(), Rc::downgrade(self));
+            pick.connect_pressed(move |g, _, x, y| {
+                let Some(ui) = weak.upgrade() else { return };
+                let Some((_, header_h)) = header_titles(&v) else { return };
+                if y <= header_h {
+                    g.set_state(gtk::EventSequenceState::Claimed);
+                    ui.columns_menu(v.upcast_ref(), x, y);
+                }
+            });
+            view.add_controller(pick);
+        }
+        // A heading dragged to a new place: remember the order and use it in every playlist.
+        {
+            let weak = Rc::downgrade(self);
+            let mine = cols.clone();
+            view.columns().connect_items_changed(move |model, _, _, _| {
+                let Some(ui) = weak.upgrade() else { return };
+                if ui.reordering.get() {
+                    return;
+                }
+                let order: Vec<&'static str> = (0..model.n_items())
+                    .filter_map(|i| model.item(i).and_downcast::<gtk::ColumnViewColumn>())
+                    .filter_map(|c| mine.iter().find(|(_, m)| *m == c).map(|(id, _)| *id))
+                    .collect();
+                if order.len() == mine.len() {
+                    ui.set_column_order(&order);
+                }
+            });
+        }
 
         let ui = self.clone();
         view.connect_activate(move |_, pos| ui.play_row(id, pos));
@@ -183,6 +314,8 @@ impl Ui {
         }
 
         let scroll = gtk::ScrolledWindow::builder().child(&view).vexpand(true).hexpand(true).build();
+        // The scroll bar gets its own strip instead of floating over the last column.
+        scroll.set_overlay_scrolling(false);
         // Files and folders dropped from the file manager are added to this playlist.
         let drop = gtk::DropTarget::new(gdk::FileList::static_type(), gdk::DragAction::COPY);
         let weak = Rc::downgrade(self);
@@ -204,16 +337,65 @@ impl Ui {
             click.connect_pressed(move |g, _, x, y| {
                 let (Some(ui), Some(w)) = (weak.upgrade(), g.widget()) else { return };
                 g.set_state(gtk::EventSequenceState::Claimed);
+                // On the column headings: choose the columns. Elsewhere: the playlist menu.
+                let mut at = w.pick(x, y, gtk::PickFlags::DEFAULT);
+                while let Some(p) = at {
+                    if p.css_name() == "header" && p.parent().is_some_and(|q| q.css_name() == "columnview") {
+                        return ui.columns_menu(&w, x, y);
+                    }
+                    at = p.parent();
+                }
                 ui.playlist_menu(id, &w, x, y);
             });
             w.add_controller(click);
         }
         self.notebook.append_page(&scroll, Some(&label));
-        self.tabs.borrow_mut().push(Tab { id, store, sel, page: scroll.upcast(), view: view.clone() });
+        self.tabs.borrow_mut().push(Tab { id, store, sel, page: scroll.upcast(), view: view.clone(), columns: cols });
     }
 
     fn scroller(tab: &Tab) -> Option<gtk::Adjustment> {
         tab.page.downcast_ref::<gtk::ScrolledWindow>().map(|s| s.vadjustment())
+    }
+
+    /// Entries added before barfoo kept bitrate, size, ReplayGain and the other column data
+    /// (bitrate 0) are read again from their files in the background, a file at a time, and
+    /// their rows and saved entries filled in.
+    fn fill_details(self: &Rc<Self>) {
+        let mut paths: Vec<String> = Vec::new();
+        for tab in self.tabs.borrow().iter() {
+            for i in 0..tab.store.n_items() {
+                if let Some(o) = tab.store.item(i) {
+                    let t = track_of(&o);
+                    if t.bitrate == 0 && !paths.contains(&t.path) {
+                        paths.push(t.path.clone());
+                    }
+                }
+            }
+        }
+        if paths.is_empty() {
+            return;
+        }
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            for p in paths {
+                if let Ok(fresh) = crate::decode::probe(&p) {
+                    if tx.send((p, fresh)).is_err() {
+                        return;
+                    }
+                }
+            }
+        });
+        let weak = Rc::downgrade(self);
+        glib::timeout_add_local(Duration::from_millis(250), move || {
+            let Some(ui) = weak.upgrade() else { return glib::ControlFlow::Break };
+            loop {
+                match rx.try_recv() {
+                    Ok((path, fresh)) => ui.apply_reprobe(&path, &fresh),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => return glib::ControlFlow::Continue,
+                    Err(_) => return glib::ControlFlow::Break,
+                }
+            }
+        });
     }
 
     /// Carry on with the track that was playing when barfoo last closed, from where it was
@@ -416,6 +598,15 @@ impl Ui {
                 year: new.year.clone(),
                 disc: new.disc.clone(),
                 album_artist: new.album_artist.clone(),
+                genre: new.genre.clone(),
+                composer: new.composer.clone(),
+                comment: new.comment.clone(),
+                track_gain: new.track_gain.clone(),
+                track_peak: new.track_peak.clone(),
+                album_gain: new.album_gain.clone(),
+                album_peak: new.album_peak.clone(),
+                bitrate: new.bitrate,
+                size: new.size,
                 ..t.clone()
             })
         });
@@ -479,6 +670,106 @@ impl Ui {
         if let Some(&first) = rows.first() {
             tab.view.scroll_to(first, None::<&gtk::ColumnViewColumn>, gtk::ListScrollFlags::FOCUS, None);
         }
+    }
+
+    /// Right-click on the column headings: tick the columns to show.
+    fn columns_menu(self: &Rc<Self>, widget: &gtk::Widget, x: f64, y: f64) {
+        // Tick and untick as many as wanted; the playlists change when the chooser closes.
+        let pop = gtk::Popover::new();
+        let grid = gtk::Grid::builder().column_spacing(18).row_spacing(2).margin_top(8).margin_bottom(8).margin_start(10).margin_end(10).build();
+        let pending: Rc<RefCell<Vec<(&'static str, bool)>>> = Rc::default();
+        for (col, ids) in COLUMN_GROUPS.iter().enumerate() {
+            for (row, id) in ids.iter().enumerate() {
+                let Some(c) = crate::columns::by_id(id) else { continue };
+                let shown = self.visible_columns.borrow().iter().any(|v| v == id);
+                let check = gtk::CheckButton::with_label(c.title);
+                check.set_active(shown);
+                pending.borrow_mut().push((c.id, shown));
+                let (p, cid) = (pending.clone(), c.id);
+                check.connect_toggled(move |b| {
+                    if let Some(e) = p.borrow_mut().iter_mut().find(|(i, _)| *i == cid) {
+                        e.1 = b.is_active();
+                    }
+                });
+                grid.attach(&check, col as i32, row as i32, 1, 1);
+            }
+        }
+        pop.set_child(Some(&grid));
+        let anchor: gtk::Widget = self.notebook.clone().upcast();
+        let at = widget.compute_point(&anchor, &gtk::graphene::Point::new(x as f32, y as f32)).unwrap_or(gtk::graphene::Point::new(x as f32, y as f32));
+        pop.set_parent(&anchor);
+        pop.set_has_arrow(false);
+        pop.set_position(gtk::PositionType::Bottom);
+        pop.set_pointing_to(Some(&gdk::Rectangle::new(at.x() as i32, at.y() as i32, 1, 1)));
+        let weak = Rc::downgrade(self);
+        pop.connect_closed(move |p| {
+            if let Some(ui) = weak.upgrade() {
+                let wanted = pending.borrow().clone();
+                // Show the new ones first, so hiding can't leave no column at all.
+                for (id, on) in wanted.iter().filter(|(_, on)| *on).chain(wanted.iter().filter(|(_, on)| !*on)) {
+                    let now = ui.visible_columns.borrow().iter().any(|v| v == id);
+                    if now != *on {
+                        ui.set_column_visible(id, *on);
+                    }
+                }
+            }
+            let p = p.clone();
+            glib::idle_add_local_once(move || p.unparent());
+        });
+        pop.popup();
+    }
+
+    /// The columns in the order they were last arranged (new ones at the end).
+    fn column_order(&self) -> Vec<&'static crate::columns::Column> {
+        let saved = self.db.borrow().setting("ui.column_order").unwrap_or_default();
+        let mut out: Vec<&'static crate::columns::Column> = saved.split(',').filter_map(crate::columns::by_id).collect();
+        for c in crate::columns::ALL {
+            if !out.iter().any(|o| o.id == c.id) {
+                out.push(c);
+            }
+        }
+        out
+    }
+
+    /// Save a new column order and apply it to every playlist.
+    fn set_column_order(&self, order: &[&'static str]) {
+        self.db.borrow().set_setting("ui.column_order", &order.join(","));
+        self.reordering.set(true);
+        for tab in self.tabs.borrow().iter() {
+            for (pos, id) in order.iter().enumerate() {
+                if let Some((_, col)) = tab.columns.iter().find(|(c, _)| c == id) {
+                    let now = (0..tab.view.columns().n_items())
+                        .position(|i| tab.view.columns().item(i).and_downcast::<gtk::ColumnViewColumn>().as_ref() == Some(col));
+                    if now != Some(pos) {
+                        tab.view.insert_column(pos as u32, col);
+                    }
+                }
+            }
+        }
+        self.reordering.set(false);
+    }
+
+    /// Show or hide a column in every playlist, and remember the choice. One column always stays.
+    fn set_column_visible(&self, id: &str, on: bool) -> bool {
+        let mut visible = self.visible_columns.borrow_mut();
+        if !on && visible.len() <= 1 {
+            return false;
+        }
+        visible.retain(|v| v != id);
+        if on {
+            visible.push(id.to_string());
+        }
+        // Kept in the columns' own order.
+        visible.sort_by_key(|v| crate::columns::ALL.iter().position(|c| c.id == v).unwrap_or(usize::MAX));
+        self.db.borrow().set_setting("ui.columns", &visible.join(","));
+        for tab in self.tabs.borrow().iter() {
+            for (cid, col) in &tab.columns {
+                if *cid == id {
+                    col.set_visible(on);
+                }
+            }
+        }
+        true
     }
 
     /// Change a tab's title in place (replacing the label would lose its right-click menu).
@@ -844,6 +1135,7 @@ impl Ui {
     }
 
     fn tick(self: &Rc<Self>) {
+        self.art_poll();
         while let Ok(req) = self.calls.try_recv() {
             let _ = req.reply.send(self.remote(req.call));
         }
@@ -922,6 +1214,60 @@ impl Ui {
 }
 
 /// The right-click menu, laid out as foobar2000's file commands.
+/// The visible column heading widgets with their left edge and width, in view order.
+fn header_title_widgets(view: &gtk::ColumnView) -> Option<Vec<(gtk::Widget, f64, f64)>> {
+    let mut child = view.first_child();
+    while let Some(c) = child {
+        if c.css_name() == "header" {
+            let mut out = Vec::new();
+            let mut t = c.first_child();
+            while let Some(title) = t {
+                if title.is_visible() {
+                    if let Some(b) = title.compute_bounds(view) {
+                        out.push((title.clone(), b.x() as f64, b.width() as f64));
+                    }
+                }
+                t = title.next_sibling();
+            }
+            return Some(out);
+        }
+        child = c.next_sibling();
+    }
+    None
+}
+
+/// The column headings' places along the header (left edge and width, view order, visible
+/// columns only) and the header's height.
+fn header_titles(view: &gtk::ColumnView) -> Option<(Vec<(f64, f64)>, f64)> {
+    let mut child = view.first_child();
+    while let Some(c) = child {
+        if c.css_name() == "header" {
+            let mut out = Vec::new();
+            let mut t = c.first_child();
+            while let Some(title) = t {
+                if title.is_visible() {
+                    if let Some(b) = title.compute_bounds(view) {
+                        out.push((b.x() as f64, b.width() as f64));
+                    }
+                }
+                t = title.next_sibling();
+            }
+            return Some((out, c.height() as f64));
+        }
+        child = c.next_sibling();
+    }
+    None
+}
+
+/// The column chooser's groups, each a column of check boxes.
+const COLUMN_GROUPS: [&[&str]; 5] = [
+    &["artist", "album_artist", "track_artist", "artist_album", "year", "album", "disc", "track", "disc_track", "title", "title_artist"],
+    &["genre", "composer", "comment", "duration"],
+    &["codec", "bitrate", "bits", "rate", "channels"],
+    &["track_gain", "track_peak", "album_gain", "album_peak"],
+    &["filename", "path", "size", "album_art"],
+];
+
 /// foobar2000's Sort commands. With several rows selected they reorder only those.
 fn sort_menu() -> gio::Menu {
     let m = gio::Menu::new();
@@ -1091,6 +1437,10 @@ fn build(app: &gtk::Application) {
          columnview header button { padding-left: 10px; padding-right: 10px; }
          /* Playlist tabs drawn as folder tabs: rounded top corners, a little apart. */
          notebook.folders > header { padding-top: 4px; }
+         /* Column drag: where it will land, and the heading being dragged. */
+         columnview header button.drop-left { box-shadow: inset 3px 0 0 0 #3daee9; }
+         columnview header button.drop-right { box-shadow: inset -3px 0 0 0 #3daee9; }
+         columnview header button.dragging { opacity: 0.45; }
          notebook.folders > header > tabs > tab {
              padding: 6px 16px;
              margin: 0 2px;
@@ -1142,6 +1492,11 @@ fn build(app: &gtk::Application) {
     win.set_child(Some(&root));
 
     let (scan_tx, scan_rx) = channel();
+    // Columns chosen last time (ids that still exist), or the default set.
+    let db_columns: Option<Vec<String>> = db
+        .setting("ui.columns")
+        .map(|v| v.split(',').filter(|id| crate::columns::by_id(id).is_some()).map(String::from).collect::<Vec<_>>())
+        .filter(|v| !v.is_empty());
     let ui = Rc::new(Ui {
         win: win.clone(),
         notebook,
@@ -1169,6 +1524,11 @@ fn build(app: &gtk::Application) {
         error: RefCell::new(String::new()),
         unscrolled: RefCell::new(Default::default()),
         read_only: Cell::new(false),
+        art: artview::Art::new(),
+        reordering: Cell::new(false),
+        visible_columns: RefCell::new(
+            db_columns.unwrap_or_else(|| crate::columns::DEFAULT.iter().map(|s| s.to_string()).collect()),
+        ),
     });
 
     {
@@ -1201,6 +1561,29 @@ fn build(app: &gtk::Application) {
     };
     action("add-files", &["<Ctrl>o"], Box::new(|ui| ui.pick(false)));
     action("search", &["<Ctrl>f"], Box::new(|ui| search::open(ui)));
+    {
+        let a = gio::SimpleAction::new("art-choose", Some(glib::VariantTy::STRING));
+        let u = ui.clone();
+        a.connect_activate(move |_, v| {
+            if let Some(t) = v.and_then(|v| v.get::<String>()) {
+                u.art_choose(&t);
+            }
+        });
+        app.add_action(&a);
+    }
+    // One ticked action per column, for the column-headings menu.
+    for c in crate::columns::ALL {
+        let shown = ui.visible_columns.borrow().iter().any(|v| v == c.id);
+        let a = gio::SimpleAction::new_stateful(&format!("col-{}", c.id), None, &shown.to_variant());
+        let (u, id) = (ui.clone(), c.id);
+        a.connect_activate(move |a, _| {
+            let on = !a.state().and_then(|s| s.get::<bool>()).unwrap_or(false);
+            if u.set_column_visible(id, on) {
+                a.set_state(&on.to_variant());
+            }
+        });
+        app.add_action(&a);
+    }
     {
         use crate::sort::Key;
         for (name, how) in [
@@ -1392,6 +1775,7 @@ fn build(app: &gtk::Application) {
     });
 
     ui.apply_mode();
+    ui.fill_details();
     win.present();
     ui.resume();
 }

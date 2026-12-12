@@ -18,11 +18,8 @@ pub enum Key {
     Title,
     Path,
     Year,
-    Duration,
-    Codec,
-    Bits,
-    Rate,
-    Channels,
+    /// Any other playlist column, by its id: numbers by value, text naturally.
+    Column(&'static str),
 }
 
 /// Compare text the way people expect: ignoring case, numbers by value ("2" before "10").
@@ -105,11 +102,12 @@ pub fn compare(key: Key, a: &Track, b: &Track) -> Ordering {
         Key::Title => natural(&a.display_title(), &b.display_title()),
         Key::Path => natural(&a.path, &b.path).then_with(|| a.subtrack.cmp(&b.subtrack)),
         Key::Year => natural(&a.year, &b.year).then_with(|| natural(&a.artist, &b.artist)),
-        Key::Duration => a.duration.partial_cmp(&b.duration).unwrap_or(Ordering::Equal),
-        Key::Codec => natural(&a.codec, &b.codec),
-        Key::Bits => a.bits.cmp(&b.bits),
-        Key::Rate => a.rate.cmp(&b.rate),
-        Key::Channels => a.channels.cmp(&b.channels),
+        Key::Column(id) => match (crate::columns::number(id, a), crate::columns::number(id, b)) {
+            (Some(x), Some(y)) => x.partial_cmp(&y).unwrap_or(Ordering::Equal),
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => natural(&crate::columns::text(id, a), &crate::columns::text(id, b)),
+        },
     };
     first.then_with(|| album_order(a, b))
 }

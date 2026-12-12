@@ -22,6 +22,18 @@ pub struct Track {
     /// Time range within the file, for cue-sheet tracks (`end` 0.0 = whole file).
     pub start: f64,
     pub end: f64,
+    pub genre: String,
+    pub composer: String,
+    pub comment: String,
+    /// Average bitrate in kbit/s (0 when unknown).
+    pub bitrate: u32,
+    /// Size in bytes (for disc-image and cue tracks, this track's share).
+    pub size: u64,
+    /// ReplayGain as tagged ("-6.54 dB", "0.987654"; empty when absent).
+    pub track_gain: String,
+    pub track_peak: String,
+    pub album_gain: String,
+    pub album_peak: String,
 }
 
 impl Track {

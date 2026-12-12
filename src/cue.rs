@@ -132,6 +132,7 @@ pub fn tracks(path: &str) -> Result<Vec<Track>> {
                 duration: end - t.start,
                 start: t.start,
                 end,
+                size: if base.duration > 0.0 { (base.size as f64 * (end - t.start) / base.duration) as u64 } else { 0 },
                 ..base.clone()
             });
         }

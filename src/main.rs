@@ -1,3 +1,6 @@
+#[cfg(feature = "gui")]
+mod art;
+mod columns;
 mod config;
 mod convert;
 mod cue;
@@ -137,6 +140,18 @@ fn main() {
             match tags::read_t(&t) {
                 Ok(f) => f.iter().for_each(|(k, v)| println!("{k} = {v}")),
                 Err(e) => eprintln!("{e:#}"),
+            }
+        }
+        // art <folder>: the folder's picture as barfoo finds it (decode, then cached)
+        #[cfg(feature = "gui")]
+        Some("art") if args.len() > 1 => {
+            let db = rusqlite::Connection::open_in_memory().unwrap();
+            db.execute_batch("CREATE TABLE art(path TEXT PRIMARY KEY, mtime INTEGER NOT NULL, data BLOB NOT NULL);").unwrap();
+            println!("images: {:?}", art::images(&args[1]));
+            for pass in ["first (decode)", "second (cache)"] {
+                let t = std::time::Instant::now();
+                let r = art::load(&db, &args[1], None);
+                println!("{pass}: {:?} bytes in {:.0} ms", r.map(|o| o.map(|b| b.len())), t.elapsed().as_secs_f64() * 1000.0);
             }
         }
         Some("daemon") => {

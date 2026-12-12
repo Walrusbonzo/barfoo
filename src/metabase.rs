@@ -356,5 +356,18 @@ pub fn overlay(path: &str, tracks: &mut [Track]) {
         if let Some(v) = get("album artist") {
             t.album_artist = v;
         }
+        for (field, slot) in [
+            ("genre", &mut t.genre),
+            ("composer", &mut t.composer),
+            ("comment", &mut t.comment),
+            ("replaygain_track_gain", &mut t.track_gain),
+            ("replaygain_track_peak", &mut t.track_peak),
+            ("replaygain_album_gain", &mut t.album_gain),
+            ("replaygain_album_peak", &mut t.album_peak),
+        ] {
+            if let Some(v) = get(field) {
+                *slot = v;
+            }
+        }
     }
 }

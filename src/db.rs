@@ -22,7 +22,8 @@ impl Db {
                  duration REAL, codec TEXT, rate INTEGER, bits INTEGER, channels INTEGER);
              CREATE INDEX IF NOT EXISTS tracks_playlist ON tracks(playlist_id, id);
              CREATE INDEX IF NOT EXISTS tracks_path ON tracks(path);
-             CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);",
+             CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS art(path TEXT PRIMARY KEY, mtime INTEGER NOT NULL, data BLOB NOT NULL);",
         )?;
         // Added after the first schema; fails harmlessly when the column exists.
         let _ = conn.execute("ALTER TABLE tracks ADD COLUMN subtrack INTEGER NOT NULL DEFAULT 0", []);
@@ -31,6 +32,15 @@ impl Db {
         // Row order within a playlist (sorting); rows added later go after, by id.
         let _ = conn.execute("ALTER TABLE tracks ADD COLUMN disc TEXT NOT NULL DEFAULT ''", []);
         let _ = conn.execute("ALTER TABLE tracks ADD COLUMN album_artist TEXT NOT NULL DEFAULT ''", []);
+        let _ = conn.execute("ALTER TABLE tracks ADD COLUMN genre TEXT NOT NULL DEFAULT ''", []);
+        let _ = conn.execute("ALTER TABLE tracks ADD COLUMN composer TEXT NOT NULL DEFAULT ''", []);
+        let _ = conn.execute("ALTER TABLE tracks ADD COLUMN comment TEXT NOT NULL DEFAULT ''", []);
+        let _ = conn.execute("ALTER TABLE tracks ADD COLUMN bitrate INTEGER NOT NULL DEFAULT 0", []);
+        let _ = conn.execute("ALTER TABLE tracks ADD COLUMN size INTEGER NOT NULL DEFAULT 0", []);
+        let _ = conn.execute("ALTER TABLE tracks ADD COLUMN track_gain TEXT NOT NULL DEFAULT ''", []);
+        let _ = conn.execute("ALTER TABLE tracks ADD COLUMN track_peak TEXT NOT NULL DEFAULT ''", []);
+        let _ = conn.execute("ALTER TABLE tracks ADD COLUMN album_gain TEXT NOT NULL DEFAULT ''", []);
+        let _ = conn.execute("ALTER TABLE tracks ADD COLUMN album_peak TEXT NOT NULL DEFAULT ''", []);
         if conn.execute("ALTER TABLE tracks ADD COLUMN pos INTEGER", []).is_ok() {
             conn.execute("UPDATE tracks SET pos=id", [])?;
         }
@@ -61,7 +71,8 @@ impl Db {
 
     pub fn tracks(&self, playlist: i64) -> Result<Vec<Track>> {
         let mut st = self.conn.prepare(
-            "SELECT id, path, title, artist, album, track_no, year, duration, codec, rate, bits, channels, subtrack, start_s, end_s, disc, album_artist
+            "SELECT id, path, title, artist, album, track_no, year, duration, codec, rate, bits, channels, subtrack, start_s, end_s, disc, album_artist,
+                    genre, composer, comment, bitrate, size, track_gain, track_peak, album_gain, album_peak
              FROM tracks WHERE playlist_id=?1 ORDER BY pos, id",
         )?;
         let rows = st.query_map([playlist], |r| {
@@ -83,6 +94,15 @@ impl Db {
                 end: r.get(14)?,
                 disc: r.get(15)?,
                 album_artist: r.get(16)?,
+                genre: r.get(17)?,
+                composer: r.get(18)?,
+                comment: r.get(19)?,
+                bitrate: r.get(20)?,
+                size: r.get::<_, i64>(21)? as u64,
+                track_gain: r.get(22)?,
+                track_peak: r.get(23)?,
+                album_gain: r.get(24)?,
+                album_peak: r.get(25)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -93,13 +113,15 @@ impl Db {
         let tx = self.conn.transaction()?;
         {
             let mut st = tx.prepare(
-                "INSERT INTO tracks(playlist_id, path, title, artist, album, track_no, year, duration, codec, rate, bits, channels, subtrack, start_s, end_s, disc, album_artist)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
+                "INSERT INTO tracks(playlist_id, path, title, artist, album, track_no, year, duration, codec, rate, bits, channels, subtrack, start_s, end_s, disc, album_artist,
+                     genre, composer, comment, bitrate, size, track_gain, track_peak, album_gain, album_peak)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26)",
             )?;
             for t in tracks.iter_mut() {
                 st.execute(params![
                     playlist, t.path, t.title, t.artist, t.album, t.track_no, t.year, t.duration, t.codec, t.rate,
-                    t.bits, t.channels, t.subtrack, t.start, t.end, t.disc, t.album_artist
+                    t.bits, t.channels, t.subtrack, t.start, t.end, t.disc, t.album_artist,
+                    t.genre, t.composer, t.comment, t.bitrate, t.size as i64, t.track_gain, t.track_peak, t.album_gain, t.album_peak
                 ])?;
                 t.id = tx.last_insert_rowid();
                 tx.execute("UPDATE tracks SET pos=id WHERE id=?1", [t.id])?;
@@ -135,8 +157,13 @@ impl Db {
     /// A file's tags changed: refresh the cached columns of its entries.
     pub fn update_meta(&self, t: &Track) -> Result<()> {
         self.conn.execute(
-            "UPDATE tracks SET title=?2, artist=?3, album=?4, track_no=?5, year=?6, disc=?8, album_artist=?9 WHERE path=?1 AND subtrack=?7",
-            params![t.path, t.title, t.artist, t.album, t.track_no, t.year, t.subtrack, t.disc, t.album_artist],
+            "UPDATE tracks SET title=?2, artist=?3, album=?4, track_no=?5, year=?6, disc=?8, album_artist=?9,
+             genre=?10, composer=?11, comment=?12, track_gain=?13, track_peak=?14, album_gain=?15, album_peak=?16,
+             bitrate=?17, size=?18
+             WHERE path=?1 AND subtrack=?7",
+            params![t.path, t.title, t.artist, t.album, t.track_no, t.year, t.subtrack, t.disc, t.album_artist,
+                    t.genre, t.composer, t.comment, t.track_gain, t.track_peak, t.album_gain, t.album_peak,
+                    t.bitrate, t.size as i64],
         )?;
         Ok(())
     }

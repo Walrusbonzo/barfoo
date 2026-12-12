@@ -788,6 +788,11 @@ pub fn probe(path: &str) -> Result<Vec<Track>> {
         let mut tracks = probe_disc(path)?;
         // Titles and tags edited in barfoo or foobar2000 live in the XML beside the image.
         crate::metabase::overlay(path, &mut tracks);
+        for t in tracks.iter_mut() {
+            // Uncompressed rate, and this track's share of the image.
+            t.bitrate = (t.rate as u64 * t.bits.max(1) as u64 * t.channels as u64 / 1000) as u32;
+            t.size = (t.bitrate as f64 * 125.0 * t.duration) as u64;
+        }
         return Ok(tracks);
     }
     let (ictx, idx) = open_input(path)?;
@@ -822,6 +827,15 @@ pub fn probe(path: &str) -> Result<Vec<Track>> {
         rate,
         bits,
         channels,
+        genre: tag(&["genre"]),
+        composer: tag(&["composer"]),
+        comment: tag(&["comment", "description"]),
+        bitrate: (ictx.bit_rate().max(0) / 1000) as u32,
+        size: std::fs::metadata(path).map(|m| m.len()).unwrap_or(0),
+        track_gain: tag(&["replaygain_track_gain"]),
+        track_peak: tag(&["replaygain_track_peak"]),
+        album_gain: tag(&["replaygain_album_gain"]),
+        album_peak: tag(&["replaygain_album_peak"]),
     }])
 }
 
@@ -859,6 +873,7 @@ fn probe_sacd(path: &str) -> Result<Vec<Track>> {
             rate: area.dsd_rate,
             bits: 1,
             channels: area.channels,
+            ..Default::default()
         })
         .collect())
 }
@@ -890,6 +905,7 @@ fn probe_dvda(path: &str) -> Result<Vec<Track>> {
                 rate: t.rate,
                 bits: t.bits,
                 channels: t.channels(),
+                ..Default::default()
             });
         }
     }

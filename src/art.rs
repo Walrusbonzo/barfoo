@@ -1,0 +1,96 @@
+//! Album art: finding a folder's picture, and a small copy of it kept in the database so the
+//! playlist can show it quickly. Only the default pictures (folder, cover or front) are cached;
+//! one picked by hand from the folder is read from the file each time.
+
+use anyhow::Result;
+use std::path::{Path, PathBuf};
+
+pub const EXTS: &[&str] = &["jpg", "jpeg", "png", "bmp"];
+/// Names used for a folder's picture, best first.
+const DEFAULT_NAMES: &[&str] = &["folder", "cover", "front"];
+/// Longest side of the cached copy, in pixels.
+pub const THUMB: i32 = 500;
+
+/// The folder a track's picture is looked for in.
+pub fn folder_of(track_path: &str) -> String {
+    Path::new(track_path).parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+/// Image files in a folder, sorted by name.
+pub fn images(dir: &str) -> Vec<String> {
+    let mut out: Vec<String> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| Path::new(n).extension().is_some_and(|x| EXTS.contains(&x.to_string_lossy().to_lowercase().as_str())))
+        .collect();
+    out.sort_by_key(|n| n.to_lowercase());
+    out
+}
+
+/// Is this file name one of the default pictures?
+pub fn is_default(name: &str) -> bool {
+    let stem = Path::new(name).file_stem().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default();
+    DEFAULT_NAMES.contains(&stem.as_str())
+}
+
+/// The default picture among a folder's images: folder, then cover, then front; JPEG, then
+/// PNG, then BMP.
+pub fn default_image(names: &[String]) -> Option<String> {
+    let rank = |n: &String| {
+        let p = Path::new(n);
+        let stem = p.file_stem()?.to_string_lossy().to_lowercase();
+        let ext = p.extension()?.to_string_lossy().to_lowercase();
+        let s = DEFAULT_NAMES.iter().position(|d| *d == stem)?;
+        let e = EXTS.iter().position(|x| *x == ext)?;
+        Some((s, e))
+    };
+    names.iter().filter_map(|n| rank(n).map(|r| (r, n))).min().map(|(_, n)| n.clone())
+}
+
+/// The picture for a folder (the chosen file when given and still there, else the default),
+/// as an image (JPEG, or PNG when it has transparency) no larger than THUMB, using and filling the cache for default pictures.
+pub fn load(db: &rusqlite::Connection, dir: &str, chosen: Option<&str>) -> Result<Option<Vec<u8>>> {
+    let names = images(dir);
+    let file = match chosen.filter(|c| names.iter().any(|n| n == c)) {
+        Some(c) => c.to_string(),
+        None => match default_image(&names) {
+            Some(d) => d,
+            None => return Ok(None),
+        },
+    };
+    let path: PathBuf = Path::new(dir).join(&file);
+    let key = path.to_string_lossy().into_owned();
+    let mtime = std::fs::metadata(&path)?.modified()?.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+    let cache = is_default(&file);
+    if cache {
+        let hit: Option<Vec<u8>> =
+            db.query_row("SELECT data FROM art WHERE path=?1 AND mtime=?2", rusqlite::params![key, mtime], |r| r.get(0)).ok();
+        if hit.is_some() {
+            return Ok(hit);
+        }
+    }
+    let pix = gtk4::gdk_pixbuf::Pixbuf::from_file_at_scale(&path, THUMB, THUMB, true)?;
+    // JPEG keeps the cache small (tens of KB a picture); PNG only where there is transparency.
+    let png = if pix.has_alpha() { pix.save_to_bufferv("png", &[])? } else { pix.save_to_bufferv("jpeg", &[("quality", "88")])? };
+    if cache {
+        let _ = db.execute("INSERT OR REPLACE INTO art(path, mtime, data) VALUES(?1, ?2, ?3)", rusqlite::params![key, mtime, png]);
+    }
+    Ok(Some(png))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults() {
+        let n = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(default_image(&n(&["back.jpg", "Front.png", "cover.png", "Cover.JPG"])), Some("Cover.JPG".into()));
+        assert_eq!(default_image(&n(&["front.bmp", "scan1.jpg"])), Some("front.bmp".into()));
+        assert_eq!(default_image(&n(&["scan1.jpg"])), None);
+        assert!(is_default("FOLDER.jpg") && !is_default("back.jpg"));
+    }
+}
