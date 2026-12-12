@@ -9,10 +9,12 @@ mod dvda;
 mod engine;
 mod httpd;
 mod output;
+mod remote;
 mod sacd;
 mod scan;
 mod spdif;
 mod track;
+#[cfg(feature = "gui")]
 mod ui;
 
 use engine::{Cmd, Event, Player};
@@ -23,6 +25,7 @@ use std::sync::Arc;
 fn usage() {
     eprintln!(
         "barfoo                      start the player\n\
+         barfoo daemon               run without a window, controlled by the companion app\n\
          barfoo play <paths...>      play files/folders without the GUI\n\
          barfoo verify <paths...>    decode FLAC files and compare with their embedded MD5\n\
          barfoo decode <paths...>    decode fully and print the PCM format and MD5\n\
@@ -38,8 +41,12 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let paths = || args[1..].iter().map(PathBuf::from).collect::<Vec<_>>();
     match args.first().map(String::as_str) {
-        None => {
-            ui::run();
+        #[cfg(feature = "gui")]
+        None => ui::run(),
+        Some("daemon") => {
+            if let Err(e) = remote::run_headless() {
+                eprintln!("barfoo: {e:#}");
+            }
         }
         Some("play") => play(paths()),
         Some("verify") => verify(paths()),

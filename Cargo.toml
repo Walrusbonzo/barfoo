@@ -8,11 +8,18 @@ description = "Bit-perfect Linux audio player"
 ffmpeg-next = "9.1"
 alsa = "0.12"
 rusqlite = "0.40"
-gtk4 = { version = "0.11", features = ["v4_12"] }
+gtk4 = { version = "0.11", features = ["v4_12"], optional = true }
 walkdir = "2"
 anyhow = "1"
 libc = "0.2"
 md-5 = "0.10"
+serde_json = "1"
+mdns-sd = "0.13"
+
+[features]
+# Build with --no-default-features for a daemon-only binary that does not need GTK.
+default = ["gui"]
+gui = ["dep:gtk4"]
 
 [profile.release]
 opt-level = 3

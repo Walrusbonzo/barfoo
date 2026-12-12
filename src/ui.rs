@@ -3,6 +3,8 @@
 
 use crate::db::Db;
 use crate::engine::{Cmd, Event, Player};
+use crate::remote::{self, Call};
+use serde_json::json;
 use crate::track::{fmt_time, Track};
 use gtk::prelude::*;
 use gtk::{gio, glib, pango};
@@ -37,6 +39,13 @@ struct Ui {
     info: RefCell<String>,
     duration: Cell<f64>,
     paused: Cell<bool>,
+    output: gtk::DropDown,
+    shuffle: gtk::ToggleButton,
+    /// Calls from the companion app.
+    calls: Receiver<remote::Request>,
+    /// Bumped on every playlist change so the app knows to reload.
+    rev: Cell<u64>,
+    error: RefCell<String>,
 }
 
 fn track_of(obj: &glib::Object) -> Arc<Track> {
@@ -171,6 +180,7 @@ impl Ui {
         let name = format!("Playlist {}", self.tabs.borrow().len() + 1);
         if let Ok(id) = self.db.borrow().create_playlist(&name) {
             self.add_tab(id, &name, Vec::new());
+            self.changed();
             self.notebook.set_current_page(Some(self.notebook.n_pages() - 1));
         }
     }
@@ -206,6 +216,7 @@ impl Ui {
             let name = e.text().trim().to_string();
             if !name.is_empty() && ui.db.borrow().rename_playlist(id, &name).is_ok() {
                 ui.notebook.set_tab_label_text(&page, &name);
+                ui.changed();
             }
             d.close();
         });
@@ -214,7 +225,13 @@ impl Ui {
     }
 
     fn remove_playlist(self: &Rc<Self>) {
-        let Some(i) = self.current_tab() else { return };
+        if let Some(i) = self.current_tab() {
+            self.remove_playlist_at(i);
+        }
+    }
+
+    fn remove_playlist_at(self: &Rc<Self>, i: usize) {
+        self.changed();
         let tab = self.tabs.borrow_mut().remove(i);
         if self.playing.get().is_some_and(|(p, _)| p == tab.id) {
             self.player.send(Cmd::Stop);
@@ -228,23 +245,126 @@ impl Ui {
 
     fn remove_selected(&self, all: bool) {
         let Some(i) = self.current_tab() else { return };
+        let rows = (!all).then(|| {
+            let sel = self.tabs.borrow()[i].sel.selection();
+            (0..sel.size() as u32).map(|n| sel.nth(n)).collect()
+        });
+        self.remove_rows(i, rows);
+    }
+
+    /// Remove the given rows (ascending) of a playlist, or all of them.
+    fn remove_rows(&self, i: usize, rows: Option<Vec<u32>>) {
+        self.changed();
         let tabs = self.tabs.borrow();
         let tab = &tabs[i];
-        if all {
-            let _ = self.db.borrow().clear_playlist(tab.id);
-            tab.store.remove_all();
-        } else {
-            let sel = tab.sel.selection();
-            let rows: Vec<u32> = (0..sel.size() as u32).map(|n| sel.nth(n)).collect();
+        if let Some(rows) = rows {
             let ids: Vec<i64> = rows.iter().filter_map(|r| tab.store.item(*r)).map(|o| track_of(&o).id).collect();
             let _ = self.db.borrow_mut().remove_tracks(&ids);
             for r in rows.iter().rev() {
                 tab.store.remove(*r);
             }
+        } else {
+            let _ = self.db.borrow().clear_playlist(tab.id);
+            tab.store.remove_all();
         }
         if self.playing.get().is_some_and(|(p, _)| p == tab.id) {
             // Keep the engine's queue matching the rows; the current track plays on.
             self.sync_queue(tab);
+        }
+    }
+
+    fn changed(&self) {
+        self.rev.set(self.rev.get() + 1);
+    }
+
+    fn tab_index(&self, playlist: i64) -> Result<usize, String> {
+        self.tabs.borrow().iter().position(|t| t.id == playlist).ok_or_else(|| "no such playlist".to_string())
+    }
+
+    /// Answer the companion app. Everything goes through the same paths as the menus, so the
+    /// window always shows what the app did.
+    fn remote(self: &Rc<Self>, call: Call) -> remote::Reply {
+        let ok = Ok(json!({}));
+        match call {
+            Call::State => {
+                let playing = self.playing.get();
+                let track = playing.and_then(|(p, row)| {
+                    let tabs = self.tabs.borrow();
+                    tabs.iter().find(|t| t.id == p)?.store.item(row).map(|o| track_of(&o))
+                });
+                Ok(remote::state_json(&remote::Snapshot {
+                    playing: playing.map(|(p, row)| (p, row as usize)),
+                    track: track.as_deref(),
+                    position: if playing.is_some() { self.seek.value() } else { 0.0 },
+                    paused: self.paused.get(),
+                    info: &self.info.borrow(),
+                    dlna: self.output.selected() == 1,
+                    shuffle: self.shuffle.is_active(),
+                    rev: self.rev.get(),
+                    error: &self.error.borrow(),
+                }))
+            }
+            Call::Playlists => Ok(self
+                .tabs
+                .borrow()
+                .iter()
+                .map(|t| json!({ "id": t.id, "name": self.notebook.tab_label_text(&t.page).map(|s| s.to_string()).unwrap_or_default() }))
+                .collect()),
+            Call::Tracks(id) => {
+                let tabs = self.tabs.borrow();
+                let store = &tabs[self.tab_index(id)?].store;
+                Ok((0..store.n_items()).filter_map(|i| store.item(i)).map(|o| remote::track_json(&track_of(&o))).collect())
+            }
+            Call::Create(name) => {
+                let id = self.db.borrow().create_playlist(&name).map_err(|e| e.to_string())?;
+                self.add_tab(id, &name, Vec::new());
+                self.changed();
+                Ok(json!({ "id": id }))
+            }
+            Call::Rename(id, name) => {
+                let page = self.tabs.borrow()[self.tab_index(id)?].page.clone();
+                self.db.borrow().rename_playlist(id, &name).map_err(|e| e.to_string())?;
+                self.notebook.set_tab_label_text(&page, &name);
+                self.changed();
+                ok
+            }
+            Call::Delete(id) => {
+                self.remove_playlist_at(self.tab_index(id)?);
+                ok
+            }
+            Call::Add(id, paths) => {
+                self.tab_index(id)?;
+                crate::scan::spawn(paths, id, self.scan_tx.clone());
+                ok
+            }
+            Call::Remove(id, ids) => {
+                let i = self.tab_index(id)?;
+                let rows: Vec<u32> = {
+                    let tabs = self.tabs.borrow();
+                    let store = &tabs[i].store;
+                    (0..store.n_items()).filter(|r| store.item(*r).is_some_and(|o| ids.contains(&track_of(&o).id))).collect()
+                };
+                self.remove_rows(i, Some(rows));
+                ok
+            }
+            Call::Clear(id) => {
+                self.remove_rows(self.tab_index(id)?, None);
+                ok
+            }
+            Call::Play(id, index) => {
+                self.tab_index(id)?;
+                self.error.borrow_mut().clear();
+                self.play_row(id, index as u32);
+                ok
+            }
+            Call::Pause => { self.player.send(Cmd::TogglePause); ok }
+            Call::Stop => { self.player.send(Cmd::Stop); ok }
+            Call::Next => { self.player.send(Cmd::Next); ok }
+            Call::Prev => { self.player.send(Cmd::Prev); ok }
+            Call::Seek(p) => { self.player.send(Cmd::Seek(p.clamp(0.0, self.duration.get()))); ok }
+            // Setting the widgets sends the command, exactly as a click would.
+            Call::Output(dlna) => { self.output.set_selected(dlna as u32); ok }
+            Call::Shuffle(on) => { self.shuffle.set_active(on); ok }
         }
     }
 
@@ -259,8 +379,12 @@ impl Ui {
         self.status.set_text(&text);
     }
 
-    fn tick(&self) {
+    fn tick(self: &Rc<Self>) {
+        while let Ok(req) = self.calls.try_recv() {
+            let _ = req.reply.send(self.remote(req.call));
+        }
         while let Ok((playlist, mut tracks)) = self.scan_rx.try_recv() {
+            self.changed();
             let tabs = self.tabs.borrow();
             let Some(tab) = tabs.iter().find(|t| t.id == playlist) else { continue };
             if self.db.borrow_mut().add_tracks(playlist, &mut tracks).is_err() {
@@ -288,6 +412,7 @@ impl Ui {
                         self.win.set_title(Some(&format!("{} - {} - barfoo", t.artist, t.display_title())));
                     }
                     *self.info.borrow_mut() = info;
+                    self.error.borrow_mut().clear();
                     self.paused.set(false);
                     self.refresh_row(old);
                     self.refresh_row(self.playing.get());
@@ -309,6 +434,7 @@ impl Ui {
                 Event::Error(e) => {
                     eprintln!("barfoo: {e}");
                     self.status.set_text(&e);
+                    *self.error.borrow_mut() = e;
                 }
             }
         }
@@ -420,6 +546,11 @@ fn build(app: &gtk::Application) {
         info: RefCell::new(String::new()),
         duration: Cell::new(0.0),
         paused: Cell::new(false),
+        output: output.clone(),
+        shuffle: shuffle.clone(),
+        calls: remote::start(),
+        rev: Cell::new(1),
+        error: RefCell::new(String::new()),
     });
 
     let mut lists = ui.db.borrow().playlists().unwrap_or_default();

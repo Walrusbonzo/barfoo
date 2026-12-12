@@ -1,0 +1,104 @@
+package org.barfoo.remote
+
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+/** The connection to one player and everything the screens show about it. */
+class Remote(private val scope: CoroutineScope, private val foreground: () -> Boolean) {
+    var player by mutableStateOf<Player?>(null)
+        private set
+    var status by mutableStateOf<Status?>(null)
+        private set
+    var playlists by mutableStateOf(listOf<Playlist>())
+        private set
+    var selected by mutableStateOf<Long?>(null)
+        private set
+    var tracks by mutableStateOf(listOf<Track>())
+        private set
+    var message by mutableStateOf<String?>(null)
+
+    private var api: Api? = null
+    private var poll: Job? = null
+    private var rev = -1L
+
+    fun connect(p: Player) {
+        disconnect()
+        val a = Api(p)
+        api = a
+        player = p
+        message = null
+        poll = scope.launch {
+            var failures = 0
+            while (true) {
+                if (foreground()) {
+                    try {
+                        refresh(a)
+                        if (failures >= 3) message = null
+                        failures = 0
+                    } catch (e: Exception) {
+                        failures++
+                        if (failures >= 3) message = "No answer from ${p.name}: ${e.message}"
+                    }
+                }
+                delay(1000)
+            }
+        }
+    }
+
+    fun disconnect() {
+        poll?.cancel()
+        poll = null
+        api = null
+        player = null
+        status = null
+        playlists = listOf()
+        tracks = listOf()
+        selected = null
+        rev = -1
+    }
+
+    private suspend fun refresh(a: Api) {
+        val s = withContext(Dispatchers.IO) { a.status() }
+        status = s
+        if (s.rev != rev) {
+            val lists = withContext(Dispatchers.IO) { a.playlists() }
+            playlists = lists
+            val sel = selected?.takeIf { id -> lists.any { it.id == id } } ?: s.playlist ?: lists.firstOrNull()?.id
+            selected = sel
+            tracks = if (sel == null) listOf() else withContext(Dispatchers.IO) { a.tracks(sel) }
+            rev = s.rev
+        }
+    }
+
+    fun select(playlist: Long) {
+        selected = playlist
+        rev = -1
+        act {}
+    }
+
+    /** Send something to the player, then refresh straight away. */
+    fun act(block: (Api) -> Unit) {
+        val a = api ?: return
+        scope.launch {
+            try {
+                withContext(Dispatchers.IO) { block(a) }
+                refresh(a)
+                message = null
+            } catch (e: Exception) {
+                message = e.message ?: "Request failed"
+            }
+        }
+    }
+
+    suspend fun browse(path: String): Folder {
+        val a = api ?: throw IllegalStateException("Not connected")
+        return withContext(Dispatchers.IO) { a.browse(path) }
+    }
+}

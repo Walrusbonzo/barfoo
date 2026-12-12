@@ -1,0 +1,114 @@
+package org.barfoo.remote
+
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.IOException
+import java.net.HttpURLConnection
+import java.net.URL
+
+const val DEFAULT_PORT = 8974
+
+/** A barfoo instance on the network. */
+data class Player(val name: String, val host: String, val port: Int) {
+    val base: String get() = "http://${if (host.contains(':')) "[$host]" else host}:$port/api"
+}
+
+data class Track(
+    val id: Long, val title: String, val artist: String, val album: String, val number: String,
+    val year: String, val duration: Double, val codec: String, val rate: Int, val bits: Int,
+    val channels: Int,
+)
+
+data class Playlist(val id: Long, val name: String)
+
+data class Status(
+    val name: String, val state: String, val playlist: Long?, val index: Int?, val track: Track?,
+    val position: Double, val duration: Double, val info: String, val output: String,
+    val shuffle: Boolean, val rev: Long, val error: String,
+)
+
+data class Entry(val name: String, val path: String)
+
+data class Folder(val path: String, val parent: String?, val dirs: List<Entry>, val files: List<Entry>)
+
+private fun track(o: JSONObject) = Track(
+    o.getLong("id"), o.getString("title"), o.getString("artist"), o.getString("album"),
+    o.getString("track"), o.getString("year"), o.getDouble("duration"), o.getString("codec"),
+    o.getInt("rate"), o.getInt("bits"), o.getInt("channels"),
+)
+
+private fun <T> JSONArray.map(f: (JSONObject) -> T): List<T> = (0 until length()).map { f(getJSONObject(it)) }
+
+private fun entries(a: JSONArray) = a.map { Entry(it.getString("name"), it.getString("path")) }
+
+/** Blocking calls to barfoo's remote-control API; run them off the main thread. */
+class Api(private val player: Player) {
+    private fun call(method: String, path: String, body: JSONObject? = null): String {
+        val c = URL("${player.base}/$path").openConnection() as HttpURLConnection
+        try {
+            c.connectTimeout = 3000
+            c.readTimeout = 10000
+            c.requestMethod = method
+            if (method == "POST") {
+                c.doOutput = true
+                c.setRequestProperty("Content-Type", "application/json")
+                c.outputStream.use { it.write((body ?: JSONObject()).toString().toByteArray()) }
+            }
+            val code = c.responseCode
+            val ok = code in 200..299
+            val text = (if (ok) c.inputStream else c.errorStream)?.bufferedReader()?.use { it.readText() } ?: ""
+            if (!ok) {
+                throw IOException(runCatching { JSONObject(text).getString("error") }.getOrDefault("HTTP $code"))
+            }
+            return text
+        } finally {
+            c.disconnect()
+        }
+    }
+
+    private fun post(path: String, vararg fields: Pair<String, Any>) {
+        val body = JSONObject()
+        fields.forEach { (k, v) -> body.put(k, v) }
+        call("POST", path, body)
+    }
+
+    fun status(): Status {
+        val o = JSONObject(call("GET", "state"))
+        return Status(
+            o.getString("name"), o.getString("state"),
+            if (o.isNull("playlist")) null else o.getLong("playlist"),
+            if (o.isNull("index")) null else o.getInt("index"),
+            if (o.isNull("track")) null else track(o.getJSONObject("track")),
+            o.getDouble("position"), o.getDouble("duration"), o.getString("info"),
+            o.getString("output"), o.getBoolean("shuffle"), o.getLong("rev"), o.getString("error"),
+        )
+    }
+
+    fun playlists(): List<Playlist> =
+        JSONArray(call("GET", "playlists")).map { Playlist(it.getLong("id"), it.getString("name")) }
+
+    fun tracks(playlist: Long): List<Track> = JSONArray(call("GET", "playlists/$playlist/tracks")).map(::track)
+
+    fun browse(path: String): Folder {
+        val o = JSONObject(call("POST", "browse", JSONObject().put("path", path)))
+        return Folder(
+            o.getString("path"), if (o.isNull("parent")) null else o.getString("parent"),
+            entries(o.getJSONArray("dirs")), entries(o.getJSONArray("files")),
+        )
+    }
+
+    fun play(playlist: Long, index: Int) = post("play", "playlist" to playlist, "index" to index)
+    fun pause() = post("pause")
+    fun stop() = post("stop")
+    fun next() = post("next")
+    fun prev() = post("prev")
+    fun seek(position: Double) = post("seek", "position" to position)
+    fun output(dlna: Boolean) = post("output", "dlna" to dlna)
+    fun shuffle(on: Boolean) = post("shuffle", "on" to on)
+    fun create(name: String) = post("playlists", "name" to name)
+    fun rename(playlist: Long, name: String) = post("playlists/$playlist/rename", "name" to name)
+    fun delete(playlist: Long) = post("playlists/$playlist/delete")
+    fun clear(playlist: Long) = post("playlists/$playlist/clear")
+    fun add(playlist: Long, paths: List<String>) = post("playlists/$playlist/add", "paths" to JSONArray(paths))
+    fun remove(playlist: Long, ids: List<Long>) = post("playlists/$playlist/remove", "ids" to JSONArray(ids))
+}

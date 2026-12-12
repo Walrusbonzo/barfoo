@@ -39,6 +39,13 @@ pub const DSD_GAIN_DB: f64 = 0.0;
 /// same programme, add the multichannel tracks rather than the stereo ones.
 pub const PREFER_MULTICHANNEL: bool = true;
 
+/// Port of the remote-control API used by the companion app (advertised over mDNS).
+pub const REMOTE_PORT: u16 = 8974;
+
+/// Folders the companion app may browse and add from, relative to the home directory.
+/// BARFOO_LIBRARY (absolute paths separated by ':') replaces the list.
+pub const LIBRARY: &[&str] = &["NAS/Music", "NAS/Apex"];
+
 /// File extensions picked up when adding folders.
 pub const AUDIO_EXTS: &[&str] = &[
     "flac", "mp3", "mp2", "m4a", "aac", "ac3", "eac3", "ec3", "dts", "dtshd", "thd", "truehd",
@@ -63,4 +70,12 @@ pub fn data_dir() -> PathBuf {
     let dir = base.join("barfoo");
     let _ = std::fs::create_dir_all(&dir);
     dir
+}
+
+pub fn library() -> Vec<PathBuf> {
+    if let Ok(v) = std::env::var("BARFOO_LIBRARY") {
+        return v.split(':').filter(|s| !s.is_empty()).map(PathBuf::from).collect();
+    }
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+    LIBRARY.iter().map(|d| home.join(d)).collect()
 }
