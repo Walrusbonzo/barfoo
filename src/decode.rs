@@ -134,8 +134,8 @@ impl Drop for Resampler {
 
 enum Source {
     File { ictx: ff::format::context::Input, stream: usize, tb: f64, start: f64 },
-    /// `own_dst`: unpack DST with barfoo's decoder and hand FFmpeg plain DSD (test switch
-    /// BARFOO_OWN_DST=1; the default lets FFmpeg decode DST itself).
+    /// `own_dst`: unpack DST with barfoo's decoder and hand FFmpeg plain DSD. This is the
+    /// default; BARFOO_FFMPEG_DST=1 lets FFmpeg decode DST itself, for comparison.
     Sacd { reader: FrameReader, held: Option<Frame>, track: sacd::SacdTrack, first_lsn: u32, own_dst: Option<crate::dst::DstDecoder> },
     Dvda { reader: dvda::Reader, first_pts: u32, duration: f64 },
     /// A DTS stream stored as 16-bit PCM (DTS-CD rips): `inner` yields the PCM, whose bytes
@@ -325,7 +325,7 @@ impl Decoder {
         let (src, dec, codec) = if is_iso(path) && sacd::Image::open(path).is_ok() {
             let disc = sacd::open_disc(path)?;
             let (area, track) = disc.locate(subtrack)?;
-            let own_dst = (area.dst && std::env::var("BARFOO_OWN_DST").is_ok())
+            let own_dst = (area.dst && std::env::var("BARFOO_FFMPEG_DST").is_err())
                 .then(|| crate::dst::DstDecoder::new(area.channels as usize, (area.dsd_rate / 8 / 75) as usize));
             let id = if area.dst && own_dst.is_none() { ff::codec::Id::DST } else { ff::codec::Id::DSD_MSBF };
             let dec = raw_decoder(id, area.dsd_rate / 8, area.channels)?;

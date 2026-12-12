@@ -17,6 +17,7 @@ const MAXNROF_PSEGS: usize = 8;
 const MIN_FSEG_LEN: u32 = 1024;
 const MIN_PSEG_LEN: u32 = 32;
 const MAX_SEGS: usize = 8;
+const MAX_CHANNELS: usize = 6;
 
 /// Prediction of coefficients / table entries from earlier ones, per Rice method.
 const F_PRED: [&[i32]; 3] = [&[-8], &[-16, 8], &[-9, -5, 6]];
@@ -74,14 +75,27 @@ struct Segments {
     table: Vec<[u32; MAX_SEGS]>,
 }
 
+impl Segments {
+    /// The table in use by a channel at a bit position.
+    fn table_at(&self, ch: usize, bit: usize) -> usize {
+        let last = self.count[ch] - 1;
+        let mut end = 0usize;
+        for nr in 0..last {
+            end += (self.resolution * 8 * self.length[ch][nr]) as usize;
+            if bit < end {
+                return self.table[ch][nr] as usize;
+            }
+        }
+        self.table[ch][last] as usize
+    }
+}
+
 pub struct DstDecoder {
     channels: usize,
     /// Bytes per channel per frame (4704 for DSD64).
     frame_len: usize,
     fseg: Segments,
     pseg: Segments,
-    filter4bit: Vec<Vec<u8>>,
-    ptable4bit: Vec<Vec<u8>>,
     pred_order: Vec<usize>,
     coef: Vec<[i16; 128]>,
     ptable_len: Vec<usize>,
@@ -92,6 +106,7 @@ pub struct DstDecoder {
 
 impl DstDecoder {
     pub fn new(channels: usize, frame_len: usize) -> Self {
+        assert!(channels <= MAX_CHANNELS, "DST: at most {MAX_CHANNELS} channels");
         let seg = Segments {
             resolution: 1,
             length: vec![[0; MAX_SEGS]; channels],
@@ -103,8 +118,6 @@ impl DstDecoder {
             frame_len,
             fseg: seg.clone(),
             pseg: seg,
-            filter4bit: vec![vec![0; frame_len * 8]; channels],
-            ptable4bit: vec![vec![0; frame_len * 8]; channels],
             pred_order: vec![0; 2 * channels],
             coef: vec![[0; 128]; 2 * channels],
             ptable_len: vec![0; 2 * channels],
@@ -217,19 +230,6 @@ impl DstDecoder {
             bail!("DST: too many tables");
         }
         Ok(count as usize)
-    }
-
-    fn fill_table4bit(seg: &Segments, out: &mut [Vec<u8>]) {
-        for (ch, bits) in out.iter_mut().enumerate() {
-            let mut start = 0usize;
-            let last = seg.count[ch] - 1;
-            for nr in 0..last {
-                let end = (start + (seg.resolution * 8 * seg.length[ch][nr]) as usize).min(bits.len());
-                bits[start..end].fill(seg.table[ch][nr] as u8);
-                start = end;
-            }
-            bits[start..].fill(seg.table[ch][last] as u8);
-        }
     }
 
     /// Decode one DST frame into `out` (`frame_bytes()` long).
@@ -354,68 +354,52 @@ impl DstDecoder {
             bail!("DST: frame header runs past its end");
         }
 
-        // Arithmetic-coded data: the rest of the frame.
+        // Arithmetic-coded data: the rest of the frame, read through a 64-bit reservoir.
+        // Bits past the end of the frame read as zero.
         let base = b.pos;
-        let code_len = data.len() * 8 - base;
-        let code_bit = |i: usize| -> u32 { ((data[(base + i) >> 3] >> (7 - ((base + i) & 7))) & 1) as u32 };
-        if code_len > 0 && code_bit(0) != 0 {
+        if base < data.len() * 8 && (data[base >> 3] >> (7 - (base & 7))) & 1 != 0 {
             bail!("DST: illegal arithmetic code");
         }
-
-        Self::fill_table4bit(&self.fseg, &mut self.filter4bit);
-        Self::fill_table4bit(&self.pseg, &mut self.ptable4bit);
+        let mut code = Code { data, byte: (base + 1) >> 3, buf: 0, avail: 0 };
+        code.refill();
+        code.buf <<= (base + 1) & 7;
+        code.avail -= ((base + 1) & 7) as u32;
 
         // Per-filter lookup tables: 8 taps at a time, indexed by the last bits as a byte.
-        let mut used_tables = 0;
+        // Each entry comes from one already filled in. Tables beyond the filter's order are
+        // zero, so the prediction can always add all sixteen without testing the order.
         for f in 0..filters {
-            let order = self.pred_order[f];
-            used_tables = used_tables.max(order.div_ceil(8));
-            for t in 0..16 {
-                let k = order.saturating_sub(t * 8).min(8);
+            let used = self.pred_order[f].div_ceil(8);
+            for table in &mut self.lut[f][used..] {
+                table.fill(0);
+            }
+            for t in 0..used {
                 let c = &self.coef[f][t * 8..t * 8 + 8];
-                for (i, slot) in self.lut[f][t].iter_mut().enumerate() {
-                    let mut v = 0i32;
-                    for (j, cj) in c.iter().enumerate().take(k) {
-                        v += (((i >> j) & 1) as i32 * 2 - 1) * *cj as i32;
-                    }
-                    *slot = v as i16;
+                let table = &mut self.lut[f][t];
+                table[0] = -c.iter().map(|v| *v as i32).sum::<i32>() as i16;
+                for i in 1..256usize {
+                    table[i] = table[i & (i - 1)] + 2 * c[i.trailing_zeros() as usize];
                 }
             }
         }
 
         // Arithmetic decoder (12-bit range, 8-bit probabilities).
         const PBITS: u32 = 8;
-        const ABITS: usize = 12;
-        const HALF: u32 = 1 << (ABITS - 1);
+        const ABITS: u32 = 12;
         let mut a: u32 = (1 << ABITS) - 1;
-        let mut c: u32 = 0;
-        let mut ptr = 1usize;
-        while ptr <= ABITS {
-            c <<= 1;
-            if ptr < code_len {
-                c |= code_bit(ptr);
-            }
-            ptr += 1;
-        }
+        let mut c: u32 = code.take(ABITS);
         let mut ac = |p: u32| -> u32 {
             let ap = ((a >> PBITS) | ((a >> (PBITS - 1)) & 1)) * p;
             let h = a - ap;
-            let bit = if c >= h {
-                c -= h;
-                a = ap;
-                0
-            } else {
-                a = h;
-                1
-            };
-            while a < HALF {
-                a <<= 1;
-                c <<= 1;
-                if ptr < code_len {
-                    c |= code_bit(ptr);
-                }
-                ptr += 1;
-            }
+            // Which side of the split the code falls on is close to random, so no branch.
+            let zero = ((c >= h) as u32).wrapping_neg();
+            c -= h & zero;
+            a = (ap & zero) | (h & !zero);
+            let bit = !zero & 1;
+            // Renormalise in one step: `a` is never zero and stays below 1 << ABITS.
+            let shift = a.leading_zeros() - (32 - ABITS);
+            a <<= shift;
+            c = (c << shift) | code.take(shift);
             bit
         };
         const REVERSE7: [u8; 128] = [
@@ -427,32 +411,103 @@ impl DstDecoder {
         ];
         ac(REVERSE7[((self.coef[0][0] as i32 + (1 << SIZE_PREDCOEF)) & 127) as usize] as u32);
 
-        out[..total].fill(0);
         // Filter history per channel: bit 0 is the newest bit; starts as the idle pattern.
-        let mut status = vec![0xaaaa_aaaa_aaaa_aaaa_aaaa_aaaa_aaaa_aaaau128; ch_count];
+        let mut status = [0xaaaa_aaaa_aaaa_aaaa_aaaa_aaaa_aaaa_aaaau128; MAX_CHANNELS];
+        let total_bits = self.frame_len * 8;
         let half_bits: Vec<usize> = (0..ch_count).map(|ch| self.pred_order[self.fseg.table[ch][0] as usize]).collect();
-        for bit_nr in 0..self.frame_len * 8 {
-            let byte = (bit_nr >> 3) * ch_count;
-            let shift = 7 - (bit_nr & 7);
+
+        // Every bit position where some channel changes filter, probability table or leaves
+        // its half-probability lead-in. Between two of them nothing changes, so the tables are
+        // looked up once per stretch instead of once per bit.
+        let mut bounds = vec![0, total_bits];
+        for seg in [&self.fseg, &self.pseg] {
             for ch in 0..ch_count {
-                let lut = &self.lut[self.filter4bit[ch][bit_nr] as usize];
-                let st = status[ch];
-                let mut predict = 0i16;
-                for (t, table) in lut.iter().enumerate().take(used_tables) {
-                    predict = predict.wrapping_add(table[((st >> (8 * t)) & 0xff) as usize]);
+                let mut at = 0usize;
+                for nr in 0..seg.count[ch] - 1 {
+                    at += (seg.resolution * 8 * seg.length[ch][nr]) as usize;
+                    bounds.push(at);
                 }
-                let residual = if self.half_prob[ch] && bit_nr < half_bits[ch] {
-                    ac(128)
-                } else {
-                    let pt = self.ptable4bit[ch][bit_nr] as usize;
-                    let idx = ((predict as i32).unsigned_abs() >> AC_QSTEP).min(self.ptable_len[pt] as u32 - 1) as usize;
-                    ac(self.p_one[pt][idx])
-                };
-                let bit = (((predict as u16) >> 15) as u32 ^ residual) & 1;
-                out[byte + ch] |= (bit as u8) << shift;
-                status[ch] = (st << 1) | bit as u128;
+            }
+        }
+        bounds.extend(half_bits.iter().copied());
+        bounds.retain(|b| *b <= total_bits);
+        bounds.sort_unstable();
+        bounds.dedup();
+
+        struct Chan<'a> {
+            lut: &'a [[i16; 256]; 16],
+            p_one: &'a [u32; AC_HISMAX],
+            /// Highest entry of `p_one` in use.
+            p_max: usize,
+            half: bool,
+        }
+        let mut chans: Vec<Chan> = Vec::with_capacity(ch_count);
+        for w in bounds.windows(2) {
+            let (start, end) = (w[0], w[1]);
+            chans.clear();
+            for ch in 0..ch_count {
+                let f = self.fseg.table_at(ch, start);
+                let pt = self.pseg.table_at(ch, start);
+                chans.push(Chan {
+                    lut: &self.lut[f],
+                    p_one: &self.p_one[pt],
+                    p_max: self.ptable_len[pt] - 1,
+                    half: self.half_prob[ch] && start < half_bits[ch],
+                });
+            }
+            for bit_nr in start..end {
+                for (ch, (chan, st)) in chans.iter().zip(status.iter_mut()).enumerate() {
+                    let mut predict = 0i16;
+                    for (table, byte) in chan.lut.iter().zip(st.to_le_bytes()) {
+                        predict = predict.wrapping_add(table[byte as usize]);
+                    }
+                    let residual = if chan.half {
+                        ac(128)
+                    } else {
+                        let idx = ((predict as i32).unsigned_abs() >> AC_QSTEP) as usize;
+                        ac(chan.p_one[idx.min(chan.p_max) & (AC_HISMAX - 1)])
+                    };
+                    let bit = (((predict as u16) >> 15) as u32 ^ residual) & 1;
+                    *st = (*st << 1) | bit as u128;
+                    if bit_nr & 7 == 7 {
+                        // The eight newest bits are a finished output byte, oldest bit first.
+                        out[(bit_nr >> 3) * ch_count + ch] = *st as u8;
+                    }
+                }
             }
         }
         Ok(())
+    }
+}
+
+/// The arithmetic code as a stream of bits.
+struct Code<'a> {
+    data: &'a [u8],
+    byte: usize,
+    /// Unread bits, the next one at the top.
+    buf: u64,
+    avail: u32,
+}
+
+impl Code<'_> {
+    fn refill(&mut self) {
+        while self.avail <= 56 {
+            let v = self.data.get(self.byte).copied().unwrap_or(0);
+            self.byte += 1;
+            self.buf |= (v as u64) << (56 - self.avail);
+            self.avail += 8;
+        }
+    }
+
+    /// The next `n` bits (0 to 32).
+    #[inline(always)]
+    fn take(&mut self, n: u32) -> u32 {
+        if self.avail < n {
+            self.refill();
+        }
+        let v = ((self.buf >> 1) >> (63 - n)) as u32;
+        self.buf <<= n;
+        self.avail -= n;
+        v
     }
 }
