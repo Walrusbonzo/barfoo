@@ -79,6 +79,13 @@ fn writable(ui: &Ui) -> Vec<Track> {
     selected(ui).into_iter().filter(|t| tags::writable(t) && seen.insert(t.path.clone())).collect()
 }
 
+/// The selection's taggable tracks: files, and SACD / DVD-Audio image tracks (tags in the
+/// XML beside the image), one entry per track.
+fn taggable(ui: &Ui) -> Vec<Track> {
+    let mut seen = HashSet::new();
+    selected(ui).into_iter().filter(|t| tags::taggable(t) && seen.insert((t.path.clone(), t.subtrack))).collect()
+}
+
 /// Run `work` on each file in the background with a progress window, then read the files
 /// back so the playlist shows what changed. The window closes by itself unless something
 /// failed.
@@ -436,7 +443,7 @@ fn show_results(ui: &Rc<Ui>, mode: Mode, tracks: &[Track], results: &[Option<Res
                 for (c, v) in cells.iter().enumerate() {
                     grid.attach(&label(v), c as i32 + 1, r, 1, 1);
                 }
-                if !tags::writable(t) {
+                if !tags::taggable(t) {
                     not_writable += 1;
                     continue;
                 }
@@ -463,7 +470,7 @@ fn show_results(ui: &Rc<Ui>, mode: Mode, tracks: &[Track], results: &[Option<Res
     }
     root.append(&gtk::ScrolledWindow::builder().child(&grid).vexpand(true).build());
     if not_writable > 0 {
-        let l = label(&format!("{not_writable} track{} can't be tagged (disc images, cue sheets or other formats): shown only.",
+        let l = label(&format!("{not_writable} track{} can't be tagged (cue sheets or other formats): shown only.",
             if not_writable == 1 { "" } else { "s" }));
         l.add_css_class("dim-label");
         root.append(&l);
@@ -482,8 +489,8 @@ fn show_results(ui: &Rc<Ui>, mode: Mode, tracks: &[Track], results: &[Option<Res
             w.close();
             let (list, changes): (Vec<Track>, Vec<Fields>) = writes.iter().cloned().unzip();
             batch(&ui, "Writing ReplayGain tags", list, move |i, t| {
-                let cur = tags::read(&t.path)?;
-                tags::write(&t.path, &cur, &changes[i])
+                let cur = tags::read_t(t)?;
+                tags::write_t(t, &cur, &changes[i])
             });
         });
     }
@@ -491,10 +498,10 @@ fn show_results(ui: &Rc<Ui>, mode: Mode, tracks: &[Track], results: &[Option<Res
 }
 
 pub fn remove_replaygain(ui: &Rc<Ui>) {
-    batch(ui, "Removing ReplayGain information", writable(ui), |_, t| {
-        let cur = tags::read(&t.path)?;
+    batch(ui, "Removing ReplayGain information", taggable(ui), |_, t| {
+        let cur = tags::read_t(t)?;
         let changes: Fields = cur.keys().filter(|k| k.starts_with("replaygain_")).map(|k| (k.clone(), String::new())).collect();
-        tags::write(&t.path, &cur, &changes)
+        tags::write_t(t, &cur, &changes)
     });
 }
 
@@ -502,14 +509,14 @@ pub fn remove_replaygain(ui: &Rc<Ui>) {
 // Tagging
 
 pub fn auto_track_number(ui: &Rc<Ui>) {
-    let list = writable(ui);
+    let list = taggable(ui);
     let n = list.len();
     batch(ui, "Numbering tracks", list, move |i, t| {
-        let cur = tags::read(&t.path)?;
+        let cur = tags::read_t(t)?;
         let mut f = Fields::new();
         f.insert("tracknumber".into(), format!("{:02}", i + 1));
         f.insert("totaltracks".into(), n.to_string());
-        tags::write(&t.path, &cur, &f)
+        tags::write_t(t, &cur, &f)
     });
 }
 
@@ -521,7 +528,7 @@ fn pattern_dialog(
     second: (&str, &str),
     compute: Rc<dyn Fn(&str, &str, &Track, &Fields) -> Option<Fields>>,
 ) {
-    let list = writable(ui);
+    let list = taggable(ui);
     if list.is_empty() {
         return message(ui, "None of the selected files can be tagged.");
     }
@@ -584,8 +591,8 @@ fn pattern_dialog(
             }
             w.close();
             batch(&ui, &title, todo, move |i, t| {
-                let cur = tags::read(&t.path)?;
-                tags::write(&t.path, &cur, &changes[i])
+                let cur = tags::read_t(t)?;
+                tags::write_t(t, &cur, &changes[i])
             });
         });
     }

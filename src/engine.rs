@@ -440,10 +440,11 @@ impl Engine {
     /// The ReplayGain factor for a track: its track or album gain, lowered if needed so the
     /// peak doesn't clip. Tracks without ReplayGain tags play as they are.
     fn replaygain(&self, t: &Track) -> (f64, String) {
-        if !self.pipewire || self.gain_mode == Gain::Off || t.subtrack != 0 || t.path.to_lowercase().ends_with(".cue") {
+        let disc = crate::metabase::handles(t);
+        if !self.pipewire || self.gain_mode == Gain::Off || (t.subtrack != 0 && !disc) || t.path.to_lowercase().ends_with(".cue") {
             return (1.0, String::new());
         }
-        let Ok(tags) = crate::tags::read(&t.path) else { return (1.0, String::new()) };
+        let Ok(tags) = crate::tags::read_t(t) else { return (1.0, String::new()) };
         let num = |k: &str| tags.get(k).and_then(|v| v.trim().trim_end_matches("dB").trim().parse::<f64>().ok());
         let album = match self.gain_mode {
             Gain::Album => true,

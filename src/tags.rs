@@ -48,7 +48,31 @@ fn field_name(key: &str) -> String {
     .to_string()
 }
 
-/// Can barfoo write tags to this file?
+/// Can this track's tags be edited? Files of the formats below, and SACD / DVD-Audio image
+/// tracks (whose tags go into the XML beside the image).
+pub fn taggable(t: &Track) -> bool {
+    writable(t) || crate::metabase::handles(t)
+}
+
+/// A track's tags: from the file, or for a disc-image track from its metabase XML.
+pub fn read_t(t: &Track) -> Result<Fields> {
+    if crate::metabase::handles(t) {
+        crate::metabase::read(t)
+    } else {
+        read(&t.path)
+    }
+}
+
+/// Write tag changes for a track (file or metabase).
+pub fn write_t(t: &Track, current: &Fields, changes: &Fields) -> Result<()> {
+    if crate::metabase::handles(t) {
+        crate::metabase::write(t, changes)
+    } else {
+        write(&t.path, current, changes)
+    }
+}
+
+/// Can barfoo change this file itself (tags in the file, optimising, pictures)?
 pub fn writable(t: &Track) -> bool {
     t.subtrack == 0 && matches!(ext(&t.path).as_str(), "flac" | "mp3" | "m4a" | "mp4" | "wv" | "ogg" | "oga" | "opus")
 }
@@ -108,7 +132,9 @@ pub fn read(path: &str) -> Result<Fields> {
 /// Tags for naming and for a converted file: the file's own tags when it has them, else
 /// what the playlist knows (disc-image and cue-sheet tracks), plus technical fields.
 pub fn fields(t: &Track) -> Fields {
-    let mut f = if t.subtrack == 0 && !t.path.to_lowercase().ends_with(".cue") {
+    let mut f = if crate::metabase::handles(t) {
+        crate::metabase::read(t).unwrap_or_default()
+    } else if t.subtrack == 0 && !t.path.to_lowercase().ends_with(".cue") {
         read(&t.path).unwrap_or_default()
     } else {
         Fields::new()

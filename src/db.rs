@@ -126,8 +126,8 @@ impl Db {
     /// A file's tags changed: refresh the cached columns of its entries.
     pub fn update_meta(&self, t: &Track) -> Result<()> {
         self.conn.execute(
-            "UPDATE tracks SET title=?2, artist=?3, album=?4, track_no=?5, year=?6 WHERE path=?1 AND subtrack=0",
-            params![t.path, t.title, t.artist, t.album, t.track_no, t.year],
+            "UPDATE tracks SET title=?2, artist=?3, album=?4, track_no=?5, year=?6 WHERE path=?1 AND subtrack=?7",
+            params![t.path, t.title, t.artist, t.album, t.track_no, t.year, t.subtrack],
         )?;
         Ok(())
     }

@@ -444,15 +444,15 @@ pub fn properties(ui: &Rc<Ui>) {
     if all.is_empty() {
         return message(ui, "Select the tracks to edit first.");
     }
-    let tracks: Vec<Track> = all.iter().filter(|t| tags::writable(t)).map(|t| (**t).clone()).collect();
+    let tracks: Vec<Track> = all.iter().filter(|t| tags::taggable(t)).map(|t| (**t).clone()).collect();
     let skipped = all.len() - tracks.len();
     if tracks.is_empty() {
-        return message(ui, "barfoo can write tags to FLAC, MP3, MP4/M4A, WavPack and Ogg/Opus files. \
-                            Disc-image and cue-sheet tracks, and other formats, can't be tagged here.");
+        return message(ui, "barfoo can write tags to FLAC, MP3, MP4/M4A, WavPack and Ogg/Opus files, and to SACD and \
+                            DVD-Audio images (in an XML file beside the image). Cue-sheet tracks and other formats can't be tagged here.");
     }
     let mut current: Vec<Fields> = Vec::new();
     for t in &tracks {
-        match tags::read(&t.path) {
+        match tags::read_t(t) {
             Ok(f) => current.push(f),
             Err(e) => return message(ui, &format!("Could not read the tags of {}: {e:#}", t.path)),
         }
@@ -460,7 +460,20 @@ pub fn properties(ui: &Rc<Ui>) {
     let title = if tracks.len() == 1 { tracks[0].display_title() } else { format!("{} items", tracks.len()) };
     let read_only = ui.read_only.get();
     let win = window(ui, &format!("Properties - {title}{}", if read_only { " (read only)" } else { "" }), 640);
-    win.set_default_height(600);
+    // Opens at the size it was last left at.
+    let mem = Remember(ui, "properties");
+    win.set_default_size(mem.num("width", 640) as i32, mem.num("height", 600) as i32);
+    {
+        let ui = ui.clone();
+        win.connect_close_request(move |w| {
+            if w.width() > 0 && w.height() > 0 && !w.is_maximized() {
+                let mem = Remember(&ui, "properties");
+                mem.set("width", w.width());
+                mem.set("height", w.height());
+            }
+            glib::Propagation::Proceed
+        });
+    }
     let notebook = gtk::Notebook::new();
 
     // Metadata: the standard fields always, then whatever else the files carry.
@@ -561,7 +574,7 @@ pub fn properties(ui: &Rc<Ui>) {
     let root = gtk::Box::new(gtk::Orientation::Vertical, 8);
     root.append(&notebook);
     if skipped > 0 {
-        let l = label(&format!("{skipped} selected track{} can't be tagged (disc images, cue sheets or other formats) and {} left alone.",
+        let l = label(&format!("{skipped} selected track{} can't be tagged (cue sheets or other formats) and {} left alone.",
             if skipped == 1 { "" } else { "s" }, if skipped == 1 { "is" } else { "are" }));
         l.set_wrap(true);
         l.set_margin_start(14);
@@ -604,7 +617,7 @@ pub fn properties(ui: &Rc<Ui>) {
             let (tx, rx) = channel();
             std::thread::spawn(move || {
                 for (t, cur) in tracks.iter().zip(&current) {
-                    let r = tags::write(&t.path, cur, &changes).and_then(|_| crate::decode::probe(&t.path));
+                    let r = tags::write_t(t, cur, &changes).and_then(|_| crate::decode::probe(&t.path));
                     let _ = tx.send((t.path.clone(), r.map_err(|e| format!("{e:#}"))));
                 }
             });
@@ -612,21 +625,9 @@ pub fn properties(ui: &Rc<Ui>) {
             let mut errors = Vec::new();
             glib::timeout_add_local(Duration::from_millis(50), move || loop {
                 match rx.try_recv() {
-                    Ok((path, Ok(fresh))) => {
-                        if let Some(new) = fresh.into_iter().next() {
-                            let _ = ui.db.borrow().update_meta(&new);
-                            ui.update_tracks(|t| {
-                                (t.path == path && t.subtrack == 0).then(|| Track {
-                                    title: new.title.clone(),
-                                    artist: new.artist.clone(),
-                                    album: new.album.clone(),
-                                    track_no: new.track_no.clone(),
-                                    year: new.year.clone(),
-                                    ..t.clone()
-                                })
-                            });
-                        }
-                    }
+                    // Every row of that file or image, each matched by its track (a disc
+                    // edit can also change the linked track in the other area).
+                    Ok((path, Ok(fresh))) => ui.apply_reprobe(&path, &fresh),
                     Ok((path, Err(e))) => errors.push(format!("{path}: {e}")),
                     Err(std::sync::mpsc::TryRecvError::Empty) => return glib::ControlFlow::Continue,
                     Err(std::sync::mpsc::TryRecvError::Disconnected) => {

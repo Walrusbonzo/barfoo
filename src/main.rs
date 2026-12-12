@@ -8,6 +8,7 @@ mod dsdpad;
 mod dst;
 mod dvda;
 mod engine;
+mod metabase;
 mod fileops;
 mod httpd;
 mod output;
@@ -123,6 +124,18 @@ fn main() {
             };
             if let Err(e) = r {
                 eprintln!("{e:#}");
+            }
+        }
+        // disctag <image.iso> <subtrack> [field=value ...]: a disc track's metabase tags
+        Some("disctag") if args.len() > 2 => {
+            let t = track::Track { path: args[1].clone(), subtrack: args[2].parse().unwrap_or(1), ..Default::default() };
+            let changes: titlefmt::Fields = args[3..].iter().filter_map(|a| a.split_once('=')).map(|(k, v)| (k.to_lowercase(), v.to_string())).collect();
+            if let Err(e) = tags::write_t(&t, &Default::default(), &changes) {
+                eprintln!("{e:#}");
+            }
+            match tags::read_t(&t) {
+                Ok(f) => f.iter().for_each(|(k, v)| println!("{k} = {v}")),
+                Err(e) => eprintln!("{e:#}"),
             }
         }
         Some("daemon") => {

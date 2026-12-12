@@ -785,7 +785,10 @@ pub fn probe(path: &str) -> Result<Vec<Track>> {
         return crate::cue::tracks(path);
     }
     if is_iso(path) {
-        return if sacd::Image::open(path).is_ok() { probe_sacd(path) } else { probe_dvda(path) };
+        let mut tracks = probe_disc(path)?;
+        // Titles and tags edited in barfoo or foobar2000 live in the XML beside the image.
+        crate::metabase::overlay(path, &mut tracks);
+        return Ok(tracks);
     }
     let (ictx, idx) = open_input(path)?;
     let st = ictx.stream(idx).unwrap();
@@ -818,6 +821,11 @@ pub fn probe(path: &str) -> Result<Vec<Track>> {
         bits,
         channels,
     }])
+}
+
+/// A disc image's tracks as the disc itself describes them (its own text, no metabase XML).
+pub fn probe_disc(path: &str) -> Result<Vec<Track>> {
+    if sacd::Image::open(path).is_ok() { probe_sacd(path) } else { probe_dvda(path) }
 }
 
 fn probe_sacd(path: &str) -> Result<Vec<Track>> {

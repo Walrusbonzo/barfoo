@@ -289,6 +289,7 @@ impl Ui {
         // Grey out what the selection can't take, as foobar2000 does.
         let sel = self.selected();
         let writable = sel.iter().filter(|t| crate::tags::writable(t)).count();
+        let taggable = sel.iter().filter(|t| crate::tags::taggable(t)).count();
         let plain = sel.iter().filter(|t| t.subtrack == 0 && !t.path.to_lowercase().ends_with(".cue")).count();
         let enable = |name: &str, on: bool| {
             if let Some(a) = self.win.application().and_then(|app| app.lookup_action(name)).and_downcast::<gio::SimpleAction>() {
@@ -298,13 +299,15 @@ impl Ui {
         let has_ext = |e: &[&str]| sel.iter().any(|t| crate::tags::writable(t) && e.contains(&crate::tags::ext(&t.path).as_str()));
         enable("optimize-mp4", has_ext(&["m4a", "mp4"]));
         enable("rebuild-mp3", has_ext(&["mp3"]));
-        for a in ["rg-remove", "auto-track", "format-fields", "fill-values", "optimize", "minimize", "rewrite-tags", "remove-tags", "sanitize", "properties", "remove-pictures"] {
+        // Changing the file itself needs a file; tags and ReplayGain also work for disc-image
+        // tracks, through the XML beside the image.
+        for a in ["optimize", "minimize", "rewrite-tags", "remove-tags", "sanitize", "remove-pictures"] {
             enable(a, writable > 0);
         }
-        for a in ["rg-tracks", "rg-tags", "rg-folders"] {
-            enable(a, writable > 0);
+        for a in ["rg-remove", "auto-track", "format-fields", "fill-values", "properties", "rg-tracks", "rg-tags", "rg-folders"] {
+            enable(a, taggable > 0);
         }
-        enable("rg-album", writable > 1);
+        enable("rg-album", taggable > 1);
         for a in ["fo-move", "fo-copy", "fo-rename", "fo-link", "file-ops"] {
             enable(a, plain > 0);
         }
@@ -348,10 +351,9 @@ impl Ui {
 
     /// Fresh information read back from a file after it was changed.
     fn apply_reprobe(&self, path: &str, fresh: &[Track]) {
+        // Saved playlists too, each row by its track (disc images have one per track).
         for new in fresh {
-            if new.subtrack == 0 {
-                let _ = self.db.borrow().update_meta(new);
-            }
+            let _ = self.db.borrow().update_meta(new);
         }
         self.update_tracks(|t| {
             if t.path != path {

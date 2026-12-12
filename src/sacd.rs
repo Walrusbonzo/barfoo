@@ -93,6 +93,12 @@ impl Image {
         Ok(out)
     }
 
+    /// The 10 master TOC sectors (510-519) as stored: what the SACD metabase's store id is
+    /// the MD5 of.
+    pub fn master_toc(&mut self) -> Result<Vec<u8>> {
+        self.read(MASTER_TOC, 10)
+    }
+
     pub fn disc(&mut self) -> Result<Disc> {
         let m = self.read(MASTER_TOC, 2)?;
         let charset = m[138] & 7;

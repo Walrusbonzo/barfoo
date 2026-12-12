@@ -16,6 +16,7 @@ md-5 = "0.10"
 serde_json = "1"
 mdns-sd = "0.13"
 lofty = "0.26.0"
+roxmltree = "0.21.3"
 
 [features]
 # Build with --no-default-features for a daemon-only binary that does not need GTK.

@@ -183,6 +183,25 @@ fn parse_pack(s: &[u8]) -> Option<Packet<'_>> {
 }
 
 /// All titles that have audio in AOB files.
+/// The contents of AUDIO_TS/AUDIO_TS.IFO: identifies the disc for its metabase file.
+pub fn audio_ts_ifo(path: &str) -> Result<Vec<u8>> {
+    let mut f = File::open(path)?;
+    let pvd = read_at(&mut f, 16, 1)?;
+    if &pvd[1..6] != b"CD001" {
+        bail!("{path}: no ISO 9660 filesystem");
+    }
+    let root = list_dir(&mut f, le32(&pvd, 158), le32(&pvd, 166))?;
+    let (_, ext, size, _) = root
+        .iter()
+        .find(|e| e.0 == "AUDIO_TS" && e.3)
+        .ok_or_else(|| anyhow!("{path}: not a DVD-Audio image (no AUDIO_TS)"))?;
+    let files = list_dir(&mut f, *ext, *size)?;
+    let ifo = files.iter().find(|e| e.0 == "AUDIO_TS.IFO").ok_or_else(|| anyhow!("{path}: no AUDIO_TS.IFO"))?;
+    let mut d = read_at(&mut f, ifo.1 as u64, (ifo.2 as usize).div_ceil(SECTOR).max(1))?;
+    d.truncate(ifo.2 as usize);
+    Ok(d)
+}
+
 pub fn open_disc(path: &str) -> Result<Vec<Title>> {
     let mut f = File::open(path)?;
     let pvd = read_at(&mut f, 16, 1)?;
