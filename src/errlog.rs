@@ -39,6 +39,10 @@ pub fn source(path: &str, subtrack: u32) -> String {
     if subtrack == 0 {
         return path.to_string();
     }
+    // Without the file, what kind of disc it was (and so which track) can't be told.
+    if !std::path::Path::new(path).exists() {
+        return format!("{path} · subtrack {subtrack} (file not found)");
+    }
     let which = if path.to_ascii_lowercase().ends_with(".iso") || crate::bluray::is_folder_disc(path) {
         if crate::bluray::is_bluray(path) {
             let (playlist, stream, chapter) = crate::bluray::locate(subtrack);
@@ -121,6 +125,7 @@ mod tests {
     #[test]
     fn names() {
         assert_eq!(super::source("/m/a.flac", 0), "/m/a.flac");
-        assert_eq!(super::source("/m/a.flac", 3), "/m/a.flac · track 3");
+        assert_eq!(super::source("Cargo.toml", 3), "Cargo.toml · track 3");
+        assert_eq!(super::source("/no/such.iso", 44005), "/no/such.iso · subtrack 44005 (file not found)");
     }
 }

@@ -175,6 +175,19 @@ struct Diag {
     expected: Option<f64>,
     /// An early end was already reported.
     ended: bool,
+    /// Just after a seek, until the first good frame: a decoder dropped into the middle of a
+    /// stream rejects the partial packet it lands on (TrueHD waits for a major sync), which is
+    /// normal, not damage.
+    settling: bool,
+}
+
+impl Diag {
+    fn damaged(&mut self, at: f64) {
+        if !self.settling {
+            self.bad += 1;
+            self.first_bad.get_or_insert(at);
+        }
+    }
 }
 
 pub struct Decoder {
@@ -534,13 +547,15 @@ impl Decoder {
         let mut pkt = ff::Packet::empty();
         loop {
             match self.dec.receive_frame(&mut self.frame) {
-                Ok(()) => return Ok(true),
+                Ok(()) => {
+                    self.diag.settling = false;
+                    return Ok(true);
+                }
                 Err(ff::Error::Eof) => return Ok(false),
                 Err(ff::Error::Other { errno }) if errno == libc::EAGAIN => {}
                 Err(_) => {
                     // A damaged frame: passed over, and counted for the log.
-                    self.diag.bad += 1;
-                    self.diag.first_bad.get_or_insert(self.pos);
+                    self.diag.damaged(self.pos);
                     continue;
                 }
             }
@@ -551,8 +566,7 @@ impl Decoder {
                 Source::File { ictx, stream, .. } => match pkt.read(ictx) {
                     Ok(()) => {
                         if pkt.stream() == *stream && refused(self.dec.send_packet(&pkt)) {
-                            self.diag.bad += 1;
-                            self.diag.first_bad.get_or_insert(self.pos);
+                            self.diag.damaged(self.pos);
                         }
                     }
                     Err(ff::Error::Eof) => {
@@ -615,8 +629,7 @@ impl Decoder {
                                 let mut dsd = vec![0x69u8; dst.frame_bytes()];
                                 if dst.decode(&f.data, &mut dsd).is_err() {
                                     // Silence for a DST frame that won't unpack, counted.
-                                    self.diag.bad += 1;
-                                    self.diag.first_bad.get_or_insert(self.pos);
+                                    self.diag.damaged(self.pos);
                                     dsd.fill(0x69);
                                 }
                                 let _ = self.dec.send_packet(&ff::Packet::copy(&dsd));
@@ -831,6 +844,7 @@ impl Decoder {
             }
         }
         self.dec.flush();
+        self.diag.settling = true;
         if let Some((gain, hq)) = self.resampler.as_ref().map(|r| (r.gain, r.dither.is_some())) {
             // Fresh filter state; SACD pre-roll (or a few ms for files) settles it.
             self.resampler = Some(unsafe { Resampler::new(self.frame.as_ptr(), self.fmt.rate, gain, hq)? });
@@ -1155,10 +1169,18 @@ mod problem_cases {
     #[ignore]
     fn report_problems() {
         super::init();
-        for case in std::env::var("BARFOO_CASES").unwrap().split(';').filter(|c| !c.trim().is_empty()) {
+        // Cases from BARFOO_CASES, or one per line in BARFOO_CASES_FILE; BARFOO_CASE_SECS plays
+        // only that many seconds of each.
+        let cases = match std::env::var("BARFOO_CASES_FILE") {
+            Ok(f) => std::fs::read_to_string(f).unwrap().lines().map(str::to_string).collect::<Vec<_>>(),
+            Err(_) => std::env::var("BARFOO_CASES").unwrap().split(';').map(str::to_string).collect(),
+        };
+        let secs: Option<f64> = std::env::var("BARFOO_CASE_SECS").ok().and_then(|s| s.parse().ok());
+        let mut listings: std::collections::HashMap<String, Vec<super::Track>> = Default::default();
+        for case in cases.iter().filter(|c| !c.trim().is_empty()) {
             let f: Vec<&str> = case.split('|').collect();
             // The tracks as barfoo lists them (a cue sheet's point into its audio file).
-            let listed = super::probe(f[0]).unwrap_or_default();
+            let listed = listings.entry(f[0].to_string()).or_insert_with(|| super::probe(f[0]).unwrap_or_default()).clone();
             let tracks: Vec<super::Track> = if f[1] == "all" {
                 listed.clone()
             } else {
@@ -1180,12 +1202,14 @@ mod problem_cases {
                     s.seek(at)?;
                 }
                 let ch = s.fmt().channels.max(1) as usize;
-                while let Some(c) = s.next()? {
+                let limit = secs.map(|x| (x * s.fmt().rate as f64) as usize).unwrap_or(usize::MAX);
+                while frames < limit {
+                    let Some(c) = s.next()? else { break };
                     frames += c.data.len() / ch;
                 }
                 Ok(())
             })();
-            println!("== {name} #{} from {at}s {}: {} frames{}", track.subtrack, if sink.is_empty() { "decoded" } else { "passthrough" }, frames,
+            println!("== {name} #{} track {} {} from {at}s {}: {} frames{}", track.subtrack, track.track_no, track.codec, if sink.is_empty() { "decoded" } else { "passthrough" }, frames,
                 r.err().map(|e| format!(", error: {e:#}")).unwrap_or_default());
             for p in crate::errlog::take_new() {
                 println!("     REPORTED [{}] {}", p.source.rsplit(" · ").next().unwrap_or(""), p.what);
