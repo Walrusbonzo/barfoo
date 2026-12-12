@@ -1,0 +1,188 @@
+//! DLNA/UPnP control point: SSDP discovery of a MediaRenderer and AVTransport control.
+
+use anyhow::{anyhow, bail, Result};
+use std::io::{Read, Write};
+use std::net::{IpAddr, SocketAddr, TcpStream, UdpSocket};
+use std::time::{Duration, Instant};
+
+const AVT: &str = "urn:schemas-upnp-org:service:AVTransport:1";
+
+fn esc(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+}
+fn unesc(s: &str) -> String {
+    s.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'").replace("&amp;", "&")
+}
+/// Text of the first `<name>` element (any namespace prefix on the caller's side).
+fn tag(xml: &str, name: &str) -> Option<String> {
+    let open = xml.find(&format!("<{name}"))?;
+    let start = open + xml[open..].find('>')? + 1;
+    let end = start + xml[start..].find(&format!("</{name}>"))?;
+    Some(unesc(xml[start..end].trim()))
+}
+
+fn http(addr: SocketAddr, request: &str) -> Result<(u16, String)> {
+    let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(3))?;
+    s.set_read_timeout(Some(Duration::from_secs(5)))?;
+    s.write_all(request.as_bytes())?;
+    let mut raw = Vec::new();
+    s.read_to_end(&mut raw)?;
+    let text = String::from_utf8_lossy(&raw).into_owned();
+    let status = text.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
+    let body = text.split_once("\r\n\r\n").map(|x| x.1.to_string()).unwrap_or_default();
+    Ok((status, body))
+}
+
+pub struct Renderer {
+    pub name: String,
+    addr: SocketAddr,
+    control: String,
+    /// This machine's address on the network that reaches the renderer.
+    pub local_ip: IpAddr,
+}
+
+pub struct Position {
+    pub uri: String,
+    pub secs: f64,
+}
+
+fn hms(secs: f64) -> String {
+    let s = secs.max(0.0) as u64;
+    format!("{}:{:02}:{:02}", s / 3600, (s / 60) % 60, s % 60)
+}
+fn parse_hms(s: &str) -> f64 {
+    s.split(':').fold(0.0, |acc, p| acc * 60.0 + p.parse::<f64>().unwrap_or(0.0))
+}
+
+/// Find a renderer whose name or model contains `prefer` (falls back to the first one found).
+pub fn discover(prefer: &str) -> Result<Renderer> {
+    let sock = UdpSocket::bind("0.0.0.0:0")?;
+    sock.set_read_timeout(Some(Duration::from_millis(400)))?;
+    let search = "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 1\r\n\
+                  ST: urn:schemas-upnp-org:device:MediaRenderer:1\r\n\r\n";
+    let mut found: Vec<Renderer> = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let mut last_send = None;
+    let mut buf = [0u8; 4096];
+    while Instant::now() < deadline {
+        if last_send.is_none_or(|t: Instant| t.elapsed() > Duration::from_secs(1)) {
+            sock.send_to(search.as_bytes(), "239.255.255.250:1900")?;
+            last_send = Some(Instant::now());
+        }
+        let Ok((n, _)) = sock.recv_from(&mut buf) else { continue };
+        let reply = String::from_utf8_lossy(&buf[..n]);
+        let Some(location) = reply
+            .lines()
+            .find(|l| l.to_ascii_lowercase().starts_with("location:"))
+            .map(|l| l[9..].trim().to_string())
+        else {
+            continue;
+        };
+        if seen.contains(&location) {
+            continue;
+        }
+        seen.push(location.clone());
+        if let Ok(r) = describe(&location) {
+            if r.name.to_lowercase().contains(&prefer.to_lowercase()) {
+                return Ok(r);
+            }
+            found.push(r);
+        }
+    }
+    found.into_iter().next().ok_or_else(|| anyhow!("no DLNA renderer answered on the network"))
+}
+
+fn describe(location: &str) -> Result<Renderer> {
+    let rest = location.strip_prefix("http://").ok_or_else(|| anyhow!("unsupported location"))?;
+    let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+    let addr: SocketAddr = host.parse()?;
+    let (status, xml) = http(addr, &format!("GET /{path} HTTP/1.0\r\nHost: {host}\r\n\r\n"))?;
+    if status != 200 {
+        bail!("description fetch failed");
+    }
+    let service = xml
+        .split("<service>")
+        .find(|s| s.contains(AVT))
+        .ok_or_else(|| anyhow!("renderer has no AVTransport service"))?;
+    let mut control = tag(service, "controlURL").ok_or_else(|| anyhow!("no control URL"))?;
+    if !control.starts_with('/') {
+        control.insert(0, '/');
+    }
+    let name = format!("{} ({})", tag(&xml, "friendlyName").unwrap_or_default(), tag(&xml, "modelName").unwrap_or_default());
+    let probe = UdpSocket::bind("0.0.0.0:0")?;
+    probe.connect(addr)?;
+    Ok(Renderer { name, addr, control, local_ip: probe.local_addr()?.ip() })
+}
+
+impl Renderer {
+    fn soap(&self, action: &str, args: &[(&str, String)]) -> Result<String> {
+        let mut body = format!(
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?><s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" \
+             s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\"><s:Body><u:{action} xmlns:u=\"{AVT}\">\
+             <InstanceID>0</InstanceID>"
+        );
+        for (k, v) in args {
+            body += &format!("<{k}>{}</{k}>", esc(v));
+        }
+        body += &format!("</u:{action}></s:Body></s:Envelope>");
+        let req = format!(
+            "POST {} HTTP/1.0\r\nHost: {}\r\nContent-Type: text/xml; charset=\"utf-8\"\r\n\
+             SOAPACTION: \"{AVT}#{action}\"\r\nContent-Length: {}\r\n\r\n{body}",
+            self.control,
+            self.addr,
+            body.len()
+        );
+        let (status, reply) = http(self.addr, &req)?;
+        if status != 200 {
+            let why = tag(&reply, "errorDescription").or_else(|| tag(&reply, "errorCode")).unwrap_or_default();
+            bail!("{} refused {action}: {status} {why}", self.name);
+        }
+        Ok(reply)
+    }
+
+    /// Load a track (or queue it as the gapless follow-on when `next`).
+    pub fn set_uri(&self, next: bool, url: &str, mime: &str, features: &str, title: &str, artist: &str, album: &str, secs: f64) -> Result<()> {
+        let meta = format!(
+            "<DIDL-Lite xmlns=\"urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\" \
+             xmlns:upnp=\"urn:schemas-upnp-org:metadata-1-0/upnp/\"><item id=\"0\" parentID=\"-1\" restricted=\"1\">\
+             <dc:title>{}</dc:title><upnp:artist>{}</upnp:artist><dc:creator>{}</dc:creator><upnp:album>{}</upnp:album>\
+             <upnp:class>object.item.audioItem.musicTrack</upnp:class>\
+             <res protocolInfo=\"http-get:*:{mime}:{features}\" duration=\"{}.000\">{}</res></item></DIDL-Lite>",
+            esc(title),
+            esc(artist),
+            esc(artist),
+            esc(album),
+            hms(secs),
+            esc(url)
+        );
+        let (action, uri, md) = if next {
+            ("SetNextAVTransportURI", "NextURI", "NextURIMetaData")
+        } else {
+            ("SetAVTransportURI", "CurrentURI", "CurrentURIMetaData")
+        };
+        self.soap(action, &[(uri, url.to_string()), (md, meta)]).map(|_| ())
+    }
+
+    pub fn play(&self) -> Result<()> {
+        self.soap("Play", &[("Speed", "1".into())]).map(|_| ())
+    }
+    pub fn pause(&self) -> Result<()> {
+        self.soap("Pause", &[]).map(|_| ())
+    }
+    pub fn stop(&self) -> Result<()> {
+        self.soap("Stop", &[]).map(|_| ())
+    }
+    pub fn seek(&self, secs: f64) -> Result<()> {
+        self.soap("Seek", &[("Unit", "REL_TIME".into()), ("Target", hms(secs))]).map(|_| ())
+    }
+    /// STOPPED, PLAYING, PAUSED_PLAYBACK, TRANSITIONING or NO_MEDIA_PRESENT.
+    pub fn state(&self) -> Result<String> {
+        let r = self.soap("GetTransportInfo", &[])?;
+        Ok(tag(&r, "CurrentTransportState").unwrap_or_default())
+    }
+    pub fn position(&self) -> Result<Position> {
+        let r = self.soap("GetPositionInfo", &[])?;
+        Ok(Position { uri: tag(&r, "TrackURI").unwrap_or_default(), secs: parse_hms(&tag(&r, "RelTime").unwrap_or_default()) })
+    }
+}

@@ -1,0 +1,510 @@
+//! Playback thread: decodes the queue and feeds ALSA. Consecutive tracks with the same PCM
+//! format share one open device stream, which is what makes playback gapless.
+
+use crate::decode::Stream;
+use crate::output::AlsaOut;
+use crate::track::Track;
+use crate::dlna::Renderer;
+use crate::httpd::Server;
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender, TryRecvError};
+use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex};
+
+pub type Queue = Arc<Mutex<Vec<Arc<Track>>>>;
+
+pub enum Cmd {
+    Play(usize),
+    TogglePause,
+    Stop,
+    Seek(f64),
+    Next,
+    Prev,
+    /// Switch between HDMI (false) and the DLNA renderer (true). Stops playback.
+    Output(bool),
+    /// Play the queue in random order (each track once) instead of top to bottom.
+    Shuffle(bool),
+}
+
+pub enum Event {
+    /// Queue index and a description of the output path.
+    TrackStarted(usize, String),
+    Position(f64),
+    Paused(bool),
+    Stopped,
+    Error(String),
+    /// Name of the output now in use.
+    Output(String),
+}
+
+pub struct Player {
+    tx: Sender<Cmd>,
+    pub events: Receiver<Event>,
+    pub queue: Queue,
+}
+
+impl Player {
+    pub fn new(device: String, buffer_ms: u32) -> Self {
+        let (tx, rx) = channel();
+        let (etx, events) = channel();
+        let queue: Queue = Arc::new(Mutex::new(Vec::new()));
+        let q = queue.clone();
+        std::thread::Builder::new()
+            .name("playback".into())
+            .spawn(move || {
+                let sink = crate::output::passthrough_codecs(&device);
+                let dlna = std::env::var("BARFOO_OUTPUT").is_ok_and(|v| v == "dlna");
+                Engine { rx, etx, queue: q, device, buffer_ms, cur: None, sink, out: None, paused: false, dlna, link: None, remote: None, shuffle: false, order: Vec::new() }
+                    .run()
+            })
+            .expect("spawn playback thread");
+        Player { tx, events, queue }
+    }
+
+    pub fn send(&self, cmd: Cmd) {
+        let _ = self.tx.send(cmd);
+    }
+}
+
+struct Engine {
+    rx: Receiver<Cmd>,
+    etx: Sender<Event>,
+    queue: Queue,
+    device: String,
+    buffer_ms: u32,
+    cur: Option<(usize, Stream)>,
+    /// Compressed formats the sink accepts as a bitstream.
+    sink: Vec<String>,
+    out: Option<AlsaOut>,
+    paused: bool,
+    /// DLNA output selected; `link` is the renderer and our media server once found.
+    dlna: bool,
+    link: Option<(Renderer, Server)>,
+    remote: Option<Remote>,
+    shuffle: bool,
+    /// Random playing order (queue indices) while shuffle is on; rebuilt when stale.
+    order: Vec<usize>,
+}
+
+/// What the renderer is playing on our behalf.
+struct Remote {
+    idx: usize,
+    /// Track queued as the gapless follow-on: queue index and URL path.
+    next: Option<(usize, String)>,
+    started: Instant,
+    seen_playing: bool,
+    failures: u32,
+}
+
+impl Engine {
+    /// Make `order` a random permutation of the queue that starts with `current`.
+    fn sync_order(&mut self, current: usize) {
+        let len = self.queue.lock().unwrap().len();
+        if self.order.len() == len && self.order.contains(&current) {
+            return;
+        }
+        let mut rest: Vec<usize> = (0..len).filter(|i| *i != current).collect();
+        let mut seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(1)
+            | 1;
+        for i in (1..rest.len()).rev() {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            rest.swap(i, (seed % (i as u64 + 1)) as usize);
+        }
+        self.order = std::iter::once(current).filter(|c| *c < len).chain(rest).collect();
+    }
+
+    /// Queue index to play after `idx` (an index past the end means "nothing left").
+    fn following(&mut self, idx: usize) -> usize {
+        if !self.shuffle {
+            return idx + 1;
+        }
+        self.sync_order(idx);
+        let at = self.order.iter().position(|i| *i == idx);
+        at.and_then(|p| self.order.get(p + 1).copied()).unwrap_or(usize::MAX)
+    }
+
+    fn preceding(&mut self, idx: usize) -> usize {
+        if !self.shuffle {
+            return idx.saturating_sub(1);
+        }
+        self.sync_order(idx);
+        match self.order.iter().position(|i| *i == idx) {
+            Some(p) if p > 0 => self.order[p - 1],
+            _ => idx,
+        }
+    }
+
+    fn url(&self, path: &str) -> String {
+        let (r, s) = self.link.as_ref().unwrap();
+        format!("http://{}:{}{}", r.local_ip, s.port, path)
+    }
+
+    /// Hand track `idx` to the renderer, as the current track or as the queued next one.
+    fn remote_load(&self, idx: usize, next: bool) -> Result<Option<(String, String)>, String> {
+        let Some(track) = self.queue.lock().unwrap().get(idx).cloned() else { return Ok(None) };
+        let (r, s) = self.link.as_ref().unwrap();
+        let p = s.publish(&track);
+        r.set_uri(next, &self.url(&p.path), p.mime, p.features, &track.display_title(), &track.artist, &track.album, track.duration)
+            .map_err(|e| format!("{e:#}"))?;
+        let how = p.how;
+        Ok(Some((p.path, format!("{} | {} → DLNA {}", track.codec.to_uppercase(), how, r.name))))
+    }
+
+    fn remote_start(&mut self, idx: usize) {
+        if self.link.is_none() {
+            let found = crate::dlna::discover(crate::config::DLNA_RENDERER)
+                .and_then(|r| Ok((r, Server::start(crate::config::DLNA_PORT)?)));
+            match found {
+                Ok(l) => self.link = Some(l),
+                Err(e) => {
+                    self.emit(Event::Error(format!("{e:#}")));
+                    return self.emit(Event::Stopped);
+                }
+            }
+        }
+        let loaded = self.remote_load(idx, false).and_then(|l| match l {
+            Some(l) => self.link.as_ref().unwrap().0.play().map(|_| Some(l)).map_err(|e| format!("{e:#}")),
+            None => Ok(None),
+        });
+        match loaded {
+            Ok(Some((_, info))) => {
+                self.paused = false;
+                self.remote = Some(Remote { idx, next: None, started: Instant::now(), seen_playing: false, failures: 0 });
+                self.emit(Event::TrackStarted(idx, info));
+                self.remote_queue_next();
+            }
+            Ok(None) => self.remote_stop(),
+            Err(e) => {
+                self.emit(Event::Error(e));
+                self.remote_stop();
+            }
+        }
+    }
+
+    /// Queue the following track on the renderer so it can join without a gap.
+    fn remote_queue_next(&mut self) {
+        let Some(cur) = self.remote.as_ref().map(|r| r.idx) else { return };
+        let idx = self.following(cur);
+        let next = self.remote_load(idx, true).ok().flatten().map(|(path, _)| (idx, path));
+        if let Some(r) = self.remote.as_mut() {
+            r.next = next;
+        }
+    }
+
+    fn remote_stop(&mut self) {
+        if let (Some(_), Some((r, _))) = (self.remote.take(), self.link.as_ref()) {
+            let _ = r.stop();
+        }
+        self.paused = false;
+        self.emit(Event::Stopped);
+    }
+
+    /// Follow the renderer: position, pause state, gapless hand-over and end of track.
+    fn remote_poll(&mut self) {
+        let (Some(rem), Some((r, _))) = (self.remote.as_mut(), self.link.as_ref()) else { return };
+        let (state, pos) = match (r.state(), r.position()) {
+            (Ok(s), Ok(p)) => (s, p),
+            _ => {
+                rem.failures += 1;
+                if rem.failures >= 6 {
+                    self.remote = None;
+                    self.emit(Event::Error("lost contact with the DLNA renderer".into()));
+                    self.emit(Event::Stopped);
+                }
+                return;
+            }
+        };
+        rem.failures = 0;
+        if let Some((idx, path)) = rem.next.clone() {
+            if pos.uri.contains(&path) {
+                // The renderer moved on to the queued track by itself.
+                rem.idx = idx;
+                rem.next = None;
+                rem.started = Instant::now();
+                let info = self.queue.lock().unwrap().get(idx).map(|t| t.codec.to_uppercase()).unwrap_or_default();
+                let name = r.name.clone();
+                self.emit(Event::TrackStarted(idx, format!("{info} | gapless → DLNA {name}")));
+                return self.remote_queue_next();
+            }
+        }
+        match state.as_str() {
+            "PLAYING" => {
+                rem.seen_playing = true;
+                if self.paused {
+                    self.paused = false;
+                    self.emit(Event::Paused(false));
+                }
+                self.emit(Event::Position(pos.secs));
+            }
+            "PAUSED_PLAYBACK" => {
+                if !self.paused {
+                    self.paused = true;
+                    self.emit(Event::Paused(true));
+                }
+            }
+            "STOPPED" | "NO_MEDIA_PRESENT" => {
+                // Ended without taking the queued track (or there was none): move on ourselves.
+                if rem.seen_playing || rem.started.elapsed() > Duration::from_secs(15) {
+                    let (cur, ended) = (rem.idx, rem.seen_playing);
+                    self.remote = None;
+                    let next = self.following(cur);
+                    if ended && self.queue.lock().unwrap().len() > next {
+                        self.remote_start(next);
+                    } else {
+                        if !ended {
+                            self.emit(Event::Error("the DLNA renderer did not start playing this track".into()));
+                        }
+                        self.emit(Event::Stopped);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn remote_handle(&mut self, cmd: Cmd) {
+        let r = self.link.as_ref().map(|l| &l.0);
+        match cmd {
+            Cmd::Play(i) => {
+                self.order.clear();
+                self.remote_start(i)
+            }
+            Cmd::Stop => self.remote_stop(),
+            Cmd::Next => {
+                if let Some(i) = self.remote.as_ref().map(|r| r.idx) {
+                    let i = self.following(i);
+                    self.remote_start(i);
+                }
+            }
+            Cmd::Prev => {
+                if let Some(i) = self.remote.as_ref().map(|r| r.idx) {
+                    let i = self.preceding(i);
+                    self.remote_start(i);
+                }
+            }
+            Cmd::TogglePause => {
+                if let (Some(_), Some(r)) = (&self.remote, r) {
+                    let res = if self.paused { r.play() } else { r.pause() };
+                    match res {
+                        Ok(()) => {
+                            self.paused = !self.paused;
+                            self.emit(Event::Paused(self.paused));
+                        }
+                        Err(e) => self.emit(Event::Error(format!("{e:#}"))),
+                    }
+                }
+            }
+            Cmd::Seek(secs) => {
+                if let (Some(_), Some(r)) = (&self.remote, r) {
+                    match r.seek(secs) {
+                        Ok(()) => self.emit(Event::Position(secs)),
+                        Err(e) => self.emit(Event::Error(format!("{e:#}"))),
+                    }
+                }
+            }
+            Cmd::Output(_) | Cmd::Shuffle(_) => {}
+        }
+    }
+
+    fn emit(&self, e: Event) {
+        let _ = self.etx.send(e);
+    }
+
+    fn stop(&mut self, discard: bool) {
+        self.cur = None;
+        self.paused = false;
+        if let Some(mut o) = self.out.take() {
+            if discard {
+                o.flush();
+            } else {
+                o.drain();
+            }
+        }
+        self.emit(Event::Stopped);
+    }
+
+    /// Start the track at `idx`. `discard` drops queued audio (user action) instead of
+    /// letting it play out (natural track transition).
+    fn start(&mut self, mut idx: usize, discard: bool) {
+        loop {
+            let track = self.queue.lock().unwrap().get(idx).cloned();
+            let Some(track) = track else { return self.stop(discard) };
+            let dec = match Stream::open(&track, &self.sink) {
+                Ok(d) => d,
+                Err(e) => {
+                    self.emit(Event::Error(format!("{e:#}")));
+                    idx = self.following(idx);
+                    continue;
+                }
+            };
+            let reuse = self.out.as_ref().is_some_and(|o| o.fmt == *dec.fmt());
+            if reuse {
+                if discard {
+                    self.out.as_mut().unwrap().flush();
+                }
+            } else {
+                if let Some(mut o) = self.out.take() {
+                    if discard {
+                        o.flush();
+                    } else {
+                        o.drain();
+                    }
+                }
+                match AlsaOut::open(&self.device, dec.fmt(), self.buffer_ms) {
+                    Ok(o) => self.out = Some(o),
+                    Err(e) => {
+                        self.emit(Event::Error(format!("{e:#}")));
+                        return self.stop(true);
+                    }
+                }
+            }
+            let o = self.out.as_ref().unwrap();
+            let info = if dec.fmt().spdif {
+                format!("{} bitstream (untouched) → {} {:?}", dec.codec().to_uppercase(), self.device, o.sample_format)
+            } else {
+                format!(
+                    "{} | {} Hz | {} bit | {} ch → {} {:?}",
+                    dec.codec().to_uppercase(),
+                    dec.fmt().rate,
+                    dec.fmt().bits,
+                    dec.fmt().channels,
+                    self.device,
+                    o.sample_format
+                )
+            };
+            self.cur = Some((idx, dec));
+            self.paused = false;
+            self.emit(Event::TrackStarted(idx, info));
+            return;
+        }
+    }
+
+    fn handle(&mut self, cmd: Cmd) {
+        if let Cmd::Output(dlna) = cmd {
+            if self.remote.is_some() {
+                self.remote_stop();
+            } else if self.cur.is_some() {
+                self.stop(true);
+            }
+            self.dlna = dlna;
+            let name = if dlna { format!("DLNA {}", crate::config::DLNA_RENDERER) } else { format!("HDMI {}", self.device) };
+            return self.emit(Event::Output(name));
+        }
+        if let Cmd::Shuffle(on) = cmd {
+            self.shuffle = on;
+            self.order.clear();
+            if self.remote.is_some() {
+                // The renderer already holds the old "next" track; queue the new choice.
+                self.remote_queue_next();
+            }
+            return;
+        }
+        if self.dlna {
+            return self.remote_handle(cmd);
+        }
+        match cmd {
+            Cmd::Output(_) | Cmd::Shuffle(_) => {}
+            Cmd::Play(i) => {
+                self.order.clear();
+                self.start(i, true)
+            }
+            Cmd::Stop => self.stop(true),
+            Cmd::Next => {
+                if let Some(i) = self.cur.as_ref().map(|c| c.0) {
+                    let i = self.following(i);
+                    self.start(i, true);
+                }
+            }
+            Cmd::Prev => {
+                if let Some(i) = self.cur.as_ref().map(|c| c.0) {
+                    let i = self.preceding(i);
+                    self.start(i, true);
+                }
+            }
+            Cmd::TogglePause => {
+                if let (Some(_), Some(o)) = (&self.cur, self.out.as_mut()) {
+                    self.paused = !self.paused;
+                    o.pause(self.paused);
+                    self.emit(Event::Paused(self.paused));
+                }
+            }
+            Cmd::Seek(secs) => {
+                if let Some((_, dec)) = self.cur.as_mut() {
+                    match dec.seek(secs) {
+                        Ok(()) => {
+                            if let Some(o) = self.out.as_mut() {
+                                o.flush();
+                            }
+                            self.emit(Event::Position(secs));
+                        }
+                        Err(e) => self.emit(Event::Error(format!("seek: {e:#}"))),
+                    }
+                }
+            }
+        }
+    }
+
+    fn run(mut self) {
+        loop {
+            if self.dlna {
+                match self.rx.recv_timeout(Duration::from_millis(500)) {
+                    Ok(cmd) => self.handle(cmd),
+                    Err(RecvTimeoutError::Timeout) => self.remote_poll(),
+                    Err(RecvTimeoutError::Disconnected) => {
+                        if let (Some(_), Some((r, _))) = (&self.remote, &self.link) {
+                            let _ = r.stop();
+                        }
+                        return;
+                    }
+                }
+                continue;
+            }
+            let active = self.cur.is_some() && !self.paused;
+            let cmd = if active {
+                match self.rx.try_recv() {
+                    Ok(c) => Some(c),
+                    Err(TryRecvError::Empty) => None,
+                    Err(TryRecvError::Disconnected) => return,
+                }
+            } else {
+                match self.rx.recv() {
+                    Ok(c) => Some(c),
+                    Err(_) => return,
+                }
+            };
+            if let Some(cmd) = cmd {
+                self.handle(cmd);
+                continue;
+            }
+            let (idx, dec) = self.cur.as_mut().unwrap();
+            let idx = *idx;
+            match dec.next() {
+                Ok(Some(chunk)) => {
+                    let out = self.out.as_mut().unwrap();
+                    let frames = chunk.data.len() / out.fmt.channels as usize;
+                    if let Err(e) = out.write(&chunk.data) {
+                        self.emit(Event::Error(format!("output: {e:#}")));
+                        self.stop(true);
+                        continue;
+                    }
+                    let out = self.out.as_ref().unwrap();
+                    let pos = chunk.pos + frames as f64 / out.fmt.rate as f64 - out.delay_secs();
+                    self.emit(Event::Position(pos.max(0.0)));
+                }
+                Ok(None) => {
+                    let next = self.following(idx);
+                    self.start(next, false)
+                }
+                Err(e) => {
+                    self.emit(Event::Error(format!("decode: {e:#}")));
+                    let next = self.following(idx);
+                    self.start(next, false);
+                }
+            }
+        }
+    }
+}

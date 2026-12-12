@@ -1,0 +1,171 @@
+//! Bitstream passthrough: compressed frames are wrapped as IEC 61937 bursts (by libavformat's
+//! spdif muxer) and delivered as 16-bit words for a non-audio HDMI stream. Nothing is decoded.
+
+use crate::decode::{open_input, Chunk, PcmFormat};
+use anyhow::{anyhow, Result};
+use ffmpeg_next as ff;
+use ff::packet::Mut as _;
+use std::ffi::{c_int, c_void, CString};
+
+const DTS_PROFILE_HD_HRA: i32 = 50;
+
+unsafe extern "C" fn sink_write(opaque: *mut c_void, buf: *const u8, len: c_int) -> c_int {
+    let sink = &mut *(opaque as *mut Vec<u8>);
+    sink.extend_from_slice(std::slice::from_raw_parts(buf, len as usize));
+    len
+}
+
+/// libavformat spdif muxer writing into memory.
+struct Mux {
+    octx: *mut ff::ffi::AVFormatContext,
+    avio: *mut ff::ffi::AVIOContext,
+    sink: *mut Vec<u8>,
+}
+
+impl Mux {
+    unsafe fn new(par: *const ff::ffi::AVCodecParameters, dts_hd: bool) -> Result<Self> {
+        let mut octx = std::ptr::null_mut();
+        let name = CString::new("spdif").unwrap();
+        if ff::ffi::avformat_alloc_output_context2(&mut octx, std::ptr::null_mut(), name.as_ptr(), std::ptr::null()) < 0 {
+            return Err(anyhow!("FFmpeg lacks the spdif muxer"));
+        }
+        let sink = Box::into_raw(Box::new(Vec::<u8>::new()));
+        let size = 65536;
+        let buffer = ff::ffi::av_malloc(size) as *mut u8;
+        let avio = ff::ffi::avio_alloc_context(buffer, size as c_int, 1, sink as *mut c_void, None, Some(sink_write), None);
+        let mux = Mux { octx, avio, sink };
+        (*octx).pb = avio;
+        (*octx).flags |= ff::ffi::AVFMT_FLAG_CUSTOM_IO;
+        let st = ff::ffi::avformat_new_stream(octx, std::ptr::null());
+        if st.is_null() || ff::ffi::avcodec_parameters_copy((*st).codecpar, par) < 0 {
+            return Err(anyhow!("spdif stream setup failed"));
+        }
+        let mut opts = std::ptr::null_mut();
+        if dts_hd {
+            let (k, v) = (CString::new("dtshd_rate").unwrap(), CString::new("768000").unwrap());
+            ff::ffi::av_dict_set(&mut opts, k.as_ptr(), v.as_ptr(), 0);
+        }
+        let r = ff::ffi::avformat_write_header(octx, &mut opts);
+        ff::ffi::av_dict_free(&mut opts);
+        if r < 0 {
+            return Err(anyhow!("spdif muxer rejected the stream"));
+        }
+        Ok(mux)
+    }
+
+    /// Wrap one compressed packet; returns whatever bursts are complete.
+    unsafe fn write(&mut self, pkt: *mut ff::ffi::AVPacket) -> Vec<u8> {
+        (*pkt).stream_index = 0;
+        (*pkt).pts = ff::ffi::AV_NOPTS_VALUE;
+        (*pkt).dts = ff::ffi::AV_NOPTS_VALUE;
+        ff::ffi::av_write_frame(self.octx, pkt);
+        ff::ffi::avio_flush(self.avio);
+        std::mem::take(&mut *self.sink)
+    }
+}
+
+impl Drop for Mux {
+    fn drop(&mut self) {
+        unsafe {
+            ff::ffi::avformat_free_context(self.octx);
+            ff::ffi::av_freep(&mut (*self.avio).buffer as *mut *mut u8 as *mut c_void);
+            ff::ffi::avio_context_free(&mut self.avio);
+            drop(Box::from_raw(self.sink));
+        }
+    }
+}
+
+pub struct Spdif {
+    ictx: ff::format::context::Input,
+    stream: usize,
+    tb: f64,
+    start: f64,
+    mux: Mux,
+    dts_hd: bool,
+    pos: f64,
+    pub fmt: PcmFormat,
+    pub codec: String,
+}
+unsafe impl Send for Spdif {}
+
+impl Spdif {
+    /// Open `path` for passthrough if its codec is one the sink accepts (names as produced by
+    /// `output::passthrough_codecs`: ac3, eac3, dts, dtshd, truehd). None means "decode instead".
+    pub fn try_open(path: &str, sink: &[String]) -> Result<Option<Self>> {
+        if sink.is_empty() {
+            return Ok(None);
+        }
+        let (ictx, stream) = open_input(path)?;
+        let st = ictx.stream(stream).unwrap();
+        let par = st.parameters();
+        let (rate, profile) = unsafe { ((*par.as_ptr()).sample_rate as u32, (*par.as_ptr()).profile) };
+        let name = par.id().name();
+        let dts_hd = name == "dts" && profile >= DTS_PROFILE_HD_HRA;
+        // (name the sink must advertise, carrier rate, carrier channels)
+        let (key, carrier, channels) = match name {
+            "ac3" => ("ac3", rate, 2),
+            "eac3" => ("eac3", rate * 4, 2),
+            "dts" if dts_hd => ("dtshd", if rate % 44100 == 0 { 176400 } else { 192000 }, 8),
+            "dts" => ("dts", rate, 2),
+            "truehd" => ("truehd", if rate % 44100 == 0 { 176400 } else { 192000 }, 8),
+            _ => return Ok(None),
+        };
+        if rate == 0 || !sink.iter().any(|c| c == key) {
+            return Ok(None);
+        }
+        let Ok(mux) = (unsafe { Mux::new(par.as_ptr(), dts_hd) }) else { return Ok(None) };
+        let tb = f64::from(st.time_base());
+        let start = if st.start_time() == ff::ffi::AV_NOPTS_VALUE { 0.0 } else { st.start_time() as f64 * tb };
+        Ok(Some(Spdif {
+            ictx,
+            stream,
+            tb,
+            start,
+            mux,
+            dts_hd,
+            pos: 0.0,
+            fmt: PcmFormat { rate: carrier, channels, bits: 16, chmap: Vec::new(), spdif: true },
+            codec: key.to_string(),
+        }))
+    }
+
+    /// Raw IEC 61937 bytes (little-endian 16-bit words) for the next complete burst(s).
+    pub fn next_bytes(&mut self) -> Result<Option<Vec<u8>>> {
+        let mut pkt = ff::Packet::empty();
+        loop {
+            match pkt.read(&mut self.ictx) {
+                Ok(()) => {}
+                Err(ff::Error::Eof) => return Ok(None),
+                Err(e) => return Err(e.into()),
+            }
+            if pkt.stream() != self.stream {
+                continue;
+            }
+            if let Some(pts) = pkt.pts() {
+                self.pos = (pts as f64 * self.tb - self.start).max(0.0);
+            }
+            let bytes = unsafe { self.mux.write(pkt.as_mut_ptr()) };
+            if !bytes.is_empty() {
+                return Ok(Some(bytes));
+            }
+        }
+    }
+
+    pub fn next(&mut self) -> Result<Option<Chunk>> {
+        let pos = self.pos;
+        Ok(self.next_bytes()?.map(|b| Chunk {
+            data: b.chunks_exact(2).map(|w| (i16::from_le_bytes([w[0], w[1]]) as i32) << 16).collect(),
+            pos,
+        }))
+    }
+
+    pub fn seek(&mut self, secs: f64) -> Result<()> {
+        let ts = ((secs + self.start) * ff::ffi::AV_TIME_BASE as f64) as i64;
+        self.ictx.seek(ts, ..ts + 1)?;
+        // A fresh muxer drops any half-assembled burst.
+        let par = self.ictx.stream(self.stream).unwrap().parameters();
+        self.mux = unsafe { Mux::new(par.as_ptr(), self.dts_hd)? };
+        self.pos = secs;
+        Ok(())
+    }
+}

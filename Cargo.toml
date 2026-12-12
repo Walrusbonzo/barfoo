@@ -1,0 +1,22 @@
+[package]
+name = "barfoo"
+version = "0.1.0"
+edition = "2021"
+description = "Bit-perfect Linux audio player"
+
+[dependencies]
+ffmpeg-next = "9.1"
+alsa = "0.12"
+rusqlite = "0.40"
+gtk4 = { version = "0.11", features = ["v4_12"] }
+walkdir = "2"
+anyhow = "1"
+libc = "0.2"
+md-5 = "0.10"
+
+[profile.release]
+opt-level = 3
+debug = 1
+
+[profile.dev]
+opt-level = 1

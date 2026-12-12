@@ -1,0 +1,117 @@
+//! Playlists persisted in SQLite (WAL, one transaction per batch).
+
+use crate::track::Track;
+use anyhow::Result;
+use rusqlite::{params, Connection};
+
+pub struct Db {
+    conn: Connection,
+}
+
+impl Db {
+    pub fn open() -> Result<Self> {
+        let conn = Connection::open(crate::config::data_dir().join("barfoo.db"))?;
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             PRAGMA synchronous=NORMAL;
+             CREATE TABLE IF NOT EXISTS playlists(id INTEGER PRIMARY KEY, name TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS tracks(
+                 id INTEGER PRIMARY KEY,
+                 playlist_id INTEGER NOT NULL REFERENCES playlists(id) ON DELETE CASCADE,
+                 path TEXT NOT NULL, title TEXT, artist TEXT, album TEXT, track_no TEXT, year TEXT,
+                 duration REAL, codec TEXT, rate INTEGER, bits INTEGER, channels INTEGER);
+             CREATE INDEX IF NOT EXISTS tracks_playlist ON tracks(playlist_id, id);",
+        )?;
+        // Added after the first schema; fails harmlessly when the column exists.
+        let _ = conn.execute("ALTER TABLE tracks ADD COLUMN subtrack INTEGER NOT NULL DEFAULT 0", []);
+        let _ = conn.execute("ALTER TABLE tracks ADD COLUMN start_s REAL NOT NULL DEFAULT 0", []);
+        let _ = conn.execute("ALTER TABLE tracks ADD COLUMN end_s REAL NOT NULL DEFAULT 0", []);
+        Ok(Db { conn })
+    }
+
+    pub fn playlists(&self) -> Result<Vec<(i64, String)>> {
+        let mut st = self.conn.prepare("SELECT id, name FROM playlists ORDER BY id")?;
+        let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn create_playlist(&self, name: &str) -> Result<i64> {
+        self.conn.execute("INSERT INTO playlists(name) VALUES(?1)", [name])?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    pub fn rename_playlist(&self, id: i64, name: &str) -> Result<()> {
+        self.conn.execute("UPDATE playlists SET name=?2 WHERE id=?1", params![id, name])?;
+        Ok(())
+    }
+
+    pub fn delete_playlist(&self, id: i64) -> Result<()> {
+        self.conn.execute("DELETE FROM tracks WHERE playlist_id=?1", [id])?;
+        self.conn.execute("DELETE FROM playlists WHERE id=?1", [id])?;
+        Ok(())
+    }
+
+    pub fn tracks(&self, playlist: i64) -> Result<Vec<Track>> {
+        let mut st = self.conn.prepare(
+            "SELECT id, path, title, artist, album, track_no, year, duration, codec, rate, bits, channels, subtrack, start_s, end_s
+             FROM tracks WHERE playlist_id=?1 ORDER BY id",
+        )?;
+        let rows = st.query_map([playlist], |r| {
+            Ok(Track {
+                id: r.get(0)?,
+                path: r.get(1)?,
+                title: r.get(2)?,
+                artist: r.get(3)?,
+                album: r.get(4)?,
+                track_no: r.get(5)?,
+                year: r.get(6)?,
+                duration: r.get(7)?,
+                codec: r.get(8)?,
+                rate: r.get(9)?,
+                bits: r.get(10)?,
+                channels: r.get(11)?,
+                subtrack: r.get(12)?,
+                start: r.get(13)?,
+                end: r.get(14)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Append tracks, filling in their ids.
+    pub fn add_tracks(&mut self, playlist: i64, tracks: &mut [Track]) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        {
+            let mut st = tx.prepare(
+                "INSERT INTO tracks(playlist_id, path, title, artist, album, track_no, year, duration, codec, rate, bits, channels, subtrack, start_s, end_s)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
+            )?;
+            for t in tracks.iter_mut() {
+                st.execute(params![
+                    playlist, t.path, t.title, t.artist, t.album, t.track_no, t.year, t.duration, t.codec, t.rate,
+                    t.bits, t.channels, t.subtrack, t.start, t.end
+                ])?;
+                t.id = tx.last_insert_rowid();
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn remove_tracks(&mut self, ids: &[i64]) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        {
+            let mut st = tx.prepare("DELETE FROM tracks WHERE id=?1")?;
+            for id in ids {
+                st.execute([id])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn clear_playlist(&self, playlist: i64) -> Result<()> {
+        self.conn.execute("DELETE FROM tracks WHERE playlist_id=?1", [playlist])?;
+        Ok(())
+    }
+}

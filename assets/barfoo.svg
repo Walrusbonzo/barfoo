@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+  <circle cx="64" cy="64" r="62" fill="#bfe3f5"/>
+  <!-- head -->
+  <ellipse cx="64" cy="56" rx="45" ry="41" fill="#8a5a3c"/>
+  <ellipse cx="64" cy="40" rx="34" ry="22" fill="#9a6947"/>
+  <!-- tusks -->
+  <path d="M44 84 Q40 108 49 125 Q58 108 57 84 Z" fill="#fff8e7" stroke="#d9cdb0" stroke-width="1.5"/>
+  <path d="M84 84 Q88 108 79 125 Q70 108 71 84 Z" fill="#fff8e7" stroke="#d9cdb0" stroke-width="1.5"/>
+  <!-- muzzle -->
+  <ellipse cx="46" cy="76" rx="22" ry="18" fill="#d2ab88"/>
+  <ellipse cx="82" cy="76" rx="22" ry="18" fill="#d2ab88"/>
+  <!-- whisker spots -->
+  <g fill="#7a5236">
+    <circle cx="34" cy="72" r="1.8"/><circle cx="42" cy="70" r="1.8"/><circle cx="50" cy="73" r="1.8"/>
+    <circle cx="36" cy="80" r="1.8"/><circle cx="45" cy="79" r="1.8"/><circle cx="53" cy="81" r="1.8"/>
+    <circle cx="94" cy="72" r="1.8"/><circle cx="86" cy="70" r="1.8"/><circle cx="78" cy="73" r="1.8"/>
+    <circle cx="92" cy="80" r="1.8"/><circle cx="83" cy="79" r="1.8"/><circle cx="75" cy="81" r="1.8"/>
+  </g>
+  <!-- nose -->
+  <ellipse cx="64" cy="63" rx="10" ry="7" fill="#3b2619"/>
+  <ellipse cx="61" cy="61" rx="3" ry="1.8" fill="#6d4a35"/>
+  <!-- eyes -->
+  <circle cx="43" cy="44" r="5.5" fill="#1c120c"/><circle cx="85" cy="44" r="5.5" fill="#1c120c"/>
+  <circle cx="44.8" cy="42.2" r="1.8" fill="#fff"/><circle cx="86.8" cy="42.2" r="1.8" fill="#fff"/>
+</svg>
