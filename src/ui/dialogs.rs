@@ -617,7 +617,7 @@ pub fn properties(ui: &Rc<Ui>) {
             let (tx, rx) = channel();
             std::thread::spawn(move || {
                 for (t, cur) in tracks.iter().zip(&current) {
-                    let r = tags::write_t(t, cur, &changes).and_then(|_| crate::decode::probe(&t.path));
+                    let r = tags::write_t(t, cur, &changes).and_then(|_| crate::decode::probe_every(&t.path));
                     let _ = tx.send((t.path.clone(), r.map_err(|e| format!("{e:#}"))));
                 }
             });

@@ -21,6 +21,7 @@ mod artview;
 mod changes;
 mod search;
 mod dialogs;
+mod isoload;
 mod lookup;
 mod problems;
 
@@ -422,7 +423,7 @@ impl Ui {
                     continue;
                 }
                 let Some(p) = queue.lock().unwrap().pop() else { return };
-                let fresh = crate::decode::probe(&p).unwrap_or_default();
+                let fresh = crate::decode::probe_every(&p).unwrap_or_default();
                 if tx.send((p, fresh)).is_err() {
                     return;
                 }
@@ -830,6 +831,7 @@ impl Ui {
         add.append(Some("Clear playlist"), Some("app.clear"));
         menu.append_section(None, &add);
         let logs = gio::Menu::new();
+        logs.append(Some("ISO Track Loading…"), Some("app.iso-loading"));
         logs.append(Some("Decode problem log…"), Some("app.decode-log"));
         menu.append_section(None, &logs);
         let pop = gtk::PopoverMenu::from_model_full(&menu, gtk::PopoverMenuFlags::NESTED);
@@ -1730,6 +1732,8 @@ fn build(app: &gtk::Application) {
     // menu too; rows, tabs and list space claim theirs first.
     let panel_click = gtk::GestureClick::builder().button(gdk::BUTTON_SECONDARY).build();
     notebook.add_controller(panel_click.clone());
+    // The toolbar and status bar give the same menu (anywhere but a track).
+    let bar_clicks: Vec<gtk::GestureClick> = (0..2).map(|_| gtk::GestureClick::builder().button(gdk::BUTTON_SECONDARY).build()).collect();
     // Breathing room between the playback bar and the tabs.
     notebook.set_margin_top(8);
     notebook.set_vexpand(true);
@@ -1757,6 +1761,8 @@ fn build(app: &gtk::Application) {
     root.append(&notebook);
     root.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
     root.append(&status_row);
+    toolbar.add_controller(bar_clicks[0].clone());
+    status_row.add_controller(bar_clicks[1].clone());
     win.set_child(Some(&root));
 
     let (scan_tx, scan_rx) = channel();
@@ -1803,6 +1809,16 @@ fn build(app: &gtk::Application) {
         ),
     });
 
+    for g in &bar_clicks {
+        let weak = Rc::downgrade(&ui);
+        g.connect_pressed(move |g, _, x, y| {
+            let (Some(ui), Some(w)) = (weak.upgrade(), g.widget()) else { return };
+            let Some(i) = ui.current_tab() else { return };
+            let id = ui.tabs.borrow()[i].id;
+            g.set_state(gtk::EventSequenceState::Claimed);
+            ui.playlist_menu(id, &w, x, y);
+        });
+    }
     {
         let weak = Rc::downgrade(&ui);
         panel_click.connect_pressed(move |g, _, x, y| {
@@ -1903,6 +1919,7 @@ fn build(app: &gtk::Application) {
     action("format-fields", &[], Box::new(|ui| actions::format_from_fields(ui)));
     action("fill-values", &[], Box::new(|ui| actions::fill_values(ui)));
     action("decode-log", &[], Box::new(|ui| problems::open(ui)));
+    action("iso-loading", &[], Box::new(|ui| isoload::open(ui)));
     action("mb-lookup", &[], Box::new(|ui| lookup::open(ui)));
     action("optimize", &[], Box::new(|ui| actions::optimize(ui, false)));
     action("minimize", &[], Box::new(|ui| actions::optimize(ui, true)));

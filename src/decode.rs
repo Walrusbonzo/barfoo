@@ -936,7 +936,15 @@ impl Stream {
     }
 }
 
-/// Read metadata and stream parameters without decoding.
+/// Read a file again for entries already in a playlist: a disc image lists every version of
+/// its music, not only those ISO Track Loading would add, so each entry finds its own.
+#[cfg(feature = "gui")]
+pub fn probe_every(path: &str) -> Result<Vec<Track>> {
+    crate::isoformat::every(|| probe(path))
+}
+
+/// Read metadata and stream parameters without decoding. A disc image lists the versions
+/// ISO Track Loading picks: this is for adding to a playlist (see `probe_every`).
 pub fn probe(path: &str) -> Result<Vec<Track>> {
     if path.to_ascii_lowercase().ends_with(".cue") {
         return crate::cue::tracks(path);
@@ -1019,9 +1027,21 @@ pub fn probe_disc(path: &str) -> Result<Vec<Track>> {
     }
 }
 
-/// A Blu-ray disc's songs: each chapter of each playlist worth listing, once per audio
-/// stream (the lossless ones, when there are any: a TrueHD or DTS-HD stream's lossy twin, or
-/// a Dolby Digital copy, is left out).
+/// A Blu-ray stream's rate, channels, bits and whether it has an LFE channel, from its first
+/// decoded frame at the song `subtrack` names. Quiet: a failure here only means the details
+/// stay unknown.
+fn stream_details(path: &str, subtrack: u32) -> Option<(u32, u16, u8, Option<bool>)> {
+    let mut d = Decoder::open_plain(path, subtrack, None).ok()?;
+    let f = &d.fmt;
+    let out = (f.rate > 0).then(|| (f.rate, f.channels, f.bits, Some(f.chmap.contains(&3))));
+    // What it met getting there isn't a problem with playback.
+    d.diag = Diag::default();
+    out
+}
+
+/// A Blu-ray disc's songs: each chapter of each playlist worth listing, in the audio streams
+/// ISO Track Loading picks (from the lossless ones, when there are any: a TrueHD or DTS-HD
+/// stream's lossy twin, or a Dolby Digital copy, is left out).
 fn probe_bluray(path: &str) -> Result<Vec<Track>> {
     let disc = crate::bluray::open_disc(path)?;
     let name = if !disc.name.is_empty() {
@@ -1033,13 +1053,25 @@ fn probe_bluray(path: &str) -> Result<Vec<Track>> {
     } else {
         std::path::Path::new(path).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
     };
-    let mut out = Vec::new();
+    struct Version {
+        si: usize,
+        codec: String,
+        rate: u32,
+        bits: u8,
+        channels: u16,
+        kbps: u32,
+        format: crate::isoformat::Format,
+    }
+    // Each playlist worth listing, with its songs and the versions of them in its streams.
+    let mut programmes: Vec<(&crate::bluray::Title, Vec<(f64, f64)>, Vec<Version>)> = Vec::new();
     for title in &disc.titles {
         let mut opts = ff::Dictionary::new();
         opts.set("playlist", &title.playlist.to_string());
         let Ok(ictx) = ff::format::input_with_dictionary(&crate::bluray::url(path), opts) else { continue };
         let lossless = title.audio.iter().any(|a| a.lossless());
-        let songs = title.songs();
+        // The playlist's audio streams (the lossless ones, when there are any) as versions,
+        // with what FFmpeg says about each.
+        let mut versions = Vec::new();
         for (si, a) in title.audio.iter().enumerate() {
             if si > 39 || (lossless && !a.lossless()) {
                 continue;
@@ -1053,37 +1085,99 @@ fn probe_bluray(path: &str) -> Result<Vec<Track>> {
                 continue;
             };
             let par = st.parameters();
-            let (rate, channels, bits, bit_rate) = unsafe {
+            let (rate, channels, bits, bit_rate, lfe) = unsafe {
                 let p = par.as_ptr();
                 let raw = if (*p).bits_per_raw_sample > 0 { (*p).bits_per_raw_sample } else { (*p).bits_per_coded_sample };
-                ((*p).sample_rate as u32, (*p).ch_layout.nb_channels as u16, raw.clamp(0, 32) as u8, (*p).bit_rate)
+                let layout = &(*p).ch_layout;
+                // An LFE channel, where the layout says which channel is which.
+                let lfe = if layout.order == ff::ffi::AVChannelOrder::AV_CHANNEL_ORDER_UNSPEC {
+                    None
+                } else {
+                    Some(ff::ffi::av_channel_layout_index_from_channel(layout, ff::ffi::AVChannel::AV_CHAN_LOW_FREQUENCY) >= 0)
+                };
+                ((*p).sample_rate as u32, (*p).ch_layout.nb_channels as u16, raw.clamp(0, 32) as u8, (*p).bit_rate, lfe)
             };
-            let codec = match a.coding {
-                0x80 => "pcm".to_string(),
-                0x83 => "truehd".to_string(),
-                0x85 => "dts-hd hra".to_string(),
-                0x86 => "dts-hd ma".to_string(),
-                _ => par.id().name().to_string(),
+            // FFmpeg's quick look at the start of the playlist told nothing (some discs give
+            // it no readable data there): decode a frame at the first song, as playback does.
+            let (rate, channels, bits, lfe) = if rate == 0 {
+                stream_details(path, crate::bluray::subtrack(title.playlist, si, 1)).unwrap_or((rate, channels, bits, lfe))
+            } else {
+                (rate, channels, bits, lfe)
             };
+            let (codec, name) = match a.coding {
+                0x80 => ("pcm".to_string(), "PCM"),
+                0x81 => (par.id().name().to_string(), "AC-3"),
+                0x82 => (par.id().name().to_string(), "DTS"),
+                0x83 => ("truehd".to_string(), "TrueHD"),
+                0x84 => (par.id().name().to_string(), "E-AC-3"),
+                0x85 => ("dts-hd hra".to_string(), "DTS-HD HRA"),
+                0x86 => ("dts-hd ma".to_string(), "DTS-HD MA"),
+                _ => (par.id().name().to_string(), ""),
+            };
+            let name = if name.is_empty() { codec.to_uppercase() } else { name.to_string() };
+            let (main, lfe) = match lfe {
+                Some(l) => (channels.saturating_sub(l as u16).min(255) as u8, l as u8),
+                None => crate::isoformat::Format::layout_of(channels),
+            };
+            let lossy = !a.lossless();
             // Lossless streams report no rate: their uncompressed rate stands in.
             let kbps = if bit_rate > 0 { (bit_rate / 1000) as u32 } else { rate * bits.max(16) as u32 * channels as u32 / 1000 };
-            for (ci, (_, len)) in songs.iter().enumerate() {
-                out.push(Track {
-                    subtrack: crate::bluray::subtrack(title.playlist, si, ci + 1),
-                    path: path.to_string(),
-                    title: format!("Track {}", ci + 1),
-                    album: name.clone(),
-                    track_no: (ci + 1).to_string(),
-                    duration: *len,
-                    codec: codec.clone(),
-                    rate,
-                    bits,
-                    channels,
-                    bitrate: kbps,
-                    size: (kbps as f64 * 125.0 * len) as u64,
-                    ..Default::default()
-                });
-            }
+            let format = crate::isoformat::Format { codec: name, bits: if lossy { 0 } else { bits }, rate, main, lfe };
+            versions.push(Version { si, codec, rate, bits, channels, kbps, format });
+        }
+        programmes.push((title, title.songs(), versions));
+    }
+    // One choice for the whole disc: the best-ranked multichannel version and, when wanted
+    // (or when there is no multichannel one), the best-ranked stereo version, each from one
+    // playlist. A disc may keep each mix in a playlist of its own (a 5.1 and a 7.1 one, a
+    // separate stereo mix), and the same format in more than one; of those, the longest.
+    // Only main playlists count, at least half as long as the disc's longest with that
+    // kind of version: a short bonus (a two-song Atmos extra, a video's soundtrack) can't
+    // displace the album, and bonus playlists aren't added.
+    // Playlists listed but none could be opened: copy protection, most likely (a ripped disc
+    // that was never decrypted keeps its AACS folder and key file).
+    if programmes.is_empty() && !disc.titles.is_empty() && crate::bluray::read_files(path, &["AACS/Unit_Key_RO.inf".to_string()]).is_ok() {
+        bail!("the disc is encrypted (AACS copy protection), which barfoo can't decrypt");
+    }
+    let total = |songs: &[(f64, f64)]| songs.iter().map(|s| s.1).sum::<f64>();
+    let mut all: Vec<(usize, usize)> = programmes.iter().enumerate().flat_map(|(p, (_, _, vs))| (0..vs.len()).map(move |v| (p, v))).collect();
+    // Longest playlists first, so a tie goes to the longest.
+    all.sort_by(|a, b| total(&programmes[b.0].1).total_cmp(&total(&programmes[a.0].1)).then(a.cmp(b)));
+    let formats: Vec<crate::isoformat::Format> = all.iter().map(|&(p, v)| programmes[p].2[v].format.clone()).collect();
+    crate::isoformat::note(&formats);
+    let chosen: Vec<(usize, usize)> = if crate::isoformat::listing_every() {
+        all.clone()
+    } else {
+        let pick = |multi: bool| {
+            let longest = all.iter().filter(|&&(p, v)| programmes[p].2[v].format.multichannel() == multi).map(|&(p, _)| total(&programmes[p].1)).fold(0.0, f64::max);
+            let main: Vec<usize> = (0..all.len()).filter(|&k| total(&programmes[all[k].0].1) >= longest * 0.5).collect();
+            let fs: Vec<crate::isoformat::Format> = main.iter().map(|&k| formats[k].clone()).collect();
+            crate::isoformat::best(&fs, multi).map(|i| all[main[i]])
+        };
+        let multi = pick(true);
+        let stereo = if crate::isoformat::wants_stereo(multi.is_some()) { pick(false) } else { None };
+        multi.into_iter().chain(stereo).collect()
+    };
+    let mut out = Vec::new();
+    for (p, vi) in chosen {
+        let (title, songs, versions) = &programmes[p];
+        let v = &versions[vi];
+        for (ci, (_, len)) in songs.iter().enumerate() {
+            out.push(Track {
+                subtrack: crate::bluray::subtrack(title.playlist, v.si, ci + 1),
+                path: path.to_string(),
+                title: format!("Track {}", ci + 1),
+                album: name.clone(),
+                track_no: (ci + 1).to_string(),
+                duration: *len,
+                codec: v.codec.clone(),
+                rate: v.rate,
+                bits: v.bits,
+                channels: v.channels,
+                bitrate: v.kbps,
+                size: (v.kbps as f64 * 125.0 * len) as u64,
+                ..Default::default()
+            });
         }
     }
     if out.is_empty() {
@@ -1094,12 +1188,26 @@ fn probe_bluray(path: &str) -> Result<Vec<Track>> {
 
 fn probe_sacd(path: &str) -> Result<Vec<Track>> {
     let disc = sacd::open_disc(path)?;
-    let multi = disc.multi.as_ref().filter(|_| crate::config::PREFER_MULTICHANNEL || disc.stereo.is_none());
-    let (area, base) = match multi {
-        Some(a) => (a, 1000),
-        None => (disc.stereo.as_ref().unwrap(), 0),
-    };
-    Ok(area
+    // The areas as versions of the album, listed by ISO Track Loading's choices.
+    let areas: Vec<(&sacd::Area, u32)> = [(disc.multi.as_ref(), 1000), (disc.stereo.as_ref(), 0)].into_iter().filter_map(|(a, b)| a.map(|a| (a, b))).collect();
+    let formats: Vec<crate::isoformat::Format> = areas.iter().map(|(a, _)| sacd_format(a)).collect();
+    crate::isoformat::note(&formats);
+    let mut out = Vec::new();
+    for i in crate::isoformat::choose(&formats) {
+        let (area, base) = areas[i];
+        out.extend(sacd_tracks(path, &disc, area, base));
+    }
+    Ok(out)
+}
+
+/// An SACD area's format: DST (compressed) or DSD, 1 bit, its DSD rate, its layout.
+fn sacd_format(area: &sacd::Area) -> crate::isoformat::Format {
+    let (main, lfe) = crate::isoformat::Format::layout_of(area.channels);
+    crate::isoformat::Format { codec: if area.dst { "DST" } else { "DSD" }.to_string(), bits: 1, rate: area.dsd_rate, main, lfe }
+}
+
+fn sacd_tracks(path: &str, disc: &sacd::Disc, area: &sacd::Area, base: u32) -> Vec<Track> {
+    area
         .tracks
         .iter()
         .enumerate()
@@ -1123,12 +1231,48 @@ fn probe_sacd(path: &str) -> Result<Vec<Track>> {
             channels: area.channels,
             ..Default::default()
         })
-        .collect())
+        .collect()
 }
 
 fn probe_dvda(path: &str) -> Result<Vec<Track>> {
     let titles = dvda::open_disc(path)?;
-    let chosen = dvda::select(&titles, crate::config::PREFER_MULTICHANNEL);
+    // One choice for the whole disc: the best-ranked multichannel format and, when wanted (or
+    // when there is no multichannel title), the best-ranked stereo one, among the main titles
+    // (at least half as long as the longest of that kind, so a one-song bonus can't win and
+    // isn't added). Every main title in a chosen format is listed: an album may be split
+    // across titles.
+    let formats: Vec<crate::isoformat::Format> = titles.iter().map(|t| t.format()).collect();
+    crate::isoformat::note(&formats);
+    let chosen: Vec<&dvda::Title> = if crate::isoformat::listing_every() {
+        titles.iter().collect()
+    } else {
+        let pick = |multi: bool| -> Vec<usize> {
+            let longest = titles.iter().zip(&formats).filter(|(_, f)| f.multichannel() == multi).map(|(t, _)| t.duration()).fold(0.0, f64::max);
+            let main: Vec<usize> = (0..titles.len()).filter(|&i| formats[i].multichannel() == multi && titles[i].duration() >= longest * 0.5).collect();
+            let fs: Vec<crate::isoformat::Format> = main.iter().map(|&i| formats[i].clone()).collect();
+            let Some(b) = crate::isoformat::best(&fs, multi) else { return Vec::new() };
+            // The format's main titles, but a title whose songs are as long as one already
+            // taken is the same music stored twice.
+            let lengths = |t: &dvda::Title| t.tracks.iter().map(|x| x.pts_len as f64 / 90000.0).collect::<Vec<f64>>();
+            let mut out: Vec<usize> = Vec::new();
+            for i in main.into_iter().filter(|&i| formats[i] == fs[b]) {
+                let mine = lengths(&titles[i]);
+                let copy = out.iter().any(|&k| {
+                    let theirs = lengths(&titles[k]);
+                    theirs.len() == mine.len() && theirs.iter().zip(&mine).all(|(a, b)| (a - b).abs() < 1.0)
+                });
+                if !copy {
+                    out.push(i);
+                }
+            }
+            out
+        };
+        let multi = pick(true);
+        let stereo = if crate::isoformat::wants_stereo(!multi.is_empty()) { pick(false) } else { Vec::new() };
+        let mut keep: Vec<usize> = multi.into_iter().chain(stereo).collect();
+        keep.sort();
+        keep.into_iter().map(|i| &titles[i]).collect()
+    };
     let album = std::path::Path::new(path).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     let many = chosen.len() > 1;
     let mut out = Vec::new();
@@ -1215,6 +1359,27 @@ mod problem_cases {
                 println!("     REPORTED [{}] {}", p.source.rsplit(" · ").next().unwrap_or(""), p.what);
             }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod bd_titles {
+    /// Each playlist barfoo lists on a Blu-ray, with its length, songs and audio streams:
+    /// BARFOO_DISC=<iso or index.bdmv> cargo test bd_titles -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn show() {
+        super::init();
+        let path = std::env::var("BARFOO_DISC").unwrap();
+        for t in crate::bluray::open_disc(&path).unwrap().titles {
+            let codings: Vec<String> = t.audio.iter().map(|a| format!("{:#x}", a.coding)).collect();
+            let clips: Vec<&str> = t.clips.iter().map(|c| c.id.as_str()).collect();
+            println!("playlist {:05}: {:.1}s, {} songs, clips {:?}, audio {:?}", t.playlist, t.duration, t.songs().len(), clips, codings);
+        }
+        for tr in crate::isoformat::every(|| super::probe_disc(&path)).unwrap().iter().filter(|t| t.track_no == "1") {
+            let (pl, si, _) = crate::bluray::locate(tr.subtrack);
+            println!("  version: playlist {pl:05} stream {si}: {} {}bit {}Hz {}ch", tr.codec, tr.bits, tr.rate, tr.channels);
         }
     }
 }

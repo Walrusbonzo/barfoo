@@ -141,7 +141,7 @@ fn batch_noted(ui: &Rc<Ui>, title: &str, tracks: Vec<Track>, work: impl Fn(usize
                 let mut lines: Vec<String> = note.iter().flat_map(|n| n.lines().map(str::to_string)).collect();
                 lines.extend(changes::describe(&before, &after));
                 let art = before.folder_picture_changed(&after).then(|| crate::art::folder_of(&t.path));
-                (lines, art, crate::decode::probe(&t.path).unwrap_or_default())
+                (lines, art, crate::decode::probe_every(&t.path).unwrap_or_default())
             });
             let _ = tx.send((i, r.map_err(|e| format!("{e:#}"))));
         }
@@ -805,7 +805,7 @@ pub fn reload_info(ui: &Rc<Ui>) {
     let mut seen = HashSet::new();
     let list: Vec<Track> = all.into_iter().filter(|t| seen.insert(t.path.clone())).collect();
     batch_noted(ui, "Reloading info", list, move |_, t| {
-        let fresh = crate::decode::probe(&t.path)?;
+        let fresh = crate::decode::probe_every(&t.path)?;
         let mut lines = Vec::new();
         for old in entries.get(&t.path).into_iter().flatten() {
             let Some(new) = fresh.iter().find(|n| n.subtrack == old.subtrack) else { continue };

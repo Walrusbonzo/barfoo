@@ -35,10 +35,6 @@ pub const DSD_PCM_RATE: u32 = 176400;
 /// 0.0 never clips; 6.0 matches PCM loudness but can clip hot discs.
 pub const DSD_GAIN_DB: f64 = 0.0;
 
-/// When a disc (SACD or DVD-Audio) carries both a multichannel and a stereo version of the
-/// same programme, add the multichannel tracks rather than the stereo ones.
-pub const PREFER_MULTICHANNEL: bool = true;
-
 /// ALSA device for the System output: PipeWire's ALSA plugin, which hands the stream to
 /// PipeWire to convert for whatever the desktop's sink is.
 pub const PIPEWIRE_DEVICE: &str = "pipewire";

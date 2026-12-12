@@ -456,7 +456,7 @@ fn meta_name(field: &str) -> String {
 /// track's tags start before anything is edited.
 fn disc_fields(t: &Track) -> Fields {
     let mut f = Fields::new();
-    let Ok(tracks) = crate::decode::probe_disc(&t.path) else { return f };
+    let Ok(tracks) = crate::isoformat::every(|| crate::decode::probe_disc(&t.path)) else { return f };
     // Tracks in this track's part of the disc (SACD area, DVD-Audio title, Blu-ray stream).
     let total = tracks.iter().filter(|d| d.subtrack / 100 == t.subtrack / 100).count();
     let Some(d) = tracks.iter().find(|d| d.subtrack == t.subtrack) else { return f };

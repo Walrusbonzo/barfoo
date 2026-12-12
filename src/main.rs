@@ -12,6 +12,7 @@ mod dst;
 mod dvda;
 mod engine;
 mod errlog;
+mod isoformat;
 mod metabase;
 mod mp3fix;
 #[cfg(feature = "gui")]
@@ -44,6 +45,7 @@ fn usage() {
          barfoo verify <paths...>    decode FLAC files and compare with their embedded MD5\n\
          barfoo decode <paths...>    decode fully and print the PCM format and MD5\n\
          barfoo probe <file>         show stream info and tags\n\
+         barfoo isoformats           find the formats of every disc image in the playlists\n\
          barfoo devices              list HDMI outputs\n\
          barfoo renderer             find the DLNA renderer and show its state\n\
          (set BARFOO_OUTPUT=dlna to play through the DLNA renderer instead of HDMI)"
@@ -52,6 +54,7 @@ fn usage() {
 
 fn main() {
     decode::init();
+    isoformat::load();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let paths = || args[1..].iter().map(PathBuf::from).collect::<Vec<_>>();
     match args.first().map(String::as_str) {
@@ -172,6 +175,21 @@ fn main() {
         }
         Some("play") => play(paths()),
         Some("verify") => verify(paths()),
+        // Every version of every disc image in the playlists, so ISO Track Loading can offer
+        // their formats; prints how many disc versions come in each.
+        Some("isoformats") => {
+            let paths = isoformat::library_discs();
+            eprintln!("{} disc images", paths.len());
+            let (done, failed) = isoformat::scan(&paths, &|n| {
+                if n % 250 == 0 {
+                    eprintln!("  {n} read");
+                }
+            });
+            eprintln!("{done} read, {failed} could not be read");
+            for (label, n) in isoformat::counts() {
+                println!("{n:>6}  {label}");
+            }
+        }
         Some("probe") if args.len() > 1 => match decode::probe(&args[1]) {
             Ok(t) => println!("{t:#?}"),
             Err(e) => eprintln!("{e:#}"),

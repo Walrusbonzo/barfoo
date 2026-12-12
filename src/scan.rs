@@ -106,7 +106,18 @@ pub fn spawn<T: Copy + Send + 'static>(paths: Vec<PathBuf>, tag: T, tx: Sender<(
                     if i >= n {
                         return;
                     }
-                    let tracks = crate::decode::probe(&files[i]).unwrap_or_default();
+                    let tracks = match crate::decode::probe(&files[i]) {
+                        Ok(t) => t,
+                        Err(e) => {
+                            // A disc image that can't be read (copy protection, damage) is
+                            // reported rather than left out without a word.
+                            let f = &files[i];
+                            if f.to_ascii_lowercase().ends_with(".iso") || crate::bluray::is_folder_disc(f) {
+                                crate::errlog::report(f, &format!("not added: {e:#}"));
+                            }
+                            Vec::new()
+                        }
+                    };
                     results.lock().unwrap().insert(i, tracks);
                     p.read.fetch_add(1, Ordering::Relaxed);
                 });

@@ -304,26 +304,19 @@ pub fn open_disc(path: &str) -> Result<Vec<Title>> {
     Ok(titles)
 }
 
-/// Drop alternate mixes of the same programme (same title set, track count and length),
-/// keeping the one with more channels when `multichannel`, fewer otherwise.
-pub fn select(titles: &[Title], multichannel: bool) -> Vec<&Title> {
-    let mut keep: Vec<&Title> = Vec::new();
-    for t in titles {
-        let twin = keep.iter().position(|k| {
-            k.titleset == t.titleset
-                && k.tracks.len() == t.tracks.len()
-                && (k.duration() - t.duration()).abs() < k.duration() * 0.01 + 1.0
-        });
-        match twin {
-            Some(i) => {
-                if (t.channels() > keep[i].channels()) == multichannel && t.channels() != keep[i].channels() {
-                    keep[i] = t;
-                }
-            }
-            None => keep.push(t),
+impl Title {
+    /// The title's format, for ISO Track Loading.
+    pub fn format(&self) -> crate::isoformat::Format {
+        let order = channel_order(self.assignment);
+        let lfe = order.iter().filter(|c| **c == 3).count() as u8;
+        crate::isoformat::Format {
+            codec: if self.mlp { "MLP" } else { "PCM" }.to_string(),
+            bits: self.bits,
+            rate: self.rate,
+            main: order.len() as u8 - lfe,
+            lfe,
         }
     }
-    keep
 }
 
 /// Offset in a packet's payload of the first MLP access unit that starts there.
