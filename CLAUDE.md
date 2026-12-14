@@ -9,8 +9,7 @@ FFmpeg shared libraries (`libavcodec`, `libavformat`, `libavutil`, `libswresampl
 - Decoding is done by the distro's FFmpeg. A minor FFmpeg update is picked up without a
   rebuild. A major version change (new `.so` number) needs one.
 - The binary is not portable to systems without a compatible FFmpeg.
-- Don't make FFmpeg static or add heavy crates without asking: the user objects to binary
-  growth. External tools (curl, ffmpeg, metaflac, flac, wavpack, lame) are run as subprocesses.
+- Don't make FFmpeg static or add heavy crates without asking: keep the binary small. External tools (curl, ffmpeg, metaflac, flac, wavpack, lame) are run as subprocesses.
 
 ## What FFmpeg decodes vs what barfoo does itself
 
@@ -39,13 +38,22 @@ codecs (lossy formats, DSD) are converted.
 Adding folders only picks up the extensions in `AUDIO_EXTS` ([src/config.rs](src/config.rs)),
 a narrower set than FFmpeg can decode.
 
+## Configuration
+
+No personal paths or device names in the code. Machine-specific settings (library folders,
+ALSA device, DLNA renderer) are edited in the Settings window ([src/ui/settings.rs](src/ui/settings.rs),
+right-click > Configuration) and stored in `~/.config/barfoo/config` by
+[src/config.rs](src/config.rs); `BARFOO_LIBRARY`, `BARFOO_DEVICE` and `BARFOO_RENDERER`
+override them. Option windows go in the Configuration submenu. Everything else stays fixed in
+code.
+
 ## Machines barfoo has to run on
 
 One binary per architecture, no `target-cpu=native`: CPU-specific code is chosen at run time.
 
-- Ryzen 7 7800X3D (Zen 4, has AVX-512): the development machine.
-- A Zen 2 Epyc: AVX2, no AVX-512.
-- An ARM tablet running Fedora for ARM (aarch64): none of the x86 code paths apply.
+- x86-64 with AVX-512 (Zen 4): the development machine.
+- x86-64 with AVX2 but no AVX-512 (Zen 2).
+- aarch64 Linux: none of the x86 code paths apply.
 
 Any x86-only fast path needs a portable path beside it that stays correct and reasonably fast.
 
@@ -56,10 +64,21 @@ Any x86-only fast path needs a portable path beside it that stays correct and re
 - `barfoo dstbench <sacd.iso> [frames] [stereo|multi]` times the decoder on frames held in
   memory and prints an MD5 of the output. The MD5 must not change when the decoder does.
 - `cargo test dst::` checks that every build decodes the same bits, against fixed checksums.
-- Measured on the 7800X3D, stereo / 5.1, as multiples of real time: AVX2 about 41 / 15 to 17,
+- Measured on a Zen 4 desktop, stereo / 5.1, as multiples of real time: AVX2 about 41 / 15 to 17,
   portable about 27 / 9 to 11. The table-lookup decoder this replaced did 24 / 7 to 9.
 - Tried and dropped: an AVX-512 (VNNI) build of the sums was slower than AVX2 on Zen 4.
 - The loop is limited by instructions per bit and by the arithmetic decoder's serial chain.
   Calls or panics inside the loop push its state onto the stack and cost a lot.
 - Not checked on ARM: the portable path is plain Rust and has only been compiled and run
   on x86.
+
+## Phone output (companion app)
+
+`Out::Phone` plays on the phone whose app chose it (`client` id). The engine plays nothing
+itself: it publishes each track on the httpd server (`Server::publish_phone`) and names it in
+`/api/state` under `stream`; the app's `PhonePlayback` foreground service polls that, plays it
+with Android's MediaPlayer and posts `/api/phone/report` (position, paused, ended, error).
+Quality High sends the original file when Android plays it and it is at most 16-bit stereo,
+otherwise FLAC 16-bit stereo at 44.1/48 kHz; Low is LAME V4. Encoding is `convert::stream`
+(the converter's pipeline into `lame`/`flac` on stdout). Encoded streams have no length, so a
+seek is a new stream with `?start=`. Test on the emulator: the host is `10.0.2.2`.

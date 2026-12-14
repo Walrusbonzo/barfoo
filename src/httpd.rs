@@ -24,8 +24,8 @@ fn native_mime(track: &Track) -> Option<&'static str> {
     let ext = track.path.rsplit('.').next()?.to_ascii_lowercase();
     let codec = track.codec.as_str();
     let (ch, rate, bits) = (track.channels, track.rate, track.bits);
-    // Limits below are what the Sony TA-AN1000 was heard to play correctly (tested 2026-12-12);
-    // anything outside them is decoded and sent as WAV, which it plays up to 7.1 and 192 kHz.
+    // Limits below are what the renderer barfoo was tested with played correctly; anything
+    // outside them is decoded and sent as WAV, which it played up to 7.1 and 192 kHz.
     Some(match (ext.as_str(), codec) {
         // 7.1 and 32-bit FLAC are accepted but silent.
         ("flac", "flac") if ch <= 6 && bits <= 24 && rate <= 192_000 => "audio/flac",
@@ -68,6 +68,71 @@ enum Delivery {
     Dsf { last: u32 },
     /// Decoded and streamed as WAV.
     Wav,
+    /// Encoded as it is sent, for the companion app's phone output. The URL may ask for a
+    /// start point (`?start=<seconds>`), since a stream made on the fly can't be seeked in.
+    Encoded(crate::convert::StreamKind),
+}
+
+/// How good the phone output's audio is, as the companion app asked.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Quality {
+    /// Everything as LAME VBR V4 MP3.
+    Low,
+    /// The original file when the phone plays it and it is no more than 16-bit stereo;
+    /// otherwise FLAC, 16-bit stereo.
+    High,
+}
+
+impl Quality {
+    pub fn key(self) -> &'static str {
+        match self {
+            Quality::Low => "low",
+            Quality::High => "high",
+        }
+    }
+
+    pub fn from_key(k: &str) -> Option<Quality> {
+        match k {
+            "low" => Some(Quality::Low),
+            "high" => Some(Quality::High),
+            _ => None,
+        }
+    }
+}
+
+/// A track published for the phone.
+pub struct PhoneItem {
+    /// Path part of the URL, with `?start=` for an encoded stream starting part-way in.
+    pub path: String,
+    /// The phone can seek within it itself (the original file, served with byte ranges).
+    pub seekable: bool,
+    /// How the track reaches the phone, for the status line.
+    pub how: String,
+}
+
+/// MIME type when Android's own player can take the file as it is and it holds nothing better
+/// than 16-bit stereo (the High quality setting sends anything better as 16-bit FLAC).
+fn phone_mime(track: &Track) -> Option<&'static str> {
+    if track.subtrack != 0 || track.end > track.start || track.channels > 2 || track.path.to_lowercase().ends_with(".cue") {
+        return None;
+    }
+    let ext = track.path.rsplit('.').next()?.to_ascii_lowercase();
+    Some(match (ext.as_str(), track.codec.as_str()) {
+        ("flac", "flac") if track.bits <= 16 && track.rate <= 48000 => "audio/flac",
+        ("wav", "pcm_s16le") if track.rate <= 48000 => "audio/wav",
+        ("mp3", "mp3") => "audio/mpeg",
+        ("m4a" | "mp4" | "aac", "aac") => "audio/mp4",
+        ("ogg" | "oga", "vorbis") => "audio/ogg",
+        _ => return None,
+    })
+}
+
+/// A DTS-CD rip: looks like 16-bit stereo PCM, but sent as it is plays as noise.
+fn disguised_dts(track: &Track) -> bool {
+    track.bits == 16
+        && track.channels == 2
+        && matches!(track.rate, 44100 | 48000)
+        && Decoder::open(&track.path, 0).is_ok_and(|d| d.codec == "dts" && track.codec != "dts")
 }
 
 /// Published tracks, with whether each is sent as its original file.
@@ -108,12 +173,7 @@ impl Server {
         let mut delivery = native_mime(track).map(Delivery::Original).unwrap_or(Delivery::Wav);
         let ext = track.path.rsplit('.').next().unwrap_or("bin").to_ascii_lowercase();
         // A DTS-CD rip looks like ordinary 16-bit stereo PCM; sent as-is it plays as noise.
-        if matches!(delivery, Delivery::Original(_))
-            && track.bits == 16
-            && track.channels == 2
-            && matches!(track.rate, 44100 | 48000)
-            && Decoder::open(&track.path, 0).is_ok_and(|d| d.codec == "dts" && track.codec != "dts")
-        {
+        if matches!(delivery, Delivery::Original(_)) && disguised_dts(track) {
             delivery = Delivery::Wav;
         }
         // 3.0, 4.0 and 5.0 DSD64 play on the renderer only when presented as 5.1.
@@ -141,6 +201,7 @@ impl Server {
             Delivery::Dsd51 => (format!("/t/{id}.dsf"), "audio/dsd", "native DSD, padded to 5.1"),
             Delivery::Dsf { .. } => (format!("/t/{id}.dsf"), "audio/dsd", "native DSD"),
             Delivery::Wav => (format!("/t/{id}.wav"), "audio/wav", "decoded to WAV"),
+            Delivery::Encoded(kind) => (format!("/t/{id}.{}", kind.ext()), kind.mime(), "encoded"),
         };
         let how = match delivery {
             Delivery::Wav => match wav_format(track) {
@@ -163,6 +224,35 @@ impl Server {
         };
         let spans = matches!(delivery, Delivery::Dsf { last } if last > track.subtrack);
         Published { path, mime, features: DLNA_FEATURES, how, spans }
+    }
+}
+
+impl Server {
+    /// Make a track fetchable by the companion app, starting `start` seconds in.
+    pub fn publish_phone(&self, track: &Arc<Track>, quality: Quality, start: f64) -> PhoneItem {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let original = match quality {
+            Quality::High => phone_mime(track).filter(|_| !disguised_dts(track)),
+            Quality::Low => None,
+        };
+        let delivery = match (original, quality) {
+            (Some(mime), _) => Delivery::Original(mime),
+            (None, Quality::High) => Delivery::Encoded(crate::convert::StreamKind::Flac16),
+            (None, Quality::Low) => Delivery::Encoded(crate::convert::StreamKind::Mp3V4),
+        };
+        let mut items = self.items.lock().unwrap();
+        items.retain(|k, _| *k + 32 > id);
+        items.insert(id, (track.clone(), delivery));
+        match delivery {
+            Delivery::Encoded(kind) => {
+                let at = if start > 0.0 { format!("?start={start:.3}") } else { String::new() };
+                PhoneItem { path: format!("/t/{id}.{}{at}", kind.ext()), seekable: false, how: kind.describe(track) }
+            }
+            _ => {
+                let ext = track.path.rsplit('.').next().unwrap_or("bin").to_ascii_lowercase();
+                PhoneItem { path: format!("/t/{id}.{ext}"), seekable: true, how: "original file".into() }
+            }
+        }
     }
 }
 
@@ -248,6 +338,12 @@ fn serve(mut conn: TcpStream, items: &Items) -> Result<()> {
         }
     }
     let id = target.strip_prefix("/t/").and_then(|s| s.split('.').next()).and_then(|s| s.parse::<u64>().ok());
+    let start = target
+        .split_once('?')
+        .and_then(|(_, q)| q.split('&').find_map(|kv| kv.strip_prefix("start=")))
+        .and_then(|v| v.parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(0.0);
     let track = id.and_then(|id| items.lock().unwrap().get(&id).cloned());
     let (Some((track, delivery)), true) = (track, method == "GET" || method == "HEAD") else {
         conn.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?;
@@ -286,6 +382,16 @@ fn serve(mut conn: TcpStream, items: &Items) -> Result<()> {
             if !head && end > start {
                 file.seek(SeekFrom::Start(start))?;
                 std::io::copy(&mut file.take(end - start), &mut conn)?;
+            }
+        }
+        Delivery::Encoded(kind) => {
+            // Made as it is sent: no length known, so the body runs until the connection closes.
+            let h = format!("HTTP/1.1 200 OK\r\nContent-Type: {}\r\nAccept-Ranges: none\r\nConnection: close\r\n\r\n", kind.mime());
+            conn.write_all(h.as_bytes())?;
+            if !head {
+                let mut out = std::io::BufWriter::with_capacity(1 << 16, &mut conn);
+                crate::convert::stream(&track, start, kind, &mut out)?;
+                out.flush()?;
             }
         }
         Delivery::Wav => {

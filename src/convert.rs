@@ -434,7 +434,8 @@ impl Quantiser {
     }
 }
 
-fn encoder(codec: Codec, quality: usize, channels: usize, fields: &Fields, out: &Path) -> Command {
+/// The encoder command, reading WAV on stdin and writing `out`, or stdout when `out` is None.
+fn encoder(codec: Codec, quality: usize, channels: usize, fields: &Fields, out: Option<&Path>) -> Command {
     let mut c;
     match codec {
         Codec::Flac => {
@@ -443,7 +444,10 @@ fn encoder(codec: Codec, quality: usize, channels: usize, fields: &Fields, out: 
             for (k, v) in tags::writable_fields(fields) {
                 c.arg("-T").arg(format!("{}={v}", tags::vorbis_key(k)));
             }
-            c.arg("-").arg("-o").arg(out);
+            match out {
+                Some(out) => c.arg("-").arg("-o").arg(out),
+                None => c.args(["-c", "-"]),
+            };
         }
         Codec::WavPack => {
             c = Command::new("wavpack");
@@ -466,7 +470,10 @@ fn encoder(codec: Codec, quality: usize, channels: usize, fields: &Fields, out: 
                 };
                 c.arg("-w").arg(format!("{}={v}", tags::ape_key(k)));
             }
-            c.arg("-").arg("-o").arg(out);
+            match out {
+                Some(out) => c.arg("-").arg("-o").arg(out),
+                None => c.args(["-", "-o", "-"]),
+            };
         }
         Codec::Mp3 => {
             c = Command::new("lame");
@@ -492,7 +499,10 @@ fn encoder(codec: Codec, quality: usize, channels: usize, fields: &Fields, out: 
                     _ => &mut c,
                 };
             }
-            c.arg("-").arg(out);
+            match out {
+                Some(out) => c.arg("-").arg(out),
+                None => c.args(["-", "-"]),
+            };
         }
         Codec::Aac => {
             let kbps = [320, 256, 192, 160, 128][quality.min(4)] * channels.div_ceil(2);
@@ -504,10 +514,190 @@ fn encoder(codec: Codec, quality: usize, channels: usize, fields: &Fields, out: 
                     c.arg("-metadata").arg(format!("{k}={v}"));
                 }
             }
-            c.args(["-f", "ipod"]).arg(out);
+            match out {
+                Some(out) => c.args(["-f", "ipod"]).arg(out),
+                // MP4 can't be written to a pipe; ADTS can.
+                None => c.args(["-f", "adts", "-"]),
+            };
         }
     }
     c
+}
+
+/// Decoded audio on its way to an encoder: remixed, resampled and quantised as planned, and
+/// written as one WAV stream.
+struct Pump {
+    mix: Vec<Vec<f64>>,
+    /// The mix when it only moves channels: then samples go through untouched.
+    perm: Option<Vec<Option<usize>>>,
+    swr: Option<Swr>,
+    q: Quantiser,
+    /// Work in float (remix, resample or fewer bits); otherwise copy samples bit-exact.
+    float: bool,
+    in_ch: usize,
+    out_ch: usize,
+    bits: u8,
+    rate: u32,
+    layout: Vec<i32>,
+}
+
+impl Pump {
+    /// Feed all of `dec` into `pipe` as WAV. `progress` gets the source frames done so far.
+    fn run(&mut self, dec: &mut Decoder, pipe: impl Write, cancel: &AtomicBool, progress: &dyn Fn(u64)) -> Result<()> {
+        let mut pipe = std::io::BufWriter::with_capacity(1 << 20, pipe);
+        pipe.write_all(&wav_header(self.out_ch as u16, self.rate, self.bits, channel_mask(&self.layout)))?;
+        let (bits, bytes, in_ch, out_ch) = (self.bits, self.bits as usize / 8, self.in_ch, self.out_ch);
+        let mut buf: Vec<u8> = Vec::new();
+        let put = |buf: &mut Vec<u8>, v: i32| buf.extend_from_slice(&v.to_le_bytes()[4 - bytes..]);
+        let put_float = |buf: &mut Vec<u8>, q: &mut Quantiser, data: &[f64]| {
+            for &x in data {
+                let v = q.run(x);
+                // Left-justify so `put` keeps the top bytes.
+                let shifted = if bits == 32 { v } else { v << (32 - bits) };
+                put(buf, shifted);
+            }
+        };
+        let mut done = 0u64;
+        while let Some(chunk) = dec.next()? {
+            if cancel.load(Ordering::Relaxed) {
+                bail!("cancelled");
+            }
+            buf.clear();
+            let frames = chunk.data.len() / in_ch;
+            if self.float {
+                let mut mixed = vec![0.0f64; frames * out_ch];
+                for f in 0..frames {
+                    let src = &chunk.data[f * in_ch..f * in_ch + in_ch];
+                    for (o, row) in self.mix.iter().enumerate() {
+                        mixed[f * out_ch + o] = row.iter().zip(src).map(|(w, v)| w * *v as f64).sum::<f64>() / 2147483648.0;
+                    }
+                }
+                let data = match self.swr.as_mut() {
+                    Some(r) => r.run(&mixed),
+                    None => mixed,
+                };
+                put_float(&mut buf, &mut self.q, &data);
+            } else {
+                let perm = self.perm.as_ref().unwrap();
+                for f in 0..frames {
+                    for src in perm {
+                        put(&mut buf, src.map(|i| chunk.data[f * in_ch + i]).unwrap_or(0));
+                    }
+                }
+            }
+            pipe.write_all(&buf)?;
+            done += frames as u64;
+            progress(done);
+        }
+        if let Some(r) = self.swr.as_mut() {
+            buf.clear();
+            let tail = r.run(&[]);
+            put_float(&mut buf, &mut self.q, &tail);
+            pipe.write_all(&buf)?;
+        }
+        pipe.flush()?;
+        Ok(())
+    }
+}
+
+/// What the companion app's phone output gets when a track isn't sent as it is.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum StreamKind {
+    /// LAME VBR V4 (about 165 kbps).
+    Mp3V4,
+    /// FLAC, 16-bit stereo at 44.1 or 48 kHz (or the source's rate when lower).
+    Flac16,
+}
+
+impl StreamKind {
+    pub fn ext(self) -> &'static str {
+        match self {
+            StreamKind::Mp3V4 => "mp3",
+            StreamKind::Flac16 => "flac",
+        }
+    }
+
+    pub fn mime(self) -> &'static str {
+        match self {
+            StreamKind::Mp3V4 => "audio/mpeg",
+            StreamKind::Flac16 => "audio/flac",
+        }
+    }
+
+    /// The rate sent for a source rate: above 48 kHz comes down to 44.1 or 48 kHz, by family.
+    fn rate(source: u32) -> Option<u32> {
+        (source > 48000).then(|| if source % 44100 == 0 { 44100 } else { 48000 })
+    }
+
+    fn settings(self, fmt: &PcmFormat) -> Settings {
+        let (codec, quality) = match self {
+            StreamKind::Mp3V4 => (Codec::Mp3, 5), // quality 5 is -V 4
+            StreamKind::Flac16 => (Codec::Flac, 5),
+        };
+        let rate = Self::rate(fmt.rate);
+        Settings {
+            codec, quality, bits: Some(16), rate, layout: Some(1), foobar_downmix: false, folder: None,
+            pattern: String::new(), overwrite: false,
+        }
+    }
+
+    /// What the track becomes, for the status line: "FLAC | 48 kHz | 16 bit | stereo".
+    pub fn describe(self, t: &Track) -> String {
+        let rate = Self::rate(t.rate).unwrap_or(t.rate);
+        match self {
+            StreamKind::Mp3V4 => format!("MP3 (LAME V4) | {} kHz | stereo", rate as f64 / 1000.0),
+            StreamKind::Flac16 => format!("FLAC | {} kHz | 16 bit | stereo", rate as f64 / 1000.0),
+        }
+    }
+}
+
+/// Encode a track from `start` seconds on into `out`, as it is made: for streaming to the
+/// companion app. Ends when the track does, or with an error once `out` stops taking data.
+pub fn stream(t: &Track, start: f64, kind: StreamKind, out: &mut dyn Write) -> Result<()> {
+    let codec = match kind {
+        StreamKind::Mp3V4 => Codec::Mp3,
+        StreamKind::Flac16 => Codec::Flac,
+    };
+    // Always stereo (layout 1).
+    let mut child = encoder(codec, 5, 2, &Fields::new(), None)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .with_context(|| format!("start the {codec:?} encoder"))?;
+    let pipe = child.stdin.take().unwrap();
+    let mut encoded = child.stdout.take().unwrap();
+    // The decoder (made on its own thread: FFmpeg's state stays there) feeds the encoder,
+    // while this thread passes the encoded stream on.
+    let cancel = Arc::new(AtomicBool::new(false));
+    let stop = cancel.clone();
+    let t = t.clone();
+    let feeder = std::thread::Builder::new().name("stream-feed".into()).spawn(move || -> Result<()> {
+        let mut dec = Decoder::open(&t.path, t.subtrack)?;
+        dec.set_range(t.start, t.end)?;
+        if start > 0.0 {
+            dec.seek(start)?;
+        }
+        let fmt = dec.fmt.clone();
+        let p = plan(&fmt, &kind.settings(&fmt));
+        let mix = matrix(&fmt.chmap, &p.layout);
+        let perm = as_permutation(&mix);
+        let swr = if p.rate != fmt.rate { Some(Swr::new(p.layout.len(), fmt.rate, p.rate)?) } else { None };
+        let float = perm.is_none() || swr.is_some() || p.bits < fmt.bits;
+        let q = Quantiser { bits: p.bits, state: 0x2545_f491_4f6c_dd1d, clipped: 0 };
+        let mut pump = Pump { mix, perm, swr, q, float, in_ch: fmt.channels as usize, out_ch: p.layout.len(), bits: p.bits, rate: p.rate, layout: p.layout };
+        pump.run(&mut dec, pipe, &stop, &|_| {})
+    })?;
+    let copied = std::io::copy(&mut encoded, out);
+    if copied.is_err() {
+        // The listener went away: stop decoding and the encoder.
+        cancel.store(true, Ordering::Relaxed);
+        let _ = child.kill();
+    }
+    let fed = feeder.join().map_err(|_| anyhow!("the stream's decoder stopped"))?;
+    let _ = child.wait();
+    copied?;
+    fed
 }
 
 /// Convert one track. Returns the output file and any notes.
@@ -534,17 +724,17 @@ fn convert(t: &Track, s: &Settings, cancel: &AtomicBool, progress: &dyn Fn(f64))
         false => matrix(&fmt.chmap, &p.layout),
     };
     let perm = as_permutation(&mix);
-    let mut swr = if p.rate != fmt.rate { Some(Swr::new(p.layout.len(), fmt.rate, p.rate)?) } else { None };
+    let swr = if p.rate != fmt.rate { Some(Swr::new(p.layout.len(), fmt.rate, p.rate)?) } else { None };
     let float = perm.is_none() || swr.is_some() || p.bits < fmt.bits;
     // Loudness measured on the original no longer applies once the audio is changed.
     let mut fields = fields;
     if float {
         fields.retain(|k, _| !k.starts_with("replaygain_"));
     }
-    let mut q = Quantiser { bits: p.bits, state: 0x2545_f491_4f6c_dd1d, clipped: 0 };
-    let (out_ch, in_ch, bytes) = (p.layout.len(), fmt.channels as usize, p.bits as usize / 8);
+    let q = Quantiser { bits: p.bits, state: 0x2545_f491_4f6c_dd1d, clipped: 0 };
+    let (out_ch, in_ch) = (p.layout.len(), fmt.channels as usize);
 
-    let mut child = encoder(s.codec, s.quality, out_ch, &fields, &tmp)
+    let mut child = encoder(s.codec, s.quality, out_ch, &fields, Some(&tmp))
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -558,65 +748,17 @@ fn convert(t: &Track, s: &Settings, cancel: &AtomicBool, progress: &dyn Fn(f64))
     });
     let duration = if t.end > t.start { t.end - t.start } else { t.duration }.max(0.001);
 
-    let result = (|| -> Result<()> {
-        let mut pipe = std::io::BufWriter::with_capacity(1 << 20, child.stdin.take().unwrap());
-        pipe.write_all(&wav_header(out_ch as u16, p.rate, p.bits, channel_mask(&p.layout)))?;
-        let mut buf: Vec<u8> = Vec::new();
-        let put = |buf: &mut Vec<u8>, v: i32| buf.extend_from_slice(&v.to_le_bytes()[4 - bytes..]);
-        let put_float = |buf: &mut Vec<u8>, q: &mut Quantiser, data: &[f64]| {
-            for &x in data {
-                let v = q.run(x);
-                // Left-justify so `put` keeps the top bytes.
-                let shifted = if p.bits == 32 { v } else { v << (32 - p.bits) };
-                put(buf, shifted);
-            }
-        };
-        let mut done = 0u64;
-        let mut last = 0.0;
-        while let Some(chunk) = dec.next()? {
-            if cancel.load(Ordering::Relaxed) {
-                bail!("cancelled");
-            }
-            buf.clear();
-            let frames = chunk.data.len() / in_ch;
-            if float {
-                let mut mixed = vec![0.0f64; frames * out_ch];
-                for f in 0..frames {
-                    let src = &chunk.data[f * in_ch..f * in_ch + in_ch];
-                    for (o, row) in mix.iter().enumerate() {
-                        mixed[f * out_ch + o] = row.iter().zip(src).map(|(w, v)| w * *v as f64).sum::<f64>() / 2147483648.0;
-                    }
-                }
-                let data = match swr.as_mut() {
-                    Some(r) => r.run(&mixed),
-                    None => mixed,
-                };
-                put_float(&mut buf, &mut q, &data);
-            } else {
-                let perm = perm.as_ref().unwrap();
-                for f in 0..frames {
-                    for src in perm {
-                        put(&mut buf, src.map(|i| chunk.data[f * in_ch + i]).unwrap_or(0));
-                    }
-                }
-            }
-            pipe.write_all(&buf)?;
-            done += frames as u64;
-            let at = (done as f64 / fmt.rate as f64 / duration).min(1.0);
-            if at - last >= 0.01 {
-                progress(at);
-                last = at;
-            }
+    let pipe = child.stdin.take().unwrap();
+    let mut pump = Pump { mix, perm, swr, q, float, in_ch, out_ch, bits: p.bits, rate: p.rate, layout: p.layout.clone() };
+    let last = std::cell::Cell::new(0.0);
+    let result = pump.run(&mut dec, pipe, cancel, &|done| {
+        let at = (done as f64 / fmt.rate as f64 / duration).min(1.0);
+        if at - last.get() >= 0.01 {
+            progress(at);
+            last.set(at);
         }
-        if let Some(r) = swr.as_mut() {
-            buf.clear();
-            let tail = r.run(&[]);
-            put_float(&mut buf, &mut q, &tail);
-            pipe.write_all(&buf)?;
-        }
-        pipe.flush()?;
-        Ok(())
-    })();
+    });
+    let q = pump.q;
     // Closing stdin (dropped with the writer) lets the encoder finish.
     if result.as_ref().is_err_and(|e| e.to_string() == "cancelled") {
         let _ = child.kill();

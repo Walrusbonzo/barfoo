@@ -3,7 +3,8 @@
 //! answered by whoever owns the player (the window, or `Headless` when there is none).
 
 use crate::db::Db;
-use crate::engine::{Cmd, Event, Out, Player};
+use crate::engine::{Cmd, Event, Out, PhoneState, PhoneStream, Player};
+use crate::httpd::Quality;
 use crate::track::Track;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -31,7 +32,10 @@ pub enum Call {
     Next,
     Prev,
     Seek(f64),
-    Output(Out),
+    /// Switch output; for the phone, which app and at what quality.
+    Output(Out, Option<(String, Quality)>),
+    /// The phone output's app reporting on its stream.
+    PhoneReport { client: String, gen: u64, position: f64, state: PhoneState },
     Shuffle(bool),
     /// Amp volume (0-100) and/or mute.
     Volume(Option<u32>, Option<bool>),
@@ -98,6 +102,8 @@ pub struct Snapshot<'a> {
     /// Changes whenever a playlist or the list of playlists changes.
     pub rev: u64,
     pub error: &'a str,
+    /// What the phone output's app should play.
+    pub phone: Option<&'a PhoneStream>,
 }
 
 pub fn state_json(s: &Snapshot) -> Value {
@@ -114,6 +120,10 @@ pub fn state_json(s: &Snapshot) -> Value {
         "output": s.output.key(), "shuffle": s.shuffle, "rev": s.rev,
         "volume": s.volume.map(|v| v.0), "muted": s.volume.map(|v| v.1),
         "error": s.error,
+        "stream": s.phone.map(|p| json!({
+            "client": p.client, "gen": p.gen, "port": p.port, "path": p.path, "start": p.start, "seekable": p.seekable,
+            "quality": p.quality.key(),
+        })),
     })
 }
 
@@ -220,12 +230,34 @@ fn route(method: &str, path: &str, body: &Value, tx: &Sender<Request>) -> Reply 
         ("POST", ["api", "prev"]) => Call::Prev,
         ("POST", ["api", "seek"]) => Call::Seek(body["position"].as_f64().ok_or("position is required")?),
         // {"output": "hdmi" | "pipewire" | "dlna"}; the older {"dlna": bool} still works.
-        ("POST", ["api", "output"]) => Call::Output(match (body["output"].as_str(), body["dlna"].as_bool()) {
-            (Some(k), _) => Out::from_key(k).ok_or("output must be hdmi, pipewire or dlna")?,
-            (None, Some(true)) => Out::Dlna,
-            (None, Some(false)) => Out::Hdmi,
-            _ => return Err("output is required".into()),
-        }),
+        // {"output": "phone", "client": id, "quality": "low" | "high"}: play on that app.
+        ("POST", ["api", "output"]) => {
+            let out = match (body["output"].as_str(), body["dlna"].as_bool()) {
+                (Some(k), _) => Out::from_key(k).ok_or("output must be hdmi, pipewire, dlna or phone")?,
+                (None, Some(true)) => Out::Dlna,
+                (None, Some(false)) => Out::Hdmi,
+                _ => return Err("output is required".into()),
+            };
+            let phone = match out {
+                Out::Phone => {
+                    let client = body["client"].as_str().unwrap_or("").trim().to_string();
+                    if client.is_empty() {
+                        return Err("client is required for the phone output".into());
+                    }
+                    let quality = body["quality"].as_str().and_then(Quality::from_key).ok_or("quality must be low or high")?;
+                    Some((client, quality))
+                }
+                _ => None,
+            };
+            Call::Output(out, phone)
+        }
+        // {"client": id, "gen": n, "position": seconds, "state": "playing" | "paused" | "loading" | "ended" | "error"}
+        ("POST", ["api", "phone", "report"]) => Call::PhoneReport {
+            client: body["client"].as_str().unwrap_or("").to_string(),
+            gen: body["gen"].as_u64().ok_or("gen is required")?,
+            position: body["position"].as_f64().unwrap_or(0.0),
+            state: body["state"].as_str().and_then(PhoneState::from_key).ok_or("state is not one of the known ones")?,
+        },
         ("POST", ["api", "shuffle"]) => Call::Shuffle(body["on"].as_bool().ok_or("on is required")?),
         // {"level": 0-100} and/or {"muted": bool}: the amp's own volume (DLNA output).
         ("POST", ["api", "volume"]) => {
@@ -307,6 +339,7 @@ struct Headless {
     shuffle: bool,
     rev: u64,
     error: String,
+    phone: Option<PhoneStream>,
     scan_tx: Sender<(i64, Vec<Track>)>,
 }
 
@@ -322,7 +355,7 @@ pub fn run_headless() -> anyhow::Result<()> {
     player.send(Cmd::Output(output));
     let mut h = Headless {
         db, player, loaded: 0, index: None, position: 0.0, paused: false, info: String::new(), output, volume: None,
-        shuffle: false, rev: 1, error: String::new(), scan_tx,
+        shuffle: false, rev: 1, error: String::new(), phone: None, scan_tx,
     };
     let calls = start();
     println!("barfoo: remote control on port {} as \"{}\"", crate::config::REMOTE_PORT, host_name());
@@ -353,6 +386,7 @@ pub fn run_headless() -> anyhow::Result<()> {
                 Event::Stopped => (h.index, h.position, h.paused) = (None, 0.0, false),
                 Event::Output(_) => {}
                 Event::Volume(v, m) => h.volume = Some((v, m)),
+                Event::Phone(p) => h.phone = p,
                 Event::Error(e) => {
                     eprintln!("barfoo: {e}");
                     h.error = e;
@@ -386,6 +420,7 @@ impl Headless {
                     shuffle: self.shuffle,
                     rev: self.rev,
                     error: &self.error,
+                    phone: self.phone.as_ref(),
                 }));
             }
             Call::Playlists => {
@@ -437,9 +472,18 @@ impl Headless {
             Call::Next => return { self.player.send(Cmd::Next); ok },
             Call::Prev => return { self.player.send(Cmd::Prev); ok },
             Call::Seek(p) => return { self.player.send(Cmd::Seek(p)); ok },
-            Call::Output(o) => {
-                self.output = o;
-                self.player.send(Cmd::Output(o));
+            Call::Output(o, phone) => {
+                if let Some((client, quality)) = phone {
+                    self.player.send(Cmd::PhoneTarget { client, quality });
+                }
+                if o != self.output {
+                    self.output = o;
+                    self.player.send(Cmd::Output(o));
+                }
+                return ok;
+            }
+            Call::PhoneReport { client, gen, position, state } => {
+                self.player.send(Cmd::PhoneReport { client, gen, position, state });
                 return ok;
             }
             Call::Shuffle(on) => {

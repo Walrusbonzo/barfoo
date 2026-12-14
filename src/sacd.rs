@@ -1,5 +1,6 @@
 //! SACD ISO (Scarlet Book) reader: disc/area TOCs, track text, and audio frame extraction.
-//! Layout knowledge follows sacd-ripper / foo_input_sacd.
+//! Layout knowledge follows sacd-ripper and foo_input_sacd (Maxim V. Anisiutkin); see Credits
+//! in README.md.
 
 use anyhow::{anyhow, bail, Result};
 use std::fs::File;

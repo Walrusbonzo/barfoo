@@ -22,6 +22,7 @@ mod changes;
 mod search;
 mod dialogs;
 mod isoload;
+mod settings;
 mod lookup;
 mod problems;
 
@@ -97,6 +98,8 @@ struct Ui {
     /// Bumped on every playlist change so the app knows to reload.
     rev: Cell<u64>,
     error: RefCell<String>,
+    /// What the phone output's app should play (for the remote API's state).
+    phone: RefCell<Option<crate::engine::PhoneStream>>,
     /// Playlists whose remembered scroll position hasn't been put back yet (a tab gets its
     /// size only once shown); they are left out when positions are saved.
     unscrolled: RefCell<std::collections::HashSet<i64>>,
@@ -831,8 +834,8 @@ impl Ui {
         add.append(Some("Clear playlist"), Some("app.clear"));
         menu.append_section(None, &add);
         let logs = gio::Menu::new();
-        logs.append(Some("ISO Track Loading…"), Some("app.iso-loading"));
         logs.append(Some("Decode problem log…"), Some("app.decode-log"));
+        logs.append_submenu(Some("Configuration"), &config_menu());
         menu.append_section(None, &logs);
         let pop = gtk::PopoverMenu::from_model_full(&menu, gtk::PopoverMenuFlags::NESTED);
         // Anchored to the playlist area, not the small tab label, so it isn't squeezed.
@@ -1250,11 +1253,12 @@ impl Ui {
                     position: if playing.is_some() { self.seek.value() } else { 0.0 },
                     paused: self.paused.get(),
                     info: &self.info.borrow(),
-                    output: Out::ALL[(self.output.selected() as usize).min(2)],
+                    output: Out::at(self.output.selected()),
                     volume: self.amp_volume.get(),
                     shuffle: self.shuffle.is_active(),
                     rev: self.rev.get(),
                     error: &self.error.borrow(),
+                    phone: self.phone.borrow().as_ref(),
                 }))
             }
             Call::Playlists => Ok(self
@@ -1316,7 +1320,18 @@ impl Ui {
             Call::Prev => { self.player.send(Cmd::Prev); ok }
             Call::Seek(p) => { self.player.send(Cmd::Seek(p.clamp(0.0, self.duration.get()))); ok }
             // Setting the widgets sends the command, exactly as a click would.
-            Call::Output(o) => { self.output.set_selected(Out::ALL.iter().position(|x| *x == o).unwrap_or(0) as u32); ok }
+            Call::Output(o, phone) => {
+                if let Some((client, quality)) = phone {
+                    self.player.send(Cmd::PhoneTarget { client, quality });
+                }
+                // Setting the drop-down sends the command (when it changes), as a click would.
+                self.output.set_selected(o.index());
+                ok
+            }
+            Call::PhoneReport { client, gen, position, state } => {
+                self.player.send(Cmd::PhoneReport { client, gen, position, state });
+                ok
+            }
             Call::Shuffle(on) => { self.shuffle.set_active(on); ok }
             Call::Volume(level, muted) => {
                 if let Some(v) = level {
@@ -1444,6 +1459,7 @@ impl Ui {
                     last_pos = None;
                 }
                 Event::Output(name) => self.status.set_text(&format!("Stopped | output: {name}")),
+                Event::Phone(p) => *self.phone.borrow_mut() = p,
                 Event::Volume(v, m) => {
                     self.amp_volume.set(Some((v, m)));
                     if self.volume_touched.get().is_some_and(|t| t.elapsed() < Duration::from_millis(1500)) {
@@ -1551,6 +1567,14 @@ const WRITE_ACTIONS: &[&str] = &[
     "sanitize", "optimize-mp4", "rebuild-mp3", "remove-pictures", "fo-copy", "reload-info",
 ];
 
+/// Configuration submenu: the windows for choices that are kept between sessions.
+fn config_menu() -> gio::Menu {
+    let m = gio::Menu::new();
+    m.append(Some("Settings…"), Some("app.settings"));
+    m.append(Some("ISO Track Loading…"), Some("app.iso-loading"));
+    m
+}
+
 fn context_model(read_only: bool) -> gio::Menu {
     let menu = gio::Menu::new();
     let section = |items: &[(&str, &str)]| {
@@ -1578,8 +1602,11 @@ fn context_model(read_only: bool) -> gio::Menu {
         }
         groups.append_submenu(Some(label), &m);
     };
+    let config = gio::Menu::new();
+    config.append_submenu(Some("Configuration"), &config_menu());
     if read_only {
         // Read only: no File Operations, ReplayGain, Tagging or Utilities at all.
+        menu.append_section(None, &config);
         return menu;
     }
     sub("File Operations", &[
@@ -1616,6 +1643,7 @@ fn context_model(read_only: bool) -> gio::Menu {
         ],
     ]);
     menu.append_section(None, &groups);
+    menu.append_section(None, &config);
     menu
 }
 
@@ -1800,6 +1828,7 @@ fn build(app: &gtk::Application) {
         calls: remote::start(),
         rev: Cell::new(1),
         error: RefCell::new(String::new()),
+        phone: RefCell::new(None),
         unscrolled: RefCell::new(Default::default()),
         read_only: Cell::new(false),
         art: artview::Art::new(),
@@ -1920,6 +1949,7 @@ fn build(app: &gtk::Application) {
     action("fill-values", &[], Box::new(|ui| actions::fill_values(ui)));
     action("decode-log", &[], Box::new(|ui| problems::open(ui)));
     action("iso-loading", &[], Box::new(|ui| isoload::open(ui)));
+    action("settings", &[], Box::new(|ui| settings::open(ui)));
     action("mb-lookup", &[], Box::new(|ui| lookup::open(ui)));
     action("optimize", &[], Box::new(|ui| actions::optimize(ui, false)));
     action("minimize", &[], Box::new(|ui| actions::optimize(ui, true)));
@@ -1939,12 +1969,15 @@ fn build(app: &gtk::Application) {
     let u = ui.clone();
     let g = gain.clone();
     output.connect_selected_notify(move |d| {
-        let o = Out::ALL[(d.selected() as usize).min(2)];
+        let o = Out::at(d.selected());
         g.set_sensitive(o == Out::PipeWire);
         u.volume.set_sensitive(o == Out::Dlna);
         u.mute.set_sensitive(o == Out::Dlna);
         u.player.send(Cmd::Output(o));
-        u.db.borrow().set_setting("ui.output", o.key());
+        // The phone output lasts only while the app is there to play: not kept for next time.
+        if o != Out::Phone {
+            u.db.borrow().set_setting("ui.output", o.key());
+        }
     });
     let u = ui.clone();
     shuffle.connect_toggled(move |b| {
@@ -1988,8 +2021,8 @@ fn build(app: &gtk::Application) {
         let g = saved("ui.replaygain").and_then(|v| Gain::from_key(&v)).unwrap_or(Gain::Off);
         gain.set_selected(Gain::ALL.iter().position(|x| *x == g).unwrap_or(0) as u32);
         ui.player.send(Cmd::ReplayGain(g));
-        gain.set_sensitive(Out::ALL[(output.selected() as usize).min(2)] == Out::PipeWire);
-        let dlna = Out::ALL[(output.selected() as usize).min(2)] == Out::Dlna;
+        gain.set_sensitive(Out::at(output.selected()) == Out::PipeWire);
+        let dlna = Out::at(output.selected()) == Out::Dlna;
         ui.volume.set_sensitive(dlna);
         ui.mute.set_sensitive(dlna);
         // Slider moves are gathered for 150 ms, so a drag sends a few changes, not dozens.

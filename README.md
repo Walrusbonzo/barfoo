@@ -101,6 +101,21 @@ barfoo advertises a JSON-over-HTTP remote control API on the local network over 
 (`_barfoo._tcp`). The companion **Android app** in [`android/`](android/) browses the library,
 searches, manages the playlist and controls playback, including the amp's volume.
 
+### Play on your phone
+
+The app can also make **the phone itself** the output: tap the output button, choose
+**This phone…** from the list, then pick a quality:
+
+- **Low**: MP3 (LAME VBR V4, about 165 kbps), light on mobile data.
+- **High**: the original file when the phone can play it and it's CD quality or less (16-bit
+  FLAC, MP3, AAC, Ogg Vorbis, 16-bit WAV); anything better, such as hi-res, multichannel,
+  DSD and disc images, is sent as 16-bit stereo FLAC at 44.1 or 48 kHz.
+
+Choosing it mid-track carries on from the same place. Playback continues with the screen off,
+and the notification has Pause, Next and Stop. barfoo still runs the playlist: the phone
+plays what it's given and reports back, and the window and app show its progress. Encoding
+needs `lame` and `flac` installed where barfoo runs.
+
 barfoo can also run as a **headless daemon** (`barfoo daemon`), with no window, controlled
 entirely from the app.
 
@@ -123,12 +138,39 @@ The converter and some utilities call command-line tools when they're used: `fla
 
 ## Configuration
 
-barfoo has no settings dialog. Its few fixed choices live in [`src/config.rs`](src/config.rs):
-change them and rebuild. They include the ALSA device, passthrough on or off, the DLNA renderer
-name and port, the maximum DLNA sample rate, native DSD over DLNA, and the folders the remote
-app may browse. Two environment variables override settings at runtime:
+Right-click a playlist and open **Configuration**:
 
-- `BARFOO_DEVICE` sets the ALSA device.
-- `BARFOO_LIBRARY` sets the library folders, as a colon-separated list.
+- **Settings…** sets the library folders the remote app may browse, the HDMI output device
+  (automatic by default) and the DLNA renderer (the first one found by default, or pick one
+  with **Search network**).
+- **ISO Track Loading…** chooses which versions of a disc are added to a playlist.
+
+Settings are kept in `~/.config/barfoo/config`. For scripts and the headless daemon, the
+environment variables `BARFOO_LIBRARY` (folders separated by `:`), `BARFOO_DEVICE` and
+`BARFOO_RENDERER` override them.
+
+A few fixed choices live in [`src/config.rs`](src/config.rs): change them and rebuild. They
+include passthrough on or off, the DLNA and remote-control ports, the maximum DLNA sample rate,
+native DSD over DLNA and the DSD-to-PCM rate.
 
 Playlists and logs are stored in `$XDG_DATA_HOME/barfoo` (normally `~/.local/share/barfoo`).
+
+## Credits
+
+barfoo's SACD support stands on earlier open work:
+
+- **DST decoder.** [`src/dst.rs`](src/dst.rs) is a Rust port of **libdstdec**, the DST
+  (Direct Stream Transfer) decoder derived from the reference decoder of ISO/IEC 14496-3
+  (MPEG-4 Audio, Subpart 10, lossless coding of oversampled audio), as distributed with
+  [sacd-ripper](https://github.com/sacd-ripper/sacd-ripper) and Maxim V. Anisiutkin's
+  foo_input_sacd. The vectorised prediction and the AVX2 build are barfoo's own; the bit
+  stream handling, filter and probability tables follow libdstdec.
+- **SACD disc layout.** The reading of the master TOC, area TOCs, disc text and audio
+  sectors in [`src/sacd.rs`](src/sacd.rs) follows sacd-ripper and foo_input_sacd.
+- **SACD metabase.** Tags for disc images are kept in the XML "SACD metabase" format of
+  foo_input_sacd, so files written by either program open in the other.
+
+Thanks also to [FFmpeg](https://ffmpeg.org), which does the rest of the decoding,
+[libbluray](https://www.videolan.org/developers/libbluray.html),
+[MusicBrainz](https://musicbrainz.org) and the [Cover Art Archive](https://coverartarchive.org),
+and to foobar2000 and DeaDBeeF, whose design barfoo follows.

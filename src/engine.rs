@@ -5,7 +5,7 @@ use crate::decode::Stream;
 use crate::output::AlsaOut;
 use crate::track::Track;
 use crate::dlna::Renderer;
-use crate::httpd::Server;
+use crate::httpd::{Quality, Server};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::time::{Duration, Instant};
 use std::sync::{Arc, Mutex};
@@ -32,6 +32,52 @@ pub enum Cmd {
     Mute(bool),
     /// The queue was reordered: the playing track is now at this index.
     Current(usize),
+    /// The companion app that the phone output plays on, and the quality it asked for.
+    /// Restarts the playing track (where it was) when the phone output is playing.
+    PhoneTarget { client: String, quality: Quality },
+    /// The phone's report on stream `gen`: where it is, and whether it is playing, paused,
+    /// has reached the end, or failed.
+    PhoneReport { client: String, gen: u64, position: f64, state: PhoneState },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PhoneState {
+    Playing,
+    Paused,
+    /// Still loading the stream.
+    Loading,
+    Ended,
+    Failed,
+}
+
+impl PhoneState {
+    pub fn from_key(k: &str) -> Option<PhoneState> {
+        Some(match k {
+            "playing" => PhoneState::Playing,
+            "paused" => PhoneState::Paused,
+            "loading" => PhoneState::Loading,
+            "ended" => PhoneState::Ended,
+            "error" => PhoneState::Failed,
+            _ => return None,
+        })
+    }
+}
+
+/// What the phone output's app should be playing: shown to it in the remote API's state.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PhoneStream {
+    /// The app this stream is for; other apps ignore it.
+    pub client: String,
+    /// Changes whenever the app must load something new (another track, or a seek).
+    pub gen: u64,
+    /// Port and path (with any `?start=`) of the stream on this machine.
+    pub port: u16,
+    pub path: String,
+    /// Where in the track the stream is to start, seconds.
+    pub start: f64,
+    /// The app can seek inside the stream itself; otherwise `start` is where it begins.
+    pub seekable: bool,
+    pub quality: Quality,
 }
 
 /// ReplayGain playback mode, as foobar2000's "source mode".
@@ -79,17 +125,30 @@ pub enum Out {
     PipeWire,
     /// The network renderer.
     Dlna,
+    /// The phone running the companion app that chose it: it plays a stream from us.
+    Phone,
 }
 
 impl Out {
     /// In the order the drop-down shows them.
-    pub const ALL: [Out; 3] = [Out::PipeWire, Out::Hdmi, Out::Dlna];
+    pub const ALL: [Out; 4] = [Out::PipeWire, Out::Hdmi, Out::Dlna, Out::Phone];
+
+    /// The output at a drop-down position.
+    pub fn at(i: u32) -> Out {
+        Out::ALL[(i as usize).min(Out::ALL.len() - 1)]
+    }
+
+    /// The drop-down position of an output.
+    pub fn index(self) -> u32 {
+        Out::ALL.iter().position(|o| *o == self).unwrap_or(0) as u32
+    }
 
     pub fn key(self) -> &'static str {
         match self {
             Out::Hdmi => "hdmi",
             Out::PipeWire => "pipewire",
             Out::Dlna => "dlna",
+            Out::Phone => "phone",
         }
     }
 
@@ -98,6 +157,7 @@ impl Out {
             Out::Hdmi => "HDMI (bit-perfect)",
             Out::PipeWire => "System (PipeWire)",
             Out::Dlna => "DLNA amp",
+            Out::Phone => "Phone (barfoo app)",
         }
     }
 
@@ -122,6 +182,8 @@ pub enum Event {
     Output(String),
     /// The amp's volume (0-100) and whether it is muted, as it reports them.
     Volume(u32, bool),
+    /// What the phone output's app should play now (None: nothing).
+    Phone(Option<PhoneStream>),
 }
 
 pub struct Player {
@@ -145,6 +207,8 @@ impl Player {
                     paused: false, dlna: false, link: None, remote: None, shuffle: false, order: Vec::new(),
                     pipewire: false, gain_mode: Gain::Off, gain: 1.0, gain_info: String::new(),
                     volume: None, volume_check: Instant::now(),
+                    phone: false, phone_client: String::new(), phone_quality: Quality::High, phone_server: None, phone_now: None,
+                    phone_gen: 0, last_pos: std::cell::Cell::new(0.0),
                 };
                 e.select(Out::from_env().unwrap_or(Out::PipeWire));
                 e.run()
@@ -196,7 +260,33 @@ struct Engine {
     /// The amp's volume and mute as last read, and when to read them again.
     volume: Option<(u32, bool)>,
     volume_check: Instant,
+    /// Phone output selected: the companion app `phone_client` plays what `phone_now` holds.
+    phone: bool,
+    phone_client: String,
+    phone_quality: Quality,
+    /// Our media server, started the first time the phone output plays.
+    phone_server: Option<Server>,
+    phone_now: Option<OnPhone>,
+    phone_gen: u64,
+    /// The last position reported, whatever the output.
+    last_pos: std::cell::Cell<f64>,
 }
+
+/// The track the phone is playing.
+struct OnPhone {
+    idx: usize,
+    stream: PhoneStream,
+    /// When the stream was handed over, and when the phone last reported on it.
+    since: Instant,
+    heard: Option<Instant>,
+    /// Last position reported, seconds into the track.
+    position: f64,
+}
+
+/// How long the phone may stay silent before the output gives up: first to start a stream,
+/// then between reports.
+const PHONE_START: Duration = Duration::from_secs(30);
+const PHONE_SILENCE: Duration = Duration::from_secs(20);
 
 /// What the renderer is playing on our behalf.
 struct Remote {
@@ -313,7 +403,7 @@ impl Engine {
     /// Find the renderer and start our media server, once.
     fn ensure_link(&mut self) -> bool {
         if self.link.is_none() {
-            let found = crate::dlna::discover(crate::config::DLNA_RENDERER)
+            let found = crate::dlna::discover(&crate::config::dlna_renderer())
                 .and_then(|r| Ok((r, Server::start(crate::config::DLNA_PORT)?)));
             match found {
                 Ok(l) => self.link = Some(l),
@@ -502,7 +592,149 @@ impl Engine {
                     }
                 }
             }
-            Cmd::Output(_) | Cmd::Shuffle(_) | Cmd::ReplayGain(_) | Cmd::Quit(_) | Cmd::Volume(_) | Cmd::Mute(_) | Cmd::Current(_) => {}
+            Cmd::Output(_) | Cmd::Shuffle(_) | Cmd::ReplayGain(_) | Cmd::Quit(_) | Cmd::Volume(_) | Cmd::Mute(_) | Cmd::Current(_)
+            | Cmd::PhoneTarget { .. } | Cmd::PhoneReport { .. } => {}
+        }
+    }
+
+    /// Hand track `idx` to the phone, starting `at` seconds in. A seek within the same track
+    /// (`seek`) keeps the status line as it is.
+    fn phone_start(&mut self, idx: usize, at: f64) {
+        self.phone_load(idx, at, false)
+    }
+
+    fn phone_load(&mut self, idx: usize, at: f64, seek: bool) {
+        let Some(track) = self.queue.lock().unwrap().get(idx).cloned() else { return self.phone_stop() };
+        if self.phone_client.is_empty() {
+            self.emit(Event::Error("no phone has chosen this output: choose it in the barfoo app".into()));
+            return self.phone_stop();
+        }
+        if self.phone_server.is_none() {
+            match Server::start(crate::config::DLNA_PORT) {
+                Ok(s) => self.phone_server = Some(s),
+                Err(e) => {
+                    self.emit(Event::Error(format!("can't serve the phone: {e:#}")));
+                    return self.phone_stop();
+                }
+            }
+        }
+        let server = self.phone_server.as_ref().unwrap();
+        let at = at.clamp(0.0, (track.duration - 0.5).max(0.0));
+        let item = server.publish_phone(&track, self.phone_quality, at);
+        self.phone_gen += 1;
+        let stream = PhoneStream {
+            client: self.phone_client.clone(), gen: self.phone_gen, port: server.port, path: item.path, start: at, seekable: item.seekable,
+            quality: self.phone_quality,
+        };
+        let fresh = self.phone_now.as_ref().is_none_or(|n| n.idx != idx);
+        let paused = self.paused && !fresh;
+        self.phone_now = Some(OnPhone { idx, stream: stream.clone(), since: Instant::now(), heard: None, position: at });
+        self.emit(Event::Phone(Some(stream)));
+        if !seek {
+            let q = match self.phone_quality {
+                Quality::Low => "low quality",
+                Quality::High => "high quality",
+            };
+            self.emit(Event::TrackStarted(idx, format!("{} → {} → phone, {q}", track.codec.to_uppercase(), item.how)));
+            // Starting another track plays it; the same one again (new quality) stays paused.
+            self.paused = paused;
+            if paused {
+                self.emit(Event::Paused(true));
+            }
+        }
+        if at > 0.0 {
+            self.emit(Event::Position(at));
+        }
+    }
+
+    fn phone_stop(&mut self) {
+        if self.phone_now.take().is_some() {
+            self.emit(Event::Phone(None));
+        }
+        self.paused = false;
+        self.emit(Event::Stopped);
+    }
+
+    fn phone_report(&mut self, client: &str, gen: u64, position: f64, state: PhoneState) {
+        let Some(n) = self.phone_now.as_mut() else { return };
+        if client != self.phone_client || gen != n.stream.gen {
+            return;
+        }
+        n.heard = Some(Instant::now());
+        let idx = n.idx;
+        match state {
+            PhoneState::Playing | PhoneState::Paused => {
+                if let Some(n) = self.phone_now.as_mut() {
+                    n.position = position.max(0.0);
+                }
+                let paused = state == PhoneState::Paused;
+                self.emit(Event::Position(position.max(0.0)));
+                // Paused or resumed on the phone itself (headphones pulled out, say).
+                if paused != self.paused {
+                    self.paused = paused;
+                    self.emit(Event::Paused(paused));
+                }
+            }
+            PhoneState::Loading => {}
+            PhoneState::Ended => {
+                let next = self.following(idx);
+                self.phone_start(next, 0.0);
+            }
+            PhoneState::Failed => {
+                self.emit(Event::Error("the phone could not play this track".into()));
+                let next = self.following(idx);
+                self.phone_start(next, 0.0);
+            }
+        }
+    }
+
+    /// Give up on a phone that has stopped answering.
+    fn phone_poll(&mut self) {
+        let Some(n) = self.phone_now.as_ref() else { return };
+        let silent = match n.heard {
+            Some(t) => t.elapsed() > PHONE_SILENCE,
+            None => n.since.elapsed() > PHONE_START,
+        };
+        if silent {
+            self.emit(Event::Error("the phone stopped answering: is the barfoo app still running?".into()));
+            self.phone_stop();
+        }
+    }
+
+    fn phone_handle(&mut self, cmd: Cmd) {
+        let at = self.phone_now.as_ref().map(|n| n.idx);
+        match cmd {
+            Cmd::Play(i) => {
+                self.order.clear();
+                self.phone_now = None;
+                self.phone_start(i, 0.0)
+            }
+            Cmd::Stop => self.phone_stop(),
+            Cmd::Next => {
+                if let Some(i) = at {
+                    let i = self.following(i);
+                    self.phone_start(i, 0.0);
+                }
+            }
+            Cmd::Prev => {
+                if let Some(i) = at {
+                    let i = self.preceding(i);
+                    self.phone_start(i, 0.0);
+                }
+            }
+            // The phone follows `paused` in the state it reads.
+            Cmd::TogglePause => {
+                if at.is_some() {
+                    self.paused = !self.paused;
+                    self.emit(Event::Paused(self.paused));
+                }
+            }
+            Cmd::Seek(secs) => {
+                if let Some(i) = at {
+                    self.phone_load(i, secs, true);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -511,6 +743,7 @@ impl Engine {
         self.out = None;
         self.dlna = o == Out::Dlna;
         self.pipewire = o == Out::PipeWire;
+        self.phone = o == Out::Phone;
         if self.dlna && self.ensure_link() {
             // Show the amp's volume as soon as it is the output.
             self.poll_volume(true);
@@ -568,6 +801,11 @@ impl Engine {
     }
 
     fn emit(&self, e: Event) {
+        match e {
+            Event::Position(p) => self.last_pos.set(p),
+            Event::TrackStarted(..) | Event::Stopped => self.last_pos.set(0.0),
+            _ => {}
+        }
         let _ = self.etx.send(e);
     }
 
@@ -644,7 +882,24 @@ impl Engine {
     }
 
     fn handle(&mut self, cmd: Cmd) {
+        if let Cmd::PhoneTarget { client, quality } = cmd {
+            let changed = client != self.phone_client || quality != self.phone_quality;
+            (self.phone_client, self.phone_quality) = (client, quality);
+            if changed {
+                // Carry on from the same place, for the new phone or at the new quality.
+                if let Some(now) = self.phone_now.as_ref().map(|n| (n.idx, n.position)) {
+                    self.phone_start(now.0, now.1);
+                }
+            }
+            return;
+        }
+        if let Cmd::PhoneReport { client, gen, position, state } = cmd {
+            return self.phone_report(&client, gen, position, state);
+        }
         if let Cmd::Current(i) = cmd {
+            if let Some(n) = self.phone_now.as_mut() {
+                n.idx = i;
+            }
             if let Some(cur) = self.cur.as_mut() {
                 cur.0 = i;
             }
@@ -672,7 +927,9 @@ impl Engine {
             return;
         }
         if let Cmd::Quit(done) = cmd {
-            if self.remote.is_some() {
+            if self.phone_now.is_some() {
+                self.phone_stop();
+            } else if self.remote.is_some() {
                 self.remote_stop();
             } else {
                 // Drop what is queued in the device rather than letting it play out.
@@ -683,18 +940,31 @@ impl Engine {
             return;
         }
         if let Cmd::Output(o) = cmd {
-            if self.remote.is_some() {
+            // Switching to the phone mid-track carries on there from the same place.
+            let playing = self.cur.as_ref().map(|c| c.0).or(self.remote.as_ref().map(|r| r.idx)).or(self.phone_now.as_ref().map(|n| n.idx));
+            let resume = playing.filter(|_| o == Out::Phone && !self.phone).map(|i| (i, self.last_pos.get()));
+            if self.phone_now.is_some() {
+                self.phone_stop();
+            } else if self.remote.is_some() {
                 self.remote_stop();
             } else if self.cur.is_some() {
                 self.stop(true);
             }
             self.select(o);
             let name = match o {
-                Out::Dlna => format!("DLNA {}", crate::config::DLNA_RENDERER),
+                Out::Dlna => match crate::config::dlna_renderer() {
+                    r if r.is_empty() => "DLNA".to_string(),
+                    r => format!("DLNA {r}"),
+                },
                 Out::PipeWire => "PipeWire (system output)".to_string(),
                 Out::Hdmi => format!("HDMI {}", self.device),
+                Out::Phone => "the phone running the barfoo app".to_string(),
             };
-            return self.emit(Event::Output(name));
+            self.emit(Event::Output(name));
+            if let Some((i, at)) = resume {
+                self.phone_start(i, at);
+            }
+            return;
         }
         if let Cmd::ReplayGain(g) = cmd {
             self.gain_mode = g;
@@ -716,8 +986,12 @@ impl Engine {
         if self.dlna {
             return self.remote_handle(cmd);
         }
+        if self.phone {
+            return self.phone_handle(cmd);
+        }
         match cmd {
-            Cmd::Output(_) | Cmd::Shuffle(_) | Cmd::ReplayGain(_) | Cmd::Quit(_) | Cmd::Volume(_) | Cmd::Mute(_) | Cmd::Current(_) => {}
+            Cmd::Output(_) | Cmd::Shuffle(_) | Cmd::ReplayGain(_) | Cmd::Quit(_) | Cmd::Volume(_) | Cmd::Mute(_) | Cmd::Current(_)
+            | Cmd::PhoneTarget { .. } | Cmd::PhoneReport { .. } => {}
             Cmd::Play(i) => {
                 self.order.clear();
                 self.start(i, true)
@@ -760,6 +1034,14 @@ impl Engine {
 
     fn run(mut self) {
         loop {
+            if self.phone {
+                match self.rx.recv_timeout(Duration::from_millis(500)) {
+                    Ok(cmd) => self.handle(cmd),
+                    Err(RecvTimeoutError::Timeout) => self.phone_poll(),
+                    Err(RecvTimeoutError::Disconnected) => return,
+                }
+                continue;
+            }
             if self.dlna {
                 match self.rx.recv_timeout(Duration::from_millis(500)) {
                     Ok(cmd) => self.handle(cmd),

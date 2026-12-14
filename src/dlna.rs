@@ -59,6 +59,17 @@ fn parse_hms(s: &str) -> f64 {
 
 /// Find a renderer whose name or model contains `prefer` (falls back to the first one found).
 pub fn discover(prefer: &str) -> Result<Renderer> {
+    scan(Some(prefer))?.into_iter().next().ok_or_else(|| anyhow!("no DLNA renderer answered on the network"))
+}
+
+/// Names of every renderer that answers within a few seconds, for the Settings window.
+pub fn names() -> Result<Vec<String>> {
+    Ok(scan(None)?.into_iter().map(|r| r.name).collect())
+}
+
+/// Renderers that answer an SSDP search. With `prefer`, stops at the first whose name contains
+/// it and returns that one first.
+fn scan(prefer: Option<&str>) -> Result<Vec<Renderer>> {
     let sock = UdpSocket::bind("0.0.0.0:0")?;
     sock.set_read_timeout(Some(Duration::from_millis(400)))?;
     let search = "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 1\r\n\
@@ -87,13 +98,13 @@ pub fn discover(prefer: &str) -> Result<Renderer> {
         }
         seen.push(location.clone());
         if let Ok(r) = describe(&location) {
-            if r.name.to_lowercase().contains(&prefer.to_lowercase()) {
-                return Ok(r);
+            if prefer.is_some_and(|p| r.name.to_lowercase().contains(&p.to_lowercase())) {
+                return Ok(vec![r]);
             }
             found.push(r);
         }
     }
-    found.into_iter().next().ok_or_else(|| anyhow!("no DLNA renderer answered on the network"))
+    Ok(found)
 }
 
 fn describe(location: &str) -> Result<Renderer> {

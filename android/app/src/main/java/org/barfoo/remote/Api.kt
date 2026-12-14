@@ -21,12 +21,22 @@ data class Track(
 
 data class Playlist(val id: Long, val name: String)
 
+/** What barfoo's phone output wants played: the stream at [path] on [port], for app [client]. */
+data class Stream(
+    val client: String, val gen: Long, val port: Int, val path: String, val start: Double,
+    /** The app may seek inside it itself; otherwise it begins at [start] seconds into the track. */
+    val seekable: Boolean,
+    val quality: String,
+)
+
 data class Status(
     val name: String, val state: String, val playlist: Long?, val index: Int?, val track: Track?,
     val position: Double, val duration: Double, val info: String, val output: String,
     val shuffle: Boolean, val rev: Long, val error: String,
     /** The amp's volume (0-100) and mute, when the output is the DLNA amp and it answered. */
     val volume: Int?, val muted: Boolean?,
+    /** Set while the output is a phone and something is playing. */
+    val stream: Stream?,
 )
 
 data class Hit(val playlist: Long, val index: Int, val track: Track)
@@ -90,6 +100,12 @@ class Api(private val player: Player) {
             o.getString("output"), o.getBoolean("shuffle"), o.getLong("rev"), o.getString("error"),
             if (o.isNull("volume")) null else o.optInt("volume"),
             if (o.isNull("muted")) null else o.optBoolean("muted"),
+            o.optJSONObject("stream")?.let {
+                Stream(
+                    it.getString("client"), it.getLong("gen"), it.getInt("port"), it.getString("path"),
+                    it.getDouble("start"), it.getBoolean("seekable"), it.optString("quality"),
+                )
+            },
         )
     }
 
@@ -122,6 +138,15 @@ class Api(private val player: Player) {
     fun prev() = post("prev")
     fun seek(position: Double) = post("seek", "position" to position)
     fun output(name: String) = post("output", "output" to name)
+    /** Play on this phone, app [client], at "low" or "high" quality. */
+    fun phoneOutput(client: String, quality: String) =
+        post("output", "output" to "phone", "client" to client, "quality" to quality)
+    /** Tell barfoo how stream [gen] is going on this phone. */
+    fun report(client: String, gen: Long, position: Double, state: String) =
+        post("phone/report", "client" to client, "gen" to gen, "position" to position, "state" to state)
+
+    /** The address of a stream from the player. */
+    fun streamUrl(s: Stream): String = "http://${if (player.host.contains(':')) "[${player.host}]" else player.host}:${s.port}${s.path}"
     fun shuffle(on: Boolean) = post("shuffle", "on" to on)
     fun volume(level: Int) = post("volume", "level" to level)
     fun mute(on: Boolean) = post("volume", "muted" to on)

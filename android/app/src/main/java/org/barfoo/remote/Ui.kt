@@ -1,7 +1,10 @@
 package org.barfoo.remote
 
+import android.Manifest
 import android.content.Context
 import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Canvas
@@ -167,6 +170,28 @@ fun PlayerScreen(remote: Remote, browse: () -> Unit, search: () -> Unit) {
     // 1 = new playlist, 2 = rename playlist
     var naming by remember { mutableStateOf(0) }
     var confirm by remember { mutableStateOf<Pair<String, () -> Unit>?>(null) }
+    // Asking which quality to play at on this phone.
+    var asking by remember { mutableStateOf(false) }
+    // The list of outputs is open.
+    var outputs by remember { mutableStateOf(false) }
+    val context = LocalContext.current
+    val me = remember { PhonePlayback.clientId(context) }
+    val onPhone = status?.output == "phone"
+    val mine = onPhone && status?.stream?.client == me
+    // The notification needs permission on Android 13 and later; playback works without it.
+    val notify = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {}
+    fun playHere(quality: String) {
+        if (Build.VERSION.SDK_INT >= 33) notify.launch(Manifest.permission.POST_NOTIFICATIONS)
+        val p = remote.player ?: return
+        remote.act { it.phoneOutput(me, quality) }
+        PhonePlayback.start(context, p)
+    }
+    // Back in the app while this phone is the output (after the app was closed, say): make
+    // sure the playback service is there.
+    LaunchedEffect(mine) {
+        val p = remote.player
+        if (mine && p != null && !PhonePlayback.running) PhonePlayback.start(context, p)
+    }
     BackHandler { remote.disconnect() }
 
     Column(Modifier.fillMaxSize()) {
@@ -185,21 +210,41 @@ fun PlayerScreen(remote: Remote, browse: () -> Unit, search: () -> Unit) {
                 label = { Text("Shuffle") },
             )
             Spacer(Modifier.width(8.dp))
-            // Tapping steps through the player's outputs.
-            AssistChip(
-                onClick = {
-                    val order = listOf("pipewire", "hdmi", "dlna")
-                    val next = order[(order.indexOf(status?.output ?: "pipewire") + 1) % order.size]
-                    remote.act { it.output(next) }
-                },
-                label = {
-                    Text(when (status?.output) {
-                        "dlna" -> "DLNA amp"
-                        "pipewire" -> "System"
-                        else -> "HDMI"
-                    })
-                },
-            )
+            // Tapping lists the outputs to choose from; this phone asks for a quality first.
+            Box {
+                AssistChip(
+                    onClick = { outputs = true },
+                    label = {
+                        Text(when (status?.output) {
+                            "dlna" -> "DLNA amp"
+                            "pipewire" -> "System"
+                            "phone" -> when {
+                                mine -> "This phone"
+                                status.stream != null -> "Another phone"
+                                else -> "Phone"
+                            }
+                            else -> "HDMI"
+                        } + " ▾")
+                    },
+                )
+                DropdownMenu(expanded = outputs, onDismissRequest = { outputs = false }) {
+                    listOf(
+                        "pipewire" to "System (PipeWire)",
+                        "hdmi" to "HDMI (bit-perfect)",
+                        "dlna" to "DLNA amp",
+                        "phone" to "This phone…",
+                    ).forEach { (key, label) ->
+                        val current = status?.output == key && (key != "phone" || mine)
+                        DropdownMenuItem(
+                            text = { Text(if (current) "$label ✓" else label) },
+                            onClick = {
+                                outputs = false
+                                if (key == "phone") asking = true else if (status?.output != key) remote.act { it.output(key) }
+                            },
+                        )
+                    }
+                }
+            }
             Box {
                 TextButton(onClick = { menu = true }) { Text("⋮", style = MaterialTheme.typography.titleLarge) }
                 DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
@@ -313,6 +358,33 @@ fun PlayerScreen(remote: Remote, browse: () -> Unit, search: () -> Unit) {
             }
         }
     }
+    if (asking) {
+        val current = status?.stream?.quality?.takeIf { mine }
+        AlertDialog(
+            onDismissRequest = { asking = false },
+            title = { Text("Play on this phone") },
+            text = {
+                Column {
+                    Text("Choose the quality. It keeps playing with the screen off.")
+                    Spacer(Modifier.size(12.dp))
+                    QualityChoice("Low", "MP3 (LAME V4), about 165 kbps. Light on data.", current == "low") {
+                        asking = false
+                        playHere("low")
+                    }
+                    QualityChoice(
+                        "High",
+                        "The original file when the phone plays it and it is CD quality or less; otherwise FLAC, 16-bit stereo.",
+                        current == "high",
+                    ) {
+                        asking = false
+                        playHere("high")
+                    }
+                }
+            },
+            confirmButton = {},
+            dismissButton = { TextButton(onClick = { asking = false }) { Text("Cancel") } },
+        )
+    }
     confirm?.let { (question, action) ->
         AlertDialog(
             onDismissRequest = { confirm = null },
@@ -320,6 +392,15 @@ fun PlayerScreen(remote: Remote, browse: () -> Unit, search: () -> Unit) {
             confirmButton = { TextButton(onClick = { confirm = null; action() }) { Text("Yes") } },
             dismissButton = { TextButton(onClick = { confirm = null }) { Text("No") } },
         )
+    }
+}
+
+/** One choice in the quality question. */
+@Composable
+fun QualityChoice(name: String, detail: String, current: Boolean, onClick: () -> Unit) {
+    Column(Modifier.fillMaxWidth().clickable(onClick = onClick).padding(vertical = 10.dp)) {
+        Text(if (current) "$name (now)" else name, style = MaterialTheme.typography.titleMedium)
+        Text(detail, style = MaterialTheme.typography.bodySmall)
     }
 }
 

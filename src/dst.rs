@@ -1,5 +1,8 @@
 //! DST (Direct Stream Transfer) decoder: lossless decompression of a DST frame back to the
-//! original DSD bits. Ported from libdstdec (ISO/IEC 14496-3 Subpart 10 reference structure).
+//! original DSD bits. A Rust port of libdstdec, the DST decoder derived from the ISO/IEC
+//! 14496-3 Subpart 10 reference decoder, as distributed with sacd-ripper and foo_input_sacd
+//! (Maxim V. Anisiutkin). The bit stream handling, filters and probability tables follow it;
+//! the vectorised prediction and the AVX2 build are barfoo's own. See Credits in README.md.
 //! Output is one frame of DSD, bytes interleaved by channel, most significant bit first.
 //!
 //! Every bit of every channel is predicted from the 128 bits before it by a filter, and an

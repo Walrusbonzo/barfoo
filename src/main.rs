@@ -351,7 +351,7 @@ fn main() {
                 std::env::var("BARFOO_SERVE_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(3600),
             ));
         }
-        Some("renderer") => match dlna::discover(config::DLNA_RENDERER) {
+        Some("renderer") => match dlna::discover(&config::dlna_renderer()) {
             Ok(r) if args.get(1).is_some_and(|a| a == "stop") => println!("stop: {:?}", r.stop().map_err(|e| format!("{e:#}"))),
             // renderer volume <0-100>: set the amp's volume
             Ok(r) if args.get(1).is_some_and(|a| a == "volume") && args.len() > 2 => {
