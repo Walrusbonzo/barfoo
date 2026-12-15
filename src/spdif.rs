@@ -170,7 +170,7 @@ impl Spdif {
             label: String::new(),
             expected: None,
             ended: false,
-            fmt: PcmFormat { rate: carrier, channels, bits: 16, chmap: Vec::new(), spdif: true },
+            fmt: PcmFormat { rate: carrier, channels, bits: 16, chmap: Vec::new(), spdif: Some(key) },
             codec: key.to_string(),
         }))
     }

@@ -73,9 +73,7 @@ fn choose_folder(ui: &Ui, parent: &gtk::Window, entry: &gtk::Entry) {
     });
 }
 
-fn home() -> PathBuf {
-    PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
-}
+use crate::config::home;
 
 /// Remembered dialog choices.
 struct Remember<'a>(&'a Ui, &'static str);
@@ -351,8 +349,7 @@ fn run_conversion(ui: &Rc<Ui>, tracks: Vec<Track>, s: Settings) {
     }
     if let Some(folder) = s.folder.clone() {
         open.connect_clicked(move |_| {
-            let uri = gio::File::for_path(&folder).uri();
-            let _ = gio::AppInfo::launch_default_for_uri(&uri, gio::AppLaunchContext::NONE);
+            super::actions::show_folder(&folder);
         });
     }
     // Converted files in the order of the source tracks, for "Add to new playlist".
@@ -660,7 +657,6 @@ pub fn file_ops(ui: &Rc<Ui>, preset: Option<Op>) {
         Some(Op::Move) => "Move files",
         Some(Op::Copy) => "Copy files",
         Some(Op::Rename) => "Rename files",
-        Some(Op::Link) => "Link files",
         None => "File operations",
     }, 760);
     win.set_default_height(600);

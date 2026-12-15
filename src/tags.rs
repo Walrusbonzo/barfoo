@@ -8,7 +8,6 @@ use crate::titlefmt::Fields;
 use crate::track::Track;
 use anyhow::{bail, Context, Result};
 use std::path::Path;
-use std::process::Command;
 
 /// Shown in the Properties dialog in this order, even when empty (as foobar2000 does).
 pub const STANDARD: &[(&str, &str)] = &[
@@ -248,7 +247,7 @@ pub fn write(path: &str, current: &Fields, changes: &Fields) -> Result<()> {
 }
 
 fn write_flac(path: &str, changes: &Fields) -> Result<()> {
-    let mut cmd = Command::new("metaflac");
+    let mut cmd = crate::config::tool("metaflac");
     cmd.arg("--preserve-modtime").arg("--no-utf8-convert");
     for (field, value) in changes {
         let key = vorbis_key(field);
@@ -387,7 +386,7 @@ fn write_ffmpeg(path: &str, current: &Fields, changes: &Fields) -> Result<()> {
     let merged = with_partners(current, changes);
     let p = Path::new(path);
     let tmp = p.with_file_name(format!(".{}.barfoo-tags.{}", p.file_stem().unwrap_or_default().to_string_lossy(), ext(path)));
-    let mut cmd = Command::new("ffmpeg");
+    let mut cmd = crate::config::tool("ffmpeg");
     cmd.args(["-nostdin", "-v", "error", "-y", "-i"]).arg(path).args(["-map", "0", "-c", "copy", "-map_metadata", "0"]);
     let ogg = matches!(ext(path).as_str(), "ogg" | "oga" | "opus");
     for (k, v) in ffmpeg_pairs(&merged) {
@@ -462,7 +461,7 @@ fn write_mp4_freeform(path: &str, fields: &Fields) -> Result<()> {
 fn remux(path: &str, extra: &[&str], keep_tags: bool) -> Result<()> {
     let p = Path::new(path);
     let tmp = p.with_file_name(format!(".{}.barfoo-tmp.{}", p.file_stem().unwrap_or_default().to_string_lossy(), ext(path)));
-    let mut cmd = Command::new("ffmpeg");
+    let mut cmd = crate::config::tool("ffmpeg");
     cmd.args(["-nostdin", "-v", "error", "-y", "-i"]).arg(path).args(["-c", "copy"]);
     if keep_tags {
         cmd.args(["-map", "0", "-map_metadata", "0"]);
@@ -493,7 +492,7 @@ fn remux(path: &str, extra: &[&str], keep_tags: bool) -> Result<()> {
 }
 
 fn metaflac(path: &str, args: &[&str]) -> Result<()> {
-    let out = Command::new("metaflac").arg("--preserve-modtime").args(args).arg(path).output().context("run metaflac")?;
+    let out = crate::config::tool("metaflac").arg("--preserve-modtime").args(args).arg(path).output().context("run metaflac")?;
     if !out.status.success() {
         bail!("metaflac: {}", String::from_utf8_lossy(&out.stderr).trim());
     }
@@ -618,7 +617,7 @@ pub fn extract_cover(path: &str) -> Result<Option<std::path::PathBuf>> {
     let index = pic.index().to_string();
     drop(ictx);
     let dest = dir.join(format!("folder.{ext}"));
-    let out = Command::new("ffmpeg")
+    let out = crate::config::tool("ffmpeg")
         .args(["-nostdin", "-v", "error", "-n", "-i"])
         .arg(path)
         .args(["-map", &format!("0:{index}"), "-c", "copy", "-frames:v", "1", "-f", "image2"])

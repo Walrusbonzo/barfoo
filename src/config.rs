@@ -1,6 +1,7 @@
 //! Configuration. Choices that depend on the machine and the network (the music folders, the
-//! ALSA device, the DLNA renderer) are set in the Settings window (right-click > Configuration)
-//! and kept in `$XDG_CONFIG_HOME/barfoo/config` (normally `~/.config/barfoo/config`), one
+//! ALSA device, the DLNA renderer) are set in the Settings window (right-click > Settings)
+//! and kept in `$XDG_CONFIG_HOME/barfoo/config` (normally `~/.config/barfoo/config`; on Windows
+//! `%APPDATA%\barfoo\config`), one
 //! `key = value` per line. Environment variables override them: BARFOO_LIBRARY,
 //! BARFOO_DEVICE, BARFOO_RENDERER. The rest of the settings below are fixed: change them here
 //! and rebuild.
@@ -37,8 +38,9 @@ pub const DSD_PCM_RATE: u32 = 176400;
 pub const DSD_GAIN_DB: f64 = 0.0;
 
 /// ALSA device for the System output: PipeWire's ALSA plugin, which hands the stream to
-/// PipeWire to convert for whatever the desktop's sink is.
-pub const PIPEWIRE_DEVICE: &str = "pipewire";
+/// PipeWire to convert for whatever the desktop's sink is. On Windows, its default
+/// device through its mixer (the device name "default" is the same one, used exclusively).
+pub const PIPEWIRE_DEVICE: &str = if cfg!(windows) { "system" } else { "pipewire" };
 
 /// Port of the remote-control API used by the companion app (advertised over mDNS).
 pub const REMOTE_PORT: u16 = 8974;
@@ -50,8 +52,16 @@ pub const AUDIO_EXTS: &[&str] = &[
     "mka", "tak", "wma", "mpc", "iso", "cue",
 ];
 
+/// A base folder: the XDG variable if set, else Windows' own, else `rest` in the home directory.
+fn base_dir(xdg: &str, windows: &str, rest: &str) -> PathBuf {
+    std::env::var_os(xdg)
+        .or_else(|| std::env::var_os(windows).filter(|_| cfg!(windows)))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home().join(rest))
+}
+
 fn config_home() -> PathBuf {
-    std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or_else(|| home().join(".config"))
+    base_dir("XDG_CONFIG_HOME", "APPDATA", ".config")
 }
 
 /// Where the settings file is (it need not exist).
@@ -67,8 +77,13 @@ pub struct Settings {
     pub library: Vec<String>,
     /// ALSA device. Empty: the HDMI output whose ELD advertises the most capability.
     pub device: String,
-    /// DLNA renderer name or model. Empty: the first renderer found.
+    /// DLNA renderer name or model: the one last chosen as the output. Empty: the first found.
     pub dlna_renderer: String,
+    /// The renderers found by searching the network, each offered as an output.
+    pub dlna_devices: Vec<crate::dlna::Device>,
+    /// The user's own names for renderers: (`Device::id`, name). Only for showing: everything
+    /// else goes by the id, or the name the device gives itself.
+    pub dlna_names: Vec<(String, String)>,
 }
 
 impl Settings {
@@ -79,6 +94,16 @@ impl Settings {
                 "library" if !v.is_empty() => s.library.push(v),
                 "device" => s.device = v,
                 "dlna_renderer" => s.dlna_renderer = v,
+                "dlna_device" => {
+                    if let Some((id, name)) = v.split_once(" | ") {
+                        s.dlna_devices.push(crate::dlna::Device { id: id.into(), name: name.into() });
+                    }
+                }
+                "dlna_name" => {
+                    if let Some((id, name)) = v.split_once(" | ") {
+                        s.dlna_names.push((id.into(), name.into()));
+                    }
+                }
                 _ => {}
             }
         }
@@ -86,7 +111,7 @@ impl Settings {
     }
 
     fn to_text(&self) -> String {
-        let mut t = String::from("# barfoo settings, written by its Settings window (right-click > Configuration).\n");
+        let mut t = String::from("# barfoo settings, written by its Settings window (right-click > Settings).\n");
         for l in &self.library {
             t += &format!("library = {l}\n");
         }
@@ -95,6 +120,14 @@ impl Settings {
         }
         if !self.dlna_renderer.is_empty() {
             t += &format!("dlna_renderer = {}\n", self.dlna_renderer);
+        }
+        // Ids and names come from the network: nothing in them may start a line of its own.
+        let pair = |id: &str, name: &str| format!("{id} | {name}").replace(|c: char| c.is_control(), " ");
+        for d in &self.dlna_devices {
+            t += &format!("dlna_device = {}\n", pair(&d.id, &d.name));
+        }
+        for (id, name) in &self.dlna_names {
+            t += &format!("dlna_name = {}\n", pair(id, name));
         }
         t
     }
@@ -140,14 +173,28 @@ fn parse(text: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-fn home() -> PathBuf {
-    PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
+/// A command-line tool to run. On Windows it gets no console window of its own, which would
+/// otherwise pop up for each one while the player's window is open.
+pub fn tool(name: &str) -> std::process::Command {
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let mut c = std::process::Command::new(name);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        c.creation_flags(CREATE_NO_WINDOW);
+    }
+    c
+}
+
+pub fn home() -> PathBuf {
+    PathBuf::from(std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).unwrap_or_default())
 }
 
 /// `~/x` and `~` mean the home directory.
 pub fn expand(p: &str) -> PathBuf {
     match p.strip_prefix('~') {
-        Some(rest) if rest.is_empty() || rest.starts_with('/') => home().join(rest.trim_start_matches('/')),
+        Some(rest) if rest.is_empty() || rest.starts_with(std::path::is_separator) => home().join(rest.trim_start_matches(std::path::is_separator)),
         _ => PathBuf::from(p),
     }
 }
@@ -168,20 +215,22 @@ pub fn dlna_renderer() -> String {
     overridden("BARFOO_RENDERER").unwrap_or_else(|| settings().dlna_renderer).trim().to_string()
 }
 
+/// What to call the renderer `id`: the user's name for it, else its own.
+pub fn dlna_label(id: &str, own: &str) -> String {
+    settings().dlna_names.into_iter().find(|(i, _)| i == id).map_or_else(|| own.to_string(), |(_, n)| n)
+}
+
 pub fn data_dir() -> PathBuf {
-    let base = std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/share"));
-    let dir = base.join("barfoo");
+    let dir = base_dir("XDG_DATA_HOME", "LOCALAPPDATA", ".local/share").join("barfoo");
     let _ = std::fs::create_dir_all(&dir);
     dir
 }
 
-/// Folders the companion app may browse and add from (BARFOO_LIBRARY: separated by ':').
+/// Folders the companion app may browse and add from (BARFOO_LIBRARY: separated by ':', on Windows by ';').
 /// Default: the user's music folder.
 pub fn library() -> Vec<PathBuf> {
     let given = match overridden("BARFOO_LIBRARY") {
-        Some(v) => v.split(':').map(str::to_string).collect(),
+        Some(v) => v.split(if cfg!(windows) { ';' } else { ':' }).map(str::to_string).collect(),
         None => settings().library,
     };
     let dirs: Vec<PathBuf> = given.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).map(expand).collect();
@@ -219,8 +268,10 @@ mod tests {
 
     #[test]
     fn settings_round_trip() {
-        let s = Settings { library: vec!["~/Music".into(), "/mnt/a b #2".into()], device: "hw:0,3".into(), dlna_renderer: "My Amp".into() };
+        let s = Settings { library: vec!["~/Music".into(), "/mnt/a b #2".into()], device: "hw:0,3".into(), dlna_renderer: "My Amp".into(), dlna_devices: vec![crate::dlna::Device { id: "uuid:1-2".into(), name: "My Amp = big | loud (X1)".into() }], dlna_names: vec![("uuid:1-2".into(), "Den | é = 1".into())] };
         assert_eq!(Settings::from_text(&s.to_text()), s);
+        let odd = Settings { dlna_devices: vec![crate::dlna::Device { id: "a".into(), name: "b\ndevice = c".into() }], ..Default::default() };
+        assert_eq!(Settings::from_text(&odd.to_text()).device, "");
         assert_eq!(Settings::from_text(&Settings::default().to_text()), Settings::default());
     }
     #[test]

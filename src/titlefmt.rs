@@ -188,11 +188,14 @@ fn call(name: &str, args: &[(String, bool, bool)]) -> (String, bool) {
 }
 
 /// Make a formatted name safe as a relative path: no empty, "." or ".." parts, no NUL, and
-/// no part longer than the file system allows.
+/// no part longer than the file system allows. On Windows, also none of the characters it
+/// doesn't allow in names.
 pub fn sanitize(path: &str) -> String {
     path.split('/')
         .map(|p| {
-            let p = p.replace('\0', "").trim().to_string();
+            let p = p.replace('\0', "");
+            let p = if cfg!(windows) { p.replace(['<', '>', ':', '"', '\\', '|', '?', '*'], "-") } else { p };
+            let p = p.trim().to_string();
             let p = if p.is_empty() || p == "." || p == ".." { "_".to_string() } else { p };
             let mut cut = p.len().min(200);
             while !p.is_char_boundary(cut) {
@@ -224,5 +227,7 @@ mod tests {
         assert_eq!(format("$if(%genre%,yes,no) %genre%", &f), "no ?");
         assert_eq!(format("it''s $if2(%genre%,%album%)", &f), "it's Back in Black");
         assert_eq!(sanitize(" a/../b./"), "a/_/b/_");
+        let odd = if cfg!(windows) { "A- B-/C-D" } else { "A: B?/C\\D" };
+        assert_eq!(sanitize("A: B?/C\\D"), odd);
     }
 }

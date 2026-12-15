@@ -146,11 +146,18 @@ pub enum Mode {
     ByFolders,
 }
 
+/// What tracks of one album have in common, by the chosen rule (None: no albums).
 pub fn album_key(mode: Mode, t: &Track, f: &Fields) -> Option<String> {
     match mode {
         Mode::Tracks => None,
         Mode::SingleAlbum => Some(String::new()),
-        Mode::ByTags => Some(crate::titlefmt::format("%album artist% | %album%", f)),
+        // Each format of an album is an album of its own, as in `sort`: a stereo and a 5.1 mix
+        // with the same tags differ in loudness.
+        Mode::ByTags => Some(format!(
+            "{} | {} {} {} {} {}",
+            crate::titlefmt::format("%album artist% | %album%", f),
+            t.codec, t.bits, t.rate, t.channels, crate::sort::disc_part(t)
+        )),
         Mode::ByFolders => Some(std::path::Path::new(&t.path).parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default()),
     }
 }
@@ -217,5 +224,19 @@ mod tests {
         let l = loudness(&blocks).unwrap();
         // 0.5 amplitude = -6.02 dBFS peak, -9.03 dB mean square; K-weighting adds ~+0.69 at 1 kHz.
         assert!((l - (-9.03 - 0.691 + 0.691)).abs() < 0.1, "{l}");
+    }
+
+    #[test]
+    fn albums_by_tags_split_by_format() {
+        let f = Fields::from([("album".to_string(), "X".to_string()), ("artist".to_string(), "A".to_string())]);
+        let t = |path: &str, subtrack, bits, channels| Track { path: path.into(), subtrack, codec: "flac".into(), bits, rate: 96000, channels, ..Default::default() };
+        let key = |t: Track| album_key(Mode::ByTags, &t, &f);
+        let stereo = key(t("/a/1.flac", 0, 24, 2));
+        assert_eq!(stereo, key(t("/b/2.flac", 0, 24, 2)));
+        assert_ne!(stereo, key(t("/a/1.flac", 0, 24, 6)));
+        assert_ne!(stereo, key(t("/a/1.flac", 0, 16, 2)));
+        // Two parts of a disc image, alike in format.
+        assert_eq!(key(t("/d.iso", 101, 24, 2)), key(t("/d.iso", 102, 24, 2)));
+        assert_ne!(key(t("/d.iso", 101, 24, 2)), key(t("/d.iso", 201, 24, 2)));
     }
 }
