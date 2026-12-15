@@ -2,6 +2,7 @@
 //! `tracknumber`, `totaltracks`, ...) as the common vocabulary. FLAC is edited in place with
 //! metaflac; MP3, MP4/M4A, WavPack and Ogg/Opus are rewritten by FFmpeg with the audio copied
 //! untouched.
+#![cfg_attr(not(feature = "gui"), allow(dead_code))]
 
 use crate::titlefmt::Fields;
 use crate::track::Track;

@@ -1,5 +1,6 @@
 //! The playlist columns that can be shown: foobar2000's standard set plus format and
 //! ReplayGain columns. Chosen by right-clicking the column headings.
+#![cfg_attr(not(feature = "gui"), allow(dead_code))]
 
 use crate::track::{fmt_time, Track};
 

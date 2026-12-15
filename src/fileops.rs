@@ -1,5 +1,6 @@
 //! Moving, copying and renaming files by a title-formatting pattern, after foobar2000's
 //! File Operations: plan first (shown as a preview), then carry out file by file.
+#![cfg_attr(not(feature = "gui"), allow(dead_code))]
 
 use crate::titlefmt;
 use crate::track::Track;

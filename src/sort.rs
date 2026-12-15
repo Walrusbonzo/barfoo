@@ -3,6 +3,7 @@
 //! An album is its name together with its format (codec, bits, sample rate, channels), so two
 //! releases of the same album in different formats (a 16/44.1 stereo FLAC and a DSD 5.1 SACD,
 //! say) sort as separate albums instead of interleaving track by track.
+#![cfg_attr(not(feature = "gui"), allow(dead_code))]
 
 use crate::track::Track;
 use std::cmp::Ordering;

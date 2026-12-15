@@ -5,6 +5,7 @@
 //! Untouched audio stays bit-exact: when no remix, resample or bit-depth reduction is
 //! asked for, samples go to the encoder as decoded. Otherwise the work is done in 64-bit
 //! float and quantised once at the end, with TPDF dither below 32 bits.
+#![cfg_attr(not(feature = "gui"), allow(dead_code))]
 
 use crate::decode::{Decoder, PcmFormat};
 use ffmpeg_next as ff;

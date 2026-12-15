@@ -1,5 +1,6 @@
 //! Playback thread: decodes the queue and feeds ALSA. Consecutive tracks with the same PCM
 //! format share one open device stream, which is what makes playback gapless.
+#![cfg_attr(not(feature = "gui"), allow(dead_code))]
 
 use crate::decode::Stream;
 use crate::output::AlsaOut;

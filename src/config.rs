@@ -4,6 +4,7 @@
 //! `key = value` per line. Environment variables override them: BARFOO_LIBRARY,
 //! BARFOO_DEVICE, BARFOO_RENDERER. The rest of the settings below are fixed: change them here
 //! and rebuild.
+#![cfg_attr(not(feature = "gui"), allow(dead_code))]
 
 use std::path::PathBuf;
 use std::sync::RwLock;
