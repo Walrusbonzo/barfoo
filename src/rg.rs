@@ -1,6 +1,7 @@
 //! ReplayGain 2.0 scanning: ITU-R BS.1770 loudness (K-weighting, 400 ms blocks with 75 %
 //! overlap, absolute and relative gating) against the -18 LUFS reference, and sample peak.
 //! Album gain gates the blocks of all the album's tracks together, not an average.
+#![cfg_attr(not(feature = "gui"), allow(dead_code))]
 
 use crate::decode::Decoder;
 use crate::titlefmt::Fields;

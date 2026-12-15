@@ -1,4 +1,5 @@
 //! Playlists persisted in SQLite (WAL, one transaction per batch).
+#![cfg_attr(not(feature = "gui"), allow(dead_code))]
 
 use crate::track::Track;
 use anyhow::Result;

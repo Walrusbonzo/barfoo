@@ -1,4 +1,5 @@
 //! DLNA/UPnP control point: SSDP discovery of a MediaRenderer and AVTransport control.
+#![cfg_attr(not(feature = "gui"), allow(dead_code))]
 
 use anyhow::{anyhow, bail, Result};
 use std::io::{Read, Write};
