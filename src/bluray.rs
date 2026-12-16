@@ -94,6 +94,43 @@ struct MetaDl {
 }
 
 #[repr(C)]
+struct DiscInfo {
+    bluray_detected: u8,
+    disc_name: *const c_char,
+    udf_volume_id: *const c_char,
+    disc_id: [u8; 20],
+    no_menu_support: u8,
+    first_play_supported: u8,
+    top_menu_supported: u8,
+    num_titles: u32,
+    titles: *const c_void,
+    first_play: *const c_void,
+    top_menu: *const c_void,
+    num_hdmv_titles: u32,
+    num_bdj_titles: u32,
+    num_unsupported_titles: u32,
+    bdj_detected: u8,
+    bdj_supported: u8,
+    libjvm_detected: u8,
+    bdj_handled: u8,
+    bdj_org_id: [c_char; 9],
+    bdj_disc_id: [c_char; 33],
+    video_format: u8,
+    frame_rate: u8,
+    content_exist_3d: u8,
+    initial_output_mode_preference: u8,
+    provider_data: [u8; 32],
+    aacs_detected: u8,
+    libaacs_detected: u8,
+    aacs_handled: u8,
+    aacs_error_code: c_int,
+    aacs_mkbv: c_int,
+    bdplus_detected: u8,
+    libbdplus_detected: u8,
+    bdplus_handled: u8,
+}
+
+#[repr(C)]
 struct Bluray {
     _private: [u8; 0],
 }
@@ -109,6 +146,7 @@ extern "C" {
     fn bd_select_playlist(bd: *mut Bluray, playlist: u32) -> c_int;
     fn bd_seek_time(bd: *mut Bluray, tick: u64) -> i64;
     fn bd_tell_time(bd: *mut Bluray) -> u64;
+    fn bd_get_disc_info(bd: *mut Bluray) -> *const DiscInfo;
     fn bd_get_meta(bd: *mut Bluray) -> *const MetaDl;
     fn bd_set_debug_mask(mask: u32);
     fn bd_read_file(bd: *mut Bluray, path: *const c_char, data: *mut *mut c_void, size: *mut i64) -> c_int;
@@ -340,6 +378,36 @@ pub fn open_disc(path: &str) -> Result<Disc> {
     Ok(Disc { name: bd.name(), titles })
 }
 
+/// Why an encrypted disc can't be played. libbluray uses libaacs by itself when it is
+/// installed (barfoo doesn't come with it) and says how that went.
+pub fn encryption(path: &str) -> String {
+    let info = Handle::open(path).ok().and_then(|bd| unsafe { bd_get_disc_info(bd.0).as_ref() }.map(|i| {
+        let aacs = (i.libaacs_detected != 0, i.aacs_handled != 0, i.aacs_error_code);
+        (aacs, i.bdplus_detected != 0 && i.bdplus_handled == 0)
+    }));
+    let why = match info {
+        Some((aacs, bdplus)) => encryption_reason(aacs, bdplus),
+        None => "it couldn't be decrypted",
+    };
+    format!("the disc is encrypted (AACS copy protection): {why}")
+}
+
+/// `aacs`: whether libaacs was found, whether it opened the disc, and its error code
+/// (BD_AACS_* in bluray.h). `bdplus`: the disc has BD+ protection that nothing handles.
+fn encryption_reason((found, handled, code): (bool, bool, c_int), bdplus: bool) -> &'static str {
+    match code {
+        _ if !found => "reading it needs libaacs, which isn't installed",
+        _ if handled && bdplus => "it also has BD+ protection, which needs libbdplus",
+        _ if handled => "libaacs opened it, but its music still couldn't be read",
+        -1 => "libaacs found its key files missing or damaged",
+        -2 => "libaacs is installed but has no key file (KEYDB.cfg)",
+        -3 => "libaacs is installed but has no key for this disc",
+        -4 | -5 => "libaacs is installed but has no valid certificate",
+        -6 => "libaacs couldn't get what it needs from the disc drive",
+        _ => "libaacs is installed but couldn't decrypt it",
+    }
+}
+
 /// Files from the disc (relative to its root, e.g. "BDMV/PLAYLIST/00000.mpls").
 pub fn read_files(path: &str, names: &[String]) -> Result<Vec<Vec<u8>>> {
     let bd = Handle::open(path)?;
@@ -417,4 +485,19 @@ pub fn open_input(path: &str, playlist: u32, pid: u16) -> Result<(ffmpeg_next::f
         }
     }
     Ok((ictx, idx))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::encryption_reason;
+
+    #[test]
+    fn encryption_reasons() {
+        // Without libaacs nothing else libbluray reports means anything.
+        assert!(encryption_reason((false, false, 0), true).contains("isn't installed"));
+        assert!(encryption_reason((true, false, -2), false).contains("KEYDB.cfg"));
+        assert!(encryption_reason((true, false, -3), false).contains("no key for this disc"));
+        assert!(encryption_reason((true, true, 0), true).contains("libbdplus"));
+        assert!(encryption_reason((true, true, 0), false).contains("still couldn't be read"));
+    }
 }

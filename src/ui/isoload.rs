@@ -1,4 +1,4 @@
-//! ISO Track Loading: the window where the formats of SACD, DVD-Audio and Blu-ray discs are
+//! ISO Track Loading: the Settings tab where the formats of SACD, DVD-Audio and Blu-ray discs are
 //! put in priority order (see `isoformat`), for discs added to a playlist from then on.
 
 use super::Ui;
@@ -166,84 +166,81 @@ impl Ranking {
     }
 }
 
-pub fn open(ui: &Rc<Ui>) {
-    let p = isoformat::prefs();
-    let known = isoformat::known();
-    let multi = Ranking::new(isoformat::ordered(&p.multi, &known, true));
-    let stereo = Ranking::new(isoformat::ordered(&p.stereo, &known, false));
+/// The tab, and the choices in it.
+pub struct Tab {
+    pub root: gtk::Box,
+    all: gtk::CheckButton,
+    both: gtk::CheckButton,
+    multi: Rc<Ranking>,
+    stereo: Rc<Ranking>,
+}
 
-    let win = gtk::Window::builder().title("ISO Track Loading").transient_for(&ui.win).modal(true).default_width(900).default_height(560).build();
-    let root = gtk::Box::new(gtk::Orientation::Vertical, 10);
-    for m in [gtk::Box::set_margin_top, gtk::Box::set_margin_bottom, gtk::Box::set_margin_start, gtk::Box::set_margin_end] {
-        m(&root, 14);
-    }
-    let about = gtk::Label::new(Some(
-        "Which version of an SACD, DVD-Audio or Blu-ray disc is loaded when it is added to a playlist: the format \
-         highest in the list that the disc has. Discs already in a playlist stay as they are. Drag a format, or \
-         select it and use the arrows, to change the order.",
-    ));
-    about.set_wrap(true);
-    about.set_xalign(0.0);
-    about.set_max_width_chars(110);
-    root.append(&about);
-    let all = gtk::CheckButton::with_label("Load all tracks");
-    all.set_active(p.all);
-    all.set_tooltip_text(Some("Ticked: a disc added to a playlist lists every version on it (every SACD area, DVD-Audio title and Blu-ray audio stream), and the lists below are not used."));
-    root.append(&all);
-    let both = gtk::CheckButton::with_label("Multi-channel and Stereo?");
-    both.set_active(p.both);
-    both.set_tooltip_text(Some(
-        "Ticked: load the top multi-channel format and the top stereo format. Unticked: only the top multi-channel \
-         format (a disc with no multi-channel version still gets its stereo one).",
-    ));
-    root.append(&both);
-    let lists = gtk::Box::new(gtk::Orientation::Horizontal, 18);
-    lists.set_homogeneous(true);
-    lists.set_vexpand(true);
-    lists.append(&multi.panel("Multi-channel"));
-    let stereo_panel = stereo.panel("Stereo");
-    stereo_panel.set_visible(p.both);
-    lists.append(&stereo_panel);
-    root.append(&lists);
-    {
-        let sp = stereo_panel.clone();
-        both.connect_toggled(move |b| sp.set_visible(b.is_active()));
-    }
-    // With every version loaded the choices below don't apply: shown greyed out.
-    let follow = {
-        let (both, lists) = (both.clone(), lists.clone());
-        move |on: bool| {
-            both.set_sensitive(!on);
-            lists.set_sensitive(!on);
+impl Tab {
+    pub fn new() -> Self {
+        let p = isoformat::prefs();
+        let known = isoformat::known();
+        let multi = Ranking::new(isoformat::ordered(&p.multi, &known, true));
+        let stereo = Ranking::new(isoformat::ordered(&p.stereo, &known, false));
+
+        let root = super::settings::page(10);
+        let about = gtk::Label::new(Some(
+            "Which version of an SACD, DVD-Audio or Blu-ray disc is loaded when it is added to a playlist: the format \
+             highest in the list that the disc has. Discs already in a playlist stay as they are. Drag a format, or \
+             select it and use the arrows, to change the order.",
+        ));
+        about.set_wrap(true);
+        about.set_xalign(0.0);
+        about.set_max_width_chars(110);
+        root.append(&about);
+        let all = gtk::CheckButton::with_label("Load all tracks");
+        all.set_active(p.all);
+        all.set_tooltip_text(Some("Ticked: a disc added to a playlist lists every version on it (every SACD area, DVD-Audio title and Blu-ray audio stream), and the lists below are not used."));
+        root.append(&all);
+        let both = gtk::CheckButton::with_label("Multi-channel and Stereo?");
+        both.set_active(p.both);
+        both.set_tooltip_text(Some(
+            "Ticked: load the top multi-channel format and the top stereo format. Unticked: only the top multi-channel \
+             format (a disc with no multi-channel version still gets its stereo one).",
+        ));
+        root.append(&both);
+        let lists = gtk::Box::new(gtk::Orientation::Horizontal, 18);
+        lists.set_homogeneous(true);
+        lists.set_vexpand(true);
+        lists.append(&multi.panel("Multi-channel"));
+        let stereo_panel = stereo.panel("Stereo");
+        stereo_panel.set_visible(p.both);
+        lists.append(&stereo_panel);
+        root.append(&lists);
+        {
+            let sp = stereo_panel.clone();
+            both.connect_toggled(move |b| sp.set_visible(b.is_active()));
         }
-    };
-    follow(p.all);
-    all.connect_toggled(move |a| follow(a.is_active()));
-    let bbox = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    bbox.set_halign(gtk::Align::End);
-    let cancel = gtk::Button::with_label("Cancel");
-    let save = gtk::Button::with_label("Save");
-    save.add_css_class("suggested-action");
-    bbox.append(&cancel);
-    bbox.append(&save);
-    root.append(&bbox);
-    win.set_child(Some(&root));
-    {
-        let w = win.clone();
-        cancel.connect_clicked(move |_| w.close());
+        // With every version loaded the choices below don't apply: shown greyed out.
+        let follow = {
+            let (both, lists) = (both.clone(), lists.clone());
+            move |on: bool| {
+                both.set_sensitive(!on);
+                lists.set_sensitive(!on);
+            }
+        };
+        follow(p.all);
+        all.connect_toggled(move |a| follow(a.is_active()));
+        Tab { root, all, both, multi, stereo }
     }
-    {
-        let (ui, w) = (ui.clone(), win.clone());
-        save.connect_clicked(move |_| {
-            let p = Prefs { all: all.is_active(), both: both.is_active(), multi: multi.items.borrow().clone(), stereo: stereo.items.borrow().clone() };
-            let db = ui.db.borrow();
-            db.set_setting(isoformat::KEY_ALL, if p.all { "1" } else { "0" });
-            db.set_setting(isoformat::KEY_BOTH, if p.both { "1" } else { "0" });
-            db.set_setting(isoformat::KEY_MULTI, &p.multi.join("\n"));
-            db.set_setting(isoformat::KEY_STEREO, &p.stereo.join("\n"));
-            isoformat::set_prefs(p);
-            w.close();
-        });
+
+    /// Keep the choices, for discs added from now on.
+    pub fn save(&self, ui: &Ui) {
+        let p = Prefs {
+            all: self.all.is_active(),
+            both: self.both.is_active(),
+            multi: self.multi.items.borrow().clone(),
+            stereo: self.stereo.items.borrow().clone(),
+        };
+        let db = ui.db.borrow();
+        db.set_setting(isoformat::KEY_ALL, if p.all { "1" } else { "0" });
+        db.set_setting(isoformat::KEY_BOTH, if p.both { "1" } else { "0" });
+        db.set_setting(isoformat::KEY_MULTI, &p.multi.join("\n"));
+        db.set_setting(isoformat::KEY_STEREO, &p.stereo.join("\n"));
+        isoformat::set_prefs(p);
     }
-    win.present();
 }

@@ -1,12 +1,15 @@
 //! Minimal HTTP server that feeds tracks to a DLNA renderer. Formats the renderer accepts are
 //! served as the original file (bit-identical by definition); everything else is decoded and
-//! streamed as WAV at the source's rate, depth and channel count.
+//! streamed as WAV, at the source's rate, depth and channel count where the renderer takes them.
+//! What it accepts comes from its tested profile (profile.rs); a renderer that has not been
+//! tested gets the fixed rules in `untested_mime`.
 
-use crate::decode::Decoder;
+use crate::decode::{Decoder, PcmFormat};
+use crate::profile::{Format, WavSpec};
 use crate::track::Track;
 use anyhow::Result;
 use ffmpeg_next as ff;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{TcpListener, TcpStream};
@@ -15,10 +18,10 @@ use std::sync::{Arc, Mutex};
 
 const DLNA_FEATURES: &str = "DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000";
 
-/// MIME type when the renderer can take the file as it is. Both the container and the codec
+/// For a renderer without a profile: MIME type when it can take the file as it is. Both the container and the codec
 /// inside it must be ones the renderer plays (an .m4a holding E-AC3 is not).
-fn native_mime(track: &Track) -> Option<&'static str> {
-    if track.subtrack != 0 || std::env::var("BARFOO_DLNA_FORCE_WAV").is_ok_and(|v| v == "1") {
+fn untested_mime(track: &Track) -> Option<&'static str> {
+    if track.subtrack != 0 {
         return None;
     }
     let ext = track.path.rsplit('.').next()?.to_ascii_lowercase();
@@ -57,6 +60,20 @@ pub struct Published {
     pub spans: bool,
 }
 
+/// The WAV for a renderer without a profile: as the source, within what the renderer barfoo was
+/// developed with plays.
+const UNTESTED_WAV: WavSpec = WavSpec { max_rate: crate::config::DLNA_MAX_RATE, bits: 0, channels: 0 };
+
+/// A way of sending a track that the format test asks for.
+#[derive(Clone, Copy, Debug)]
+pub enum Form {
+    /// The file as it is.
+    Original,
+    /// Native DSD in a DSF made by barfoo.
+    Dsf,
+    Wav(WavSpec),
+}
+
 #[derive(Clone, Copy)]
 enum Delivery {
     /// The file as it is, with this MIME type.
@@ -67,7 +84,7 @@ enum Delivery {
     /// for an SACD, running on to track `last` of the same area.
     Dsf { last: u32 },
     /// Decoded and streamed as WAV.
-    Wav,
+    Wav(WavSpec),
     /// Encoded as it is sent, for the companion app's phone output. The URL may ask for a
     /// start point (`?start=<seconds>`), since a stream made on the fly can't be seeked in.
     Encoded(crate::convert::StreamKind),
@@ -128,7 +145,7 @@ fn phone_mime(track: &Track) -> Option<&'static str> {
 }
 
 /// A DTS-CD rip: looks like 16-bit stereo PCM, but sent as it is plays as noise.
-fn disguised_dts(track: &Track) -> bool {
+pub fn disguised_dts(track: &Track) -> bool {
     track.bits == 16
         && track.channels == 2
         && matches!(track.rate, 44100 | 48000)
@@ -138,9 +155,15 @@ fn disguised_dts(track: &Track) -> bool {
 /// Published tracks, with whether each is sent as its original file.
 type Items = Arc<Mutex<HashMap<u64, (Arc<Track>, Delivery)>>>;
 
+/// Ids of the tracks that have been asked for.
+type Fetched = Arc<Mutex<HashSet<u64>>>;
+
 pub struct Server {
     pub port: u16,
     items: Items,
+    fetched: Fetched,
+    /// Id of the renderer served, whose profile says what to send.
+    device: Mutex<String>,
     next_id: AtomicU64,
 }
 
@@ -149,16 +172,27 @@ impl Server {
         let listener = TcpListener::bind(("0.0.0.0", port)).or_else(|_| TcpListener::bind(("0.0.0.0", 0)))?;
         let port = listener.local_addr()?.port();
         let items: Items = Arc::default();
-        let shared = items.clone();
+        let fetched: Fetched = Arc::default();
+        let (shared, asked) = (items.clone(), fetched.clone());
         std::thread::Builder::new().name("httpd".into()).spawn(move || {
             for conn in listener.incoming().flatten() {
-                let items = shared.clone();
+                let (items, asked) = (shared.clone(), asked.clone());
                 std::thread::spawn(move || {
-                    let _ = serve(conn, &items);
+                    let _ = serve(conn, &items, &asked);
                 });
             }
         })?;
-        Ok(Server { port, items, next_id: AtomicU64::new(1) })
+        Ok(Server { port, items, fetched, device: Mutex::default(), next_id: AtomicU64::new(1) })
+    }
+
+    /// Send what this renderer's profile says it plays.
+    pub fn set_device(&self, id: &str) {
+        *self.device.lock().unwrap() = id.to_string();
+    }
+
+    /// Has the track published at `path` been asked for?
+    pub fn fetched(&self, path: &str) -> bool {
+        item_id(path).is_some_and(|id| self.fetched.lock().unwrap().contains(&id))
     }
 
     /// Make a track fetchable. Only published tracks can be requested; nothing else on disk.
@@ -169,30 +203,44 @@ impl Server {
     /// Like `publish`, but an SACD track sent as native DSD runs on through track `last` of the
     /// same area in one DSF (the renderer pauses between DSD files; one file plays seamlessly).
     pub fn publish_span(&self, track: &Arc<Track>, last: u32) -> Published {
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let mut delivery = native_mime(track).map(Delivery::Original).unwrap_or(Delivery::Wav);
-        let ext = track.path.rsplit('.').next().unwrap_or("bin").to_ascii_lowercase();
+        let (delivery, dsf_channels) = self.choose(track, last);
+        self.put(track, delivery, dsf_channels)
+    }
+
+    /// Publish a track in one particular form, for the format test. None when it can't be made.
+    pub fn publish_as(&self, track: &Arc<Track>, form: Form) -> Option<Published> {
+        let (delivery, channels) = match form {
+            Form::Original => (Delivery::Original(Format::of(track)?.mime()?), None),
+            Form::Dsf => as_dsf(track, track.subtrack)?,
+            Form::Wav(spec) => (Delivery::Wav(spec), None),
+        };
+        Some(self.put(track, delivery, channels))
+    }
+
+    /// How a track goes to the renderer: the original file, else native DSD, else WAV.
+    fn choose(&self, track: &Track, last: u32) -> Choice {
+        let profile = crate::profile::load(&self.device.lock().unwrap());
         // A DTS-CD rip looks like ordinary 16-bit stereo PCM; sent as-is it plays as noise.
-        if matches!(delivery, Delivery::Original(_)) && disguised_dts(track) {
-            delivery = Delivery::Wav;
-        }
-        // 3.0, 4.0 and 5.0 DSD64 play on the renderer only when presented as 5.1.
-        if track.subtrack == 0
-            && (3..=5).contains(&track.channels)
-            && matches!(ext.as_str(), "dsf" | "dff")
-            && crate::dsdpad::Dsd51::open(&track.path).is_ok_and(|d| d.is_some())
-        {
-            delivery = Delivery::Dsd51;
-        }
-        // SACD ISO tracks and DST-compressed DFF files: unpacked to plain DSD, not to PCM.
-        let mut dsf_channels = None;
-        if (ext == "iso" || (ext == "dff" && track.codec == "dst"))
-            && crate::config::DLNA_NATIVE_DSD
-            && crate::dsdpad::DsfStream::open(&track.path, track.subtrack).ok().flatten().inspect(|d| dsf_channels = Some(d.channels())).is_some()
-        {
-            let last = if ext == "iso" && last > track.subtrack { last } else { track.subtrack };
-            delivery = Delivery::Dsf { last };
-        }
+        let whole = !std::env::var("BARFOO_DLNA_FORCE_WAV").is_ok_and(|v| v == "1");
+        let original = |mime: Option<&'static str>| mime.filter(|_| whole && !disguised_dts(track)).map(|m| (Delivery::Original(m), None));
+        let Some(p) = profile else {
+            return as_dsf(track, last).or_else(|| original(untested_mime(track))).unwrap_or((Delivery::Wav(UNTESTED_WAV), None));
+        };
+        let mime = Format::of(track).filter(|f| p.plays(f)).and_then(|f| f.mime());
+        original(mime)
+            .or_else(|| as_dsf(track, last).filter(|(_, ch)| ch.is_some_and(|(_, out)| p.plays(&Format::dsf(out as u16)))))
+            .unwrap_or_else(|| {
+                let spec = match Decoder::open(&track.path, track.subtrack) {
+                    Ok(d) => p.wav(d.fmt.rate, wav_bits(&d.fmt, UNTESTED_WAV), d.fmt.channels),
+                    Err(_) => UNTESTED_WAV,
+                };
+                (Delivery::Wav(spec), None)
+            })
+    }
+
+    fn put(&self, track: &Arc<Track>, delivery: Delivery, dsf_channels: Option<(usize, usize)>) -> Published {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let ext = track.path.rsplit('.').next().unwrap_or("bin").to_ascii_lowercase();
         let mut items = self.items.lock().unwrap();
         items.retain(|k, _| *k + 32 > id);
         items.insert(id, (track.clone(), delivery));
@@ -200,12 +248,21 @@ impl Server {
             Delivery::Original(mime) => (format!("/t/{id}.{ext}"), mime, "original file"),
             Delivery::Dsd51 => (format!("/t/{id}.dsf"), "audio/dsd", "native DSD, padded to 5.1"),
             Delivery::Dsf { .. } => (format!("/t/{id}.dsf"), "audio/dsd", "native DSD"),
-            Delivery::Wav => (format!("/t/{id}.wav"), "audio/wav", "decoded to WAV"),
+            Delivery::Wav(_) => (format!("/t/{id}.wav"), "audio/wav", "decoded to WAV"),
             Delivery::Encoded(kind) => (format!("/t/{id}.{}", kind.ext()), kind.mime(), "encoded"),
         };
         let how = match delivery {
-            Delivery::Wav => match wav_format(track) {
-                Ok(f) => format!("{how} | {} Hz | {} bit | {}", f.rate, wav_bits(&f), layout_name(&f)),
+            Delivery::Wav(spec) => match wav_decoder(track, spec).map(|d| d.fmt.clone()) {
+                Ok(f) => {
+                    let mix = WavMix::new(&f, spec);
+                    let layout = if mix.ids == f.chmap || mix.perm.as_ref().is_some_and(|p| p.len() == f.channels as usize) {
+                        layout_name(&f)
+                    } else {
+                        let sent = layout_name(&PcmFormat { channels: mix.ids.len() as u16, chmap: mix.ids.clone(), ..f.clone() });
+                        format!("{sent} (from {})", layout_name(&f))
+                    };
+                    format!("{how} | {} Hz | {} bit | {layout}", f.rate, wav_bits(&f, spec))
+                }
                 Err(_) => how.to_string(),
             },
             // DSD built into a DSF on the fly (from an SACD image or a DST file).
@@ -270,22 +327,104 @@ fn dsd_layout(source: usize, sent: usize) -> String {
     if source == sent { name(sent) } else { format!("{} (from {}, the rest silent)", name(sent), name(source)) }
 }
 
+/// How a track is sent, and for a DSF made by barfoo, the channels in the source and in it.
+type Choice = (Delivery, Option<(usize, usize)>);
+
+/// A track as native DSD in a DSF made on the fly, when it is one that can be.
+fn as_dsf(track: &Track, last: u32) -> Option<Choice> {
+    let ext = track.path.rsplit('.').next()?.to_ascii_lowercase();
+    // 3.0, 4.0 and 5.0 DSD64, presented as the 5.1 that renderers expect.
+    if track.subtrack == 0
+        && (3..=5).contains(&track.channels)
+        && matches!(ext.as_str(), "dsf" | "dff")
+        && crate::dsdpad::Dsd51::open(&track.path).is_ok_and(|d| d.is_some())
+    {
+        return Some((Delivery::Dsd51, Some((track.channels as usize, 6))));
+    }
+    // SACD ISO tracks and DST-compressed DFF files: unpacked to plain DSD, not to PCM.
+    if crate::config::DLNA_NATIVE_DSD && (ext == "iso" || (ext == "dff" && track.codec == "dst")) {
+        let dsf = crate::dsdpad::DsfStream::open(&track.path, track.subtrack).ok().flatten()?;
+        let last = if ext == "iso" && last > track.subtrack { last } else { track.subtrack };
+        return Some((Delivery::Dsf { last }, Some(dsf.channels())));
+    }
+    None
+}
+
+/// The id in a published path, `/t/<id>.<ext>`.
+fn item_id(path: &str) -> Option<u64> {
+    path.strip_prefix("/t/")?.split('.').next()?.parse().ok()
+}
+
 /// The decoder a track's WAV is made from.
-fn wav_decoder(track: &Track) -> Result<Decoder> {
-    let mut dec = Decoder::open_limited(&track.path, track.subtrack, Some(crate::config::DLNA_MAX_RATE))?;
+fn wav_decoder(track: &Track, spec: WavSpec) -> Result<Decoder> {
+    let mut dec = Decoder::open_limited(&track.path, track.subtrack, Some(spec.max_rate))?;
     dec.set_range(track.start, track.end)?;
     Ok(dec)
 }
 
-/// The format a track's WAV will have (for the status line, before the renderer asks).
-fn wav_format(track: &Track) -> Result<crate::decode::PcmFormat> {
-    Ok(Decoder::open_limited(&track.path, track.subtrack, Some(crate::config::DLNA_MAX_RATE))?.fmt.clone())
+/// Sample size in the WAV. Without one asked for, the source's: 32-bit only arises from lossy
+/// codecs decoded in float, and 24 bits carries all of it that matters and is what renderers
+/// accept.
+fn wav_bits(fmt: &PcmFormat, spec: WavSpec) -> u8 {
+    if spec.bits == 0 { fmt.bits.min(24) } else { spec.bits }
 }
 
-/// Sample size in the WAV: 32-bit only arises from lossy codecs decoded in float; 24 bits
-/// carries all of it that matters and is what renderers accept.
-fn wav_bits(fmt: &crate::decode::PcmFormat) -> u8 {
-    fmt.bits.min(24)
+/// Which source channels go into each channel of the WAV.
+struct WavMix {
+    /// FFmpeg channel ids in the WAV, in its speaker-mask order (empty: not known).
+    ids: Vec<i32>,
+    mask: u32,
+    /// When each output is one source channel untouched, or silence; otherwise `mix` applies.
+    perm: Option<Vec<Option<usize>>>,
+    mix: Vec<Vec<f64>>,
+}
+
+impl WavMix {
+    fn new(fmt: &PcmFormat, spec: WavSpec) -> WavMix {
+        let ch = fmt.channels as usize;
+        let known = fmt.chmap.len() == ch;
+        let target = crate::convert::LAYOUTS.iter().find(|(_, ids)| spec.channels != fmt.channels && ids.len() == spec.channels as usize);
+        if let Some((_, ids)) = target {
+            let source: Vec<i32> = if known { fmt.chmap.clone() } else { (0..ch as i32).collect() };
+            let mix = crate::convert::matrix(&source, ids);
+            let mask = ids.iter().map(|c| 1u32 << c).sum();
+            return WavMix { ids: ids.to_vec(), mask, perm: crate::convert::as_permutation(&mix), mix };
+        }
+        // WAV wants channels in speaker-mask order; build the permutation from ours.
+        let mut order: Vec<usize> = (0..ch).collect();
+        if known {
+            order.sort_by_key(|i| fmt.chmap[*i]);
+        }
+        let ids: Vec<i32> = if known { order.iter().map(|i| fmt.chmap[*i]).collect() } else { Vec::new() };
+        let mask = ids.iter().map(|c| 1u32 << (*c).clamp(0, 17)).sum();
+        WavMix { ids, mask, perm: Some(order.into_iter().map(Some).collect()), mix: Vec::new() }
+    }
+
+    fn channels(&self) -> usize {
+        self.perm.as_ref().map_or(self.mix.len(), Vec::len)
+    }
+
+    /// One output channel of a frame.
+    fn get(&self, frame: &[i32], out: usize) -> f64 {
+        match &self.perm {
+            Some(p) => p[out].map_or(0.0, |s| frame[s] as f64),
+            None => self.mix[out].iter().zip(frame).map(|(w, v)| w * *v as f64).sum(),
+        }
+    }
+}
+
+/// A left-justified sample cut to its top `bits` bits with TPDF dither.
+fn reduce(v: f64, bits: u8, state: &mut u64) -> i32 {
+    let mut next = || {
+        *state ^= *state << 13;
+        *state ^= *state >> 7;
+        *state ^= *state << 17;
+        (*state >> 11) as f64 / (1u64 << 53) as f64
+    };
+    let step = (1u64 << (32 - bits)) as f64;
+    let half = (1i64 << (bits - 1)) as f64;
+    let x = (v / step + next() - next()).round().clamp(-half, half - 1.0);
+    ((x as i64) << (32 - bits)) as i32
 }
 
 /// "2.0", "5.1", "7.1"...: FFmpeg's name for the channel layout, or a channel count.
@@ -317,7 +456,7 @@ fn layout_name(fmt: &crate::decode::PcmFormat) -> String {
     format!("{ch} ch")
 }
 
-fn serve(mut conn: TcpStream, items: &Items) -> Result<()> {
+fn serve(mut conn: TcpStream, items: &Items, fetched: &Fetched) -> Result<()> {
     let mut reader = BufReader::new(conn.try_clone()?);
     let mut line = String::new();
     reader.read_line(&mut line)?;
@@ -337,7 +476,7 @@ fn serve(mut conn: TcpStream, items: &Items) -> Result<()> {
             }
         }
     }
-    let id = target.strip_prefix("/t/").and_then(|s| s.split('.').next()).and_then(|s| s.parse::<u64>().ok());
+    let id = item_id(&target);
     let start = target
         .split_once('?')
         .and_then(|(_, q)| q.split('&').find_map(|kv| kv.strip_prefix("start=")))
@@ -350,6 +489,9 @@ fn serve(mut conn: TcpStream, items: &Items) -> Result<()> {
         return Ok(());
     };
     let head = method == "HEAD";
+    if let (Some(id), false) = (id, head) {
+        fetched.lock().unwrap().insert(id);
+    }
     match delivery {
         Delivery::Dsd51 => {
             let mut dsd = crate::dsdpad::Dsd51::open(&track.path)?.ok_or_else(|| anyhow::anyhow!("not 5.0 DSD"))?;
@@ -394,23 +536,21 @@ fn serve(mut conn: TcpStream, items: &Items) -> Result<()> {
                 out.flush()?;
             }
         }
-        Delivery::Wav => {
-            let mut dec = wav_decoder(&track)?;
+        Delivery::Wav(spec) => {
+            let mut dec = wav_decoder(&track, spec)?;
             let fmt = dec.fmt.clone();
-            let ch = fmt.channels as usize;
-            let bits = wav_bits(&fmt);
-            // Genuine 32-bit sources are reduced with TPDF dither rather than cut off.
-            let mut dither = (fmt.bits == 32).then_some(0x9e37_79b9_7f4a_7c15u64);
+            let in_ch = fmt.channels as usize;
+            let mix = WavMix::new(&fmt, spec);
+            let ch = mix.channels();
+            let bits = wav_bits(&fmt, spec);
+            // Mixed audio, and sources deeper than the WAV, are reduced with TPDF dither rather
+            // than cut off. Everything else goes through as it is.
+            let exact = mix.perm.is_some() && fmt.bits <= bits;
+            let mut dither = 0x9e37_79b9_7f4a_7c15u64;
             let width = (bits / 8) as usize;
             let frame = ch * width;
-            // WAV wants channels in speaker-mask order; build the permutation from ours.
-            let mut order: Vec<usize> = (0..ch).collect();
-            if fmt.chmap.len() == ch {
-                order.sort_by_key(|i| fmt.chmap[*i]);
-            }
-            let mask: u32 = if fmt.chmap.len() == ch { fmt.chmap.iter().map(|c| 1u32 << (*c).clamp(0, 17)).sum() } else { 0 };
             let frames = (track.duration * fmt.rate as f64).round() as u64;
-            let header = wav_header(fmt.rate, ch as u16, bits as u16, mask, frames * frame as u64);
+            let header = wav_header(fmt.rate, ch as u16, bits as u16, mix.mask, frames * frame as u64);
             let len = header.len() as u64 + frames * frame as u64;
             let (start, end) = span(range, len);
             respond(&mut conn, "audio/wav", range.is_some(), start, end, len)?;
@@ -440,17 +580,15 @@ fn serve(mut conn: TcpStream, items: &Items) -> Result<()> {
                         let mut drop = 0;
                         if let Some(t) = target {
                             let at = (chunk.pos * fmt.rate as f64).round() as u64;
-                            drop = (t.saturating_sub(at) as usize).min(chunk.data.len() / ch);
-                            if drop < chunk.data.len() / ch {
+                            drop = (t.saturating_sub(at) as usize).min(chunk.data.len() / in_ch);
+                            if drop < chunk.data.len() / in_ch {
                                 target = None;
                             }
                         }
-                        for f in chunk.data.chunks_exact(ch).skip(drop) {
-                            for src in &order {
-                                let v = match dither.as_mut() {
-                                    Some(state) => crate::decode::tpdf24(f[*src], state),
-                                    None => f[*src],
-                                };
+                        for f in chunk.data.chunks_exact(in_ch).skip(drop) {
+                            for out in 0..ch {
+                                let v = mix.get(f, out);
+                                let v = if exact { v as i32 } else { reduce(v, bits, &mut dither) };
                                 buf.extend_from_slice(&v.to_le_bytes()[4 - width..]);
                             }
                         }
@@ -517,4 +655,40 @@ fn wav_header(rate: u32, channels: u16, bits: u16, mask: u32, data_len: u64) -> 
     h.extend_from_slice(b"data");
     h.extend_from_slice(&data.to_le_bytes());
     h
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pcm(bits: u8, chmap: &[i32]) -> PcmFormat {
+        PcmFormat { rate: 48_000, channels: chmap.len() as u16, bits, chmap: chmap.to_vec(), spdif: None }
+    }
+
+    #[test]
+    fn wav_channels() {
+        let spec = |channels| WavSpec { max_rate: 192_000, bits: 24, channels };
+        // Centre first (as AAC has it) goes out in WAV order, untouched.
+        let m = WavMix::new(&pcm(24, &[2, 0, 1]), spec(0));
+        assert_eq!((m.mask, m.perm.clone()), (7, Some(vec![Some(1), Some(2), Some(0)])));
+        assert_eq!(m.get(&[30, 10, 20], 2), 30.0);
+        // 5.0 as 5.1: every channel untouched, the LFE silent.
+        let m = WavMix::new(&pcm(24, &[0, 1, 2, 4, 5]), spec(6));
+        assert_eq!((m.mask, m.perm), (0x3f, Some(vec![Some(0), Some(1), Some(2), None, Some(3), Some(4)])));
+        // 5.1 as stereo is a real mix, which can't clip.
+        let m = WavMix::new(&pcm(24, &[0, 1, 2, 3, 4, 5]), spec(2));
+        assert!(m.perm.is_none() && m.channels() == 2);
+        assert!(m.get(&[i32::MAX; 6], 0) <= i32::MAX as f64 + 1.0);
+        assert_eq!(WavMix::new(&pcm(16, &[0, 1]), spec(2)).perm, Some(vec![Some(0), Some(1)]));
+    }
+
+    #[test]
+    fn reducing_stays_close_and_in_range() {
+        let mut s = 1;
+        for v in [0, 1 << 20, -(1 << 24), i32::MAX, i32::MIN] {
+            let r = reduce(v as f64, 16, &mut s);
+            assert_eq!(r & 0xffff, 0);
+            assert!((r as i64 - v as i64).abs() <= 2 << 16, "{v} became {r}");
+        }
+    }
 }

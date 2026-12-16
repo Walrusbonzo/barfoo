@@ -19,7 +19,9 @@ mod mp3fix;
 mod musicbrainz;
 mod fileops;
 mod httpd;
+#[cfg_attr(windows, path = "output_windows.rs")]
 mod output;
+mod profile;
 mod rg;
 mod remote;
 mod sacd;
@@ -46,8 +48,12 @@ fn usage() {
          barfoo decode <paths...>    decode fully and print the PCM format and MD5\n\
          barfoo probe <file>         show stream info and tags\n\
          barfoo isoformats           find the formats of every disc image in the playlists\n\
-         barfoo devices              list HDMI outputs\n\
+         barfoo devices              list the outputs (HDMI; on Windows, all of them)\n\
          barfoo renderer             find the DLNA renderer and show its state\n\
+         barfoo profile              play your music's formats on the DLNA renderer to learn what it supports\n\
+         \x20                           (profile auto: without asking what you hear; again: from scratch)\n\
+         barfoo profile show         what the renderer was found to play\n\
+         barfoo profile formats      the formats in your music\n\
          (set BARFOO_OUTPUT=dlna to play through the DLNA renderer instead of HDMI)"
     );
 }
@@ -369,6 +375,7 @@ fn main() {
             ),
             Err(e) => eprintln!("{e:#}"),
         },
+        Some("profile") => profile_command(&args[1..]),
         Some("devices") => {
             for p in output::hdmi_ports() {
                 let state = if p.connected {
@@ -383,6 +390,79 @@ fn main() {
         }
         _ => usage(),
     }
+}
+
+/// `barfoo profile`: find out what the DLNA renderer plays (see profile.rs).
+fn profile_command(args: &[String]) {
+    use profile::{Answer, Step};
+    let has = |w: &str| args.iter().any(|a| a == w);
+    if let Some(a) = args.iter().find(|a| !["auto", "again", "show", "formats"].contains(&a.as_str())) {
+        eprintln!("unknown option {a}");
+        return usage();
+    }
+    if has("formats") {
+        match profile::survey(&|_| {}) {
+            Ok(groups) => groups.iter().for_each(|g| println!("{}", g.describe())),
+            Err(e) => eprintln!("{e:#}"),
+        }
+        return;
+    }
+    if has("show") {
+        match dlna::discover(&config::dlna_renderer()) {
+            Ok(r) => match profile::load(&r.id) {
+                Some(p) => {
+                    println!("{}", p.name);
+                    for (f, r) in &p.formats {
+                        println!("  {:8} {}{}", r.verdict.key(), f.label(), if r.heard { "" } else { "  (not checked by ear)" });
+                    }
+                }
+                None => println!("{} has not been tested: run barfoo profile", r.name),
+            },
+            Err(e) => eprintln!("{e:#}"),
+        }
+        return;
+    }
+    let ask = !has("auto");
+    let options = profile::Options { device: None, ask, fresh: has("again") };
+    println!("Plays part of a track in each format on the DLNA renderer, at its current volume.");
+    let (tx, steps) = std::sync::mpsc::channel();
+    let (answer, answers) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || profile::run(options, tx, answers));
+    let mut total = 0;
+    for step in steps {
+        match step {
+            Step::Survey(n) => eprint!("\r{n} tracks looked at"),
+            Step::Start(device, n) => {
+                total = n;
+                println!("\n{n} formats to try on {device}");
+            }
+            Step::Testing { n, label, sending, track } => println!("\n[{n}/{total}] {label}\n  sending {sending}: {track}"),
+            Step::Result(label, found) => println!("  {}: {label}", found.verdict.key()),
+            Step::Ask => {
+                let a = loop {
+                    print!("  Heard properly? y = yes, n = silent, w = noise or wrong speakers, r = play again, s = skip, q = stop: ");
+                    let _ = std::io::Write::flush(&mut std::io::stdout());
+                    let mut line = String::new();
+                    if std::io::stdin().read_line(&mut line).unwrap_or(0) == 0 {
+                        break Answer::Stop;
+                    }
+                    match line.trim().to_lowercase().as_str() {
+                        "y" | "yes" => break Answer::Plays,
+                        "n" | "no" => break Answer::Silent,
+                        "w" => break Answer::Wrong,
+                        "r" => break Answer::Again,
+                        "s" => break Answer::Skip,
+                        "q" => break Answer::Stop,
+                        _ => {}
+                    }
+                };
+                let _ = answer.send(a);
+            }
+            Step::Done(s) => println!("\n{s}"),
+            Step::Failed(e) => eprintln!("\n{e}"),
+        }
+    }
+    let _ = worker.join();
 }
 
 fn play(paths: Vec<PathBuf>) {

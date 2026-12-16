@@ -285,7 +285,26 @@ pub fn send_to_playlist(ui: &Rc<Ui>) {
     win.present();
 }
 
+/// Open a folder in the file manager.
+pub fn show_folder(dir: &Path) {
+    #[cfg(windows)]
+    let _ = std::process::Command::new("explorer").arg(dir).spawn();
+    #[cfg(not(windows))]
+    let _ = gio::AppInfo::launch_default_for_uri(&gio::File::for_path(dir).uri(), gio::AppLaunchContext::NONE);
+}
+
+/// Show the file in Explorer, selected.
+#[cfg(windows)]
+pub fn open_folder(ui: &Rc<Ui>) {
+    use std::os::windows::process::CommandExt;
+    let Some(t) = selected(ui).into_iter().next() else { return };
+    // Explorer reads its own command line: the quotes go round the path only, and it knows
+    // only backslashes. No file name can hold a quote.
+    let _ = std::process::Command::new("explorer").raw_arg(format!("/select,\"{}\"", t.path.replace('/', "\\"))).spawn();
+}
+
 /// Show the file in the file manager, selected (freedesktop FileManager1), or open its folder.
+#[cfg(not(windows))]
 pub fn open_folder(ui: &Rc<Ui>) {
     let Some(t) = selected(ui).into_iter().next() else { return };
     let file = gio::File::for_path(&t.path);
@@ -305,7 +324,7 @@ pub fn open_folder(ui: &Rc<Ui>) {
     });
     if !shown {
         if let Some(dir) = Path::new(&t.path).parent() {
-            let _ = gio::AppInfo::launch_default_for_uri(&gio::File::for_path(dir).uri(), gio::AppLaunchContext::NONE);
+            show_folder(dir);
         }
     }
 }

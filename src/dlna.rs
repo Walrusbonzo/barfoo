@@ -36,7 +36,11 @@ fn http(addr: SocketAddr, request: &str) -> Result<(u16, String)> {
 }
 
 pub struct Renderer {
+    /// Its UDN, which stays the same when it is renamed or gets another address.
+    pub id: String,
+    /// The name it gives itself.
     pub name: String,
+    model: String,
     addr: SocketAddr,
     control: String,
     /// RenderingControl (volume, mute), when the renderer has it.
@@ -58,19 +62,48 @@ fn parse_hms(s: &str) -> f64 {
     s.split(':').fold(0.0, |acc, p| acc * 60.0 + p.parse::<f64>().unwrap_or(0.0))
 }
 
+/// A renderer found on the network, as the settings remember it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Device {
+    /// `Renderer::id`.
+    pub id: String,
+    /// `Renderer::name`. To show it, use `label`.
+    pub name: String,
+}
+
+impl Device {
+    /// The user's name for it, else its own.
+    pub fn label(&self) -> String {
+        crate::config::dlna_label(&self.id, &self.name)
+    }
+}
+
 /// Find a renderer whose name or model contains `prefer` (falls back to the first one found).
 pub fn discover(prefer: &str) -> Result<Renderer> {
-    scan(Some(prefer))?.into_iter().next().ok_or_else(|| anyhow!("no DLNA renderer answered on the network"))
+    scan(Some(&|r| r.matches(prefer)))?.into_iter().next().ok_or_else(|| anyhow!("no DLNA renderer answered on the network"))
 }
 
-/// Names of every renderer that answers within a few seconds, for the Settings window.
-pub fn names() -> Result<Vec<String>> {
-    Ok(scan(None)?.into_iter().map(|r| r.name).collect())
+/// Find this renderer and no other.
+pub fn find(d: &Device) -> Result<Renderer> {
+    let is = |r: &Renderer| r.id == d.id;
+    scan(Some(&is))?.into_iter().find(is).ok_or_else(|| anyhow!("{} did not answer: is it switched on and on this network?", d.label()))
 }
 
-/// Renderers that answer an SSDP search. With `prefer`, stops at the first whose name contains
-/// it and returns that one first.
-fn scan(prefer: Option<&str>) -> Result<Vec<Renderer>> {
+/// Every renderer that answers within a few seconds, for the Settings window.
+pub fn devices() -> Result<Vec<Renderer>> {
+    let mut all: Vec<Renderer> = Vec::new();
+    for r in scan(None)? {
+        // One with two network connections answers on both.
+        if !all.iter().any(|d| d.id == r.id) {
+            all.push(r);
+        }
+    }
+    Ok(all)
+}
+
+/// Renderers that answer an SSDP search. With `wanted`, stops at the first it accepts and
+/// returns only that one.
+fn scan(wanted: Option<&dyn Fn(&Renderer) -> bool>) -> Result<Vec<Renderer>> {
     let sock = UdpSocket::bind("0.0.0.0:0")?;
     sock.set_read_timeout(Some(Duration::from_millis(400)))?;
     let search = "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 1\r\n\
@@ -99,7 +132,7 @@ fn scan(prefer: Option<&str>) -> Result<Vec<Renderer>> {
         }
         seen.push(location.clone());
         if let Ok(r) = describe(&location) {
-            if prefer.is_some_and(|p| r.name.to_lowercase().contains(&p.to_lowercase())) {
+            if wanted.is_some_and(|w| w(&r)) {
                 return Ok(vec![r]);
             }
             found.push(r);
@@ -130,13 +163,25 @@ fn describe(location: &str) -> Result<Renderer> {
         }
         c
     });
-    let name = format!("{} ({})", tag(&xml, "friendlyName").unwrap_or_default(), tag(&xml, "modelName").unwrap_or_default());
+    let model = tag(&xml, "modelName").unwrap_or_default();
+    let name = tag(&xml, "friendlyName").filter(|n| !n.is_empty()).unwrap_or_else(|| model.clone());
     let probe = UdpSocket::bind("0.0.0.0:0")?;
     probe.connect(addr)?;
-    Ok(Renderer { name, addr, control, rendering, local_ip: probe.local_addr()?.ip() })
+    let id = tag(&xml, "UDN").filter(|u| !u.is_empty()).unwrap_or_else(|| name.clone());
+    Ok(Renderer { id, name, model, addr, control, rendering, local_ip: probe.local_addr()?.ip() })
 }
 
 impl Renderer {
+    /// The user's name for it, else its own.
+    pub fn label(&self) -> String {
+        crate::config::dlna_label(&self.id, &self.name)
+    }
+
+    /// Is `text` part of its name or model ("Name (Model)")?
+    pub fn matches(&self, text: &str) -> bool {
+        format!("{} ({})", self.name, self.model).to_lowercase().contains(&text.to_lowercase())
+    }
+
     fn soap(&self, action: &str, args: &[(&str, String)]) -> Result<String> {
         self.soap_to(AVT, &self.control, action, args)
     }

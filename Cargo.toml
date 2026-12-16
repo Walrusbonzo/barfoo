@@ -6,7 +6,6 @@ description = "Bit-perfect Linux audio player"
 
 [dependencies]
 ffmpeg-next = "9.1"
-alsa = "0.12"
 rusqlite = "0.40"
 gtk4 = { version = "0.11", features = ["v4_12"], optional = true }
 walkdir = "2"
@@ -17,6 +16,23 @@ serde_json = "1"
 mdns-sd = "0.13"
 lofty = "0.26.0"
 roxmltree = "0.21.3"
+
+[target.'cfg(not(windows))'.dependencies]
+alsa = "0.12"
+
+[target.'cfg(windows)'.dependencies]
+# Windows has no system SQLite to link to.
+rusqlite = { version = "0.40", features = ["bundled"] }
+windows = { version = "0.101", features = [
+    "Win32_Devices_FunctionDiscovery",
+    "Win32_Foundation",
+    "Win32_Media_Audio",
+    "Win32_Media_KernelStreaming",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Console",
+    "Win32_System_Variant",
+    "Win32_UI_Shell_PropertiesSystem",
+] }
 
 [features]
 # Build with --no-default-features for a daemon-only binary that does not need GTK.

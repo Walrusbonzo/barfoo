@@ -24,6 +24,7 @@ mod dialogs;
 mod isoload;
 mod settings;
 mod lookup;
+mod profiler;
 mod problems;
 
 /// Called on a right-click in a playlist row: row, widget clicked, position within it.
@@ -83,6 +84,11 @@ struct Ui {
     duration: Cell<f64>,
     paused: Cell<bool>,
     output: gtk::DropDown,
+    /// What each row of `output` is.
+    outputs: RefCell<Vec<Choice>>,
+    /// Set while `output` is refilled, when its selection changes by itself.
+    refilling: Cell<bool>,
+    gain: gtk::DropDown,
     /// The amp's volume and mute (DLNA output only).
     volume: gtk::Scale,
     mute: gtk::ToggleButton,
@@ -152,7 +158,118 @@ fn column(title: &str, width: i32, expand: bool, right: bool, menu: &MenuFn, tex
     c
 }
 
+/// A row of the output drop-down.
+#[derive(Clone, PartialEq)]
+struct Choice {
+    out: Out,
+    /// Which renderer, for DLNA (None: the one the settings name).
+    device: Option<crate::dlna::Device>,
+}
+
+impl Choice {
+    /// The outputs there are: a DLNA one for each renderer found by searching in Settings.
+    fn all() -> Vec<Choice> {
+        let on = |out| Choice { out, device: None };
+        let devices = crate::config::settings().dlna_devices;
+        let named = crate::config::dlna_renderer().to_lowercase();
+        // One asked for by name without a search (in the settings file or the environment).
+        let unlisted = !named.is_empty() && !devices.iter().any(|d| d.name.to_lowercase().contains(&named));
+        let mut all = vec![on(Out::PipeWire), on(Out::Hdmi)];
+        all.extend(devices.into_iter().map(|d| Choice { out: Out::Dlna, device: Some(d) }));
+        if unlisted || Out::from_env() == Some(Out::Dlna) {
+            all.push(on(Out::Dlna));
+        }
+        all.push(on(Out::Phone));
+        all
+    }
+
+    fn label(&self) -> String {
+        match (&self.device, self.out) {
+            (Some(d), _) => d.label(),
+            (None, Out::Dlna) => match crate::config::dlna_renderer() {
+                n if n.is_empty() => Out::Dlna.label().to_string(),
+                n => format!("DLNA: {n}"),
+            },
+            (None, o) => o.label().to_string(),
+        }
+    }
+}
+
+fn output_model(all: &[Choice]) -> gtk::StringList {
+    let labels: Vec<String> = all.iter().map(Choice::label).collect();
+    gtk::StringList::new(&labels.iter().map(String::as_str).collect::<Vec<_>>())
+}
+
 impl Ui {
+    /// The output chosen in the drop-down.
+    fn choice(&self) -> Choice {
+        self.outputs.borrow().get(self.output.selected() as usize).cloned().unwrap_or(Choice { out: Out::PipeWire, device: None })
+    }
+
+    /// Choose the row for which `is` holds, if there is one.
+    fn choose_output(&self, is: impl Fn(&Choice) -> bool) -> bool {
+        let at = self.outputs.borrow().iter().position(is);
+        // Borrowed no longer: selecting runs `output_changed`.
+        at.inspect(|i| self.output.set_selected(*i as u32)).is_some()
+    }
+
+    /// Switch to the DLNA output: the renderer last used, or else the first there is.
+    fn choose_dlna(&self) -> bool {
+        if self.choice().out == Out::Dlna {
+            return true;
+        }
+        // By its id, as two can have the same name; by name when one is asked for that way.
+        let last = self.db.borrow().setting("ui.output.device").filter(|_| crate::config::overridden("BARFOO_RENDERER").is_none());
+        if last.is_some_and(|id| self.choose_output(|c| c.device.as_ref().is_some_and(|d| d.id == id))) {
+            return true;
+        }
+        let named = crate::config::dlna_renderer().to_lowercase();
+        (!named.is_empty() && self.choose_output(|c| c.device.as_ref().is_some_and(|d| d.name.to_lowercase().contains(&named)))) || self.choose_output(|c| c.out == Out::Dlna)
+    }
+
+    /// The renderers found have changed: list them, keeping the output in use.
+    fn refresh_outputs(&self) {
+        let before = self.choice();
+        let all = Choice::all();
+        let same = |c: &Choice| c.out == before.out && c.device.as_ref().map(|d| &d.id) == before.device.as_ref().map(|d| &d.id);
+        // The output named in the settings may since have been found, and have its own row.
+        let named = crate::config::dlna_renderer();
+        let found = |c: &Choice| before.out == Out::Dlna && before.device.is_none() && c.device.as_ref().is_some_and(|d| d.name == named);
+        let at = all.iter().position(same).or_else(|| all.iter().position(found));
+        self.refilling.set(true);
+        self.output.set_model(Some(&output_model(&all)));
+        self.outputs.replace(all);
+        self.output.set_selected(at.unwrap_or(0) as u32);
+        self.refilling.set(false);
+        if at.is_none() {
+            self.output_changed();
+        }
+    }
+
+    fn output_changed(&self) {
+        if self.refilling.get() {
+            return;
+        }
+        let c = self.choice();
+        self.gain.set_sensitive(c.out == Out::PipeWire);
+        self.volume.set_sensitive(c.out == Out::Dlna);
+        self.mute.set_sensitive(c.out == Out::Dlna);
+        if let Some(d) = &c.device {
+            self.player.send(Cmd::Renderer(d.clone()));
+            self.db.borrow().set_setting("ui.output.device", &d.id);
+            // Also for runs without a window, and for the companion app's "DLNA amp".
+            let s = crate::config::settings();
+            if s.dlna_renderer != d.name {
+                let _ = crate::config::save(&crate::config::Settings { dlna_renderer: d.name.clone(), ..s });
+            }
+        }
+        self.player.send(Cmd::Output(c.out));
+        // The phone output lasts only while the app is there to play: not kept for next time.
+        if c.out != Out::Phone {
+            self.db.borrow().set_setting("ui.output", c.out.key());
+        }
+    }
+
     fn add_tab(self: &Rc<Self>, id: i64, name: &str, tracks: Vec<Track>) {
         let store = gio::ListStore::new::<glib::BoxedAnyObject>();
         let items: Vec<glib::BoxedAnyObject> =
@@ -715,7 +832,7 @@ impl Ui {
             enable(a, taggable > 0);
         }
         enable("rg-album", taggable > 1);
-        for a in ["fo-move", "fo-copy", "fo-rename", "fo-link", "file-ops"] {
+        for a in ["fo-move", "fo-copy", "fo-rename", "file-ops"] {
             enable(a, plain > 0);
         }
         if self.read_only.get() {
@@ -833,10 +950,9 @@ impl Ui {
         add.append(Some("Add folder(s)…"), Some("app.add-folder"));
         add.append(Some("Clear playlist"), Some("app.clear"));
         menu.append_section(None, &add);
-        let logs = gio::Menu::new();
-        logs.append(Some("Decode problem log…"), Some("app.decode-log"));
-        logs.append_submenu(Some("Configuration"), &config_menu());
-        menu.append_section(None, &logs);
+        let settings = gio::Menu::new();
+        settings.append(Some("Settings…"), Some("app.settings"));
+        menu.append_section(None, &settings);
         let pop = gtk::PopoverMenu::from_model_full(&menu, gtk::PopoverMenuFlags::NESTED);
         // Anchored to the playlist area, not the small tab label, so it isn't squeezed.
         let anchor: gtk::Widget = self.notebook.clone().upcast();
@@ -1253,7 +1369,7 @@ impl Ui {
                     position: if playing.is_some() { self.seek.value() } else { 0.0 },
                     paused: self.paused.get(),
                     info: &self.info.borrow(),
-                    output: Out::at(self.output.selected()),
+                    output: self.choice().out,
                     volume: self.amp_volume.get(),
                     shuffle: self.shuffle.is_active(),
                     rev: self.rev.get(),
@@ -1325,7 +1441,12 @@ impl Ui {
                     self.player.send(Cmd::PhoneTarget { client, quality });
                 }
                 // Setting the drop-down sends the command (when it changes), as a click would.
-                self.output.set_selected(o.index());
+                if o == Out::Dlna && !self.choose_dlna() {
+                    return Err("no DLNA device yet: search for one in barfoo's Settings".into());
+                }
+                if o != Out::Dlna {
+                    self.choose_output(|c| c.out == o);
+                }
                 ok
             }
             Call::PhoneReport { client, gen, position, state } => {
@@ -1562,18 +1683,10 @@ fn sort_menu() -> gio::Menu {
 
 /// Commands that change existing files: hidden and disabled in read-only mode.
 const WRITE_ACTIONS: &[&str] = &[
-    "fo-move", "fo-rename", "fo-link", "delete-files", "file-ops", "rg-tracks", "rg-album", "rg-tags", "rg-folders",
+    "fo-move", "fo-rename", "delete-files", "file-ops", "rg-tracks", "rg-album", "rg-tags", "rg-folders",
     "rg-remove", "auto-track", "format-fields", "fill-values", "optimize", "minimize", "rewrite-tags", "remove-tags",
     "sanitize", "optimize-mp4", "rebuild-mp3", "remove-pictures", "fo-copy", "reload-info",
 ];
-
-/// Configuration submenu: the windows for choices that are kept between sessions.
-fn config_menu() -> gio::Menu {
-    let m = gio::Menu::new();
-    m.append(Some("Settings…"), Some("app.settings"));
-    m.append(Some("ISO Track Loading…"), Some("app.iso-loading"));
-    m
-}
 
 fn context_model(read_only: bool) -> gio::Menu {
     let menu = gio::Menu::new();
@@ -1587,13 +1700,16 @@ fn context_model(read_only: bool) -> gio::Menu {
     let top = section(&[("New playlist", "app.new-playlist")]);
     top.append_submenu(Some("Sort"), &sort_menu());
     menu.append_section(None, &top);
-    menu.append_section(None, &section(&[
-        ("Send to playlist…", "app.send-to-playlist"),
-        ("Remove from playlist", "app.remove-selected"),
-        ("Open containing folder", "app.open-folder"),
-        ("Properties", "app.properties"),
-        ("Convert…", "app.convert"),
-    ]));
+    let mut tracks = vec![("Send to playlist…", "app.send-to-playlist")];
+    if !read_only {
+        tracks.push(("Remove from playlist", "app.remove-selected"));
+    }
+    tracks.extend([("Open containing folder", "app.open-folder"), ("Properties", "app.properties")]);
+    if read_only {
+        // Converting writes new files only, so it stays, without the File Operations menu it is in.
+        tracks.push(("Convert…", "app.convert"));
+    }
+    menu.append_section(None, &section(&tracks));
     let groups = gio::Menu::new();
     let sub = |label: &str, sections: &[&[(&str, &str)]]| {
         let m = gio::Menu::new();
@@ -1602,17 +1718,19 @@ fn context_model(read_only: bool) -> gio::Menu {
         }
         groups.append_submenu(Some(label), &m);
     };
-    let config = gio::Menu::new();
-    config.append_submenu(Some("Configuration"), &config_menu());
+    let settings = section(&[("Settings…", "app.settings")]);
     if read_only {
         // Read only: no File Operations, ReplayGain, Tagging or Utilities at all.
-        menu.append_section(None, &config);
+        menu.append_section(None, &settings);
         return menu;
     }
-    sub("File Operations", &[
-        &[("Move to…", "app.fo-move"), ("Copy to…", "app.fo-copy"), ("Rename to…", "app.fo-rename"), ("Link to…", "app.fo-link")],
-        &[("Delete file(s)…", "app.delete-files")],
-    ]);
+    sub("File Operations", &[&[
+        ("Convert…", "app.convert"),
+        ("Copy…", "app.fo-copy"),
+        ("Move…", "app.fo-move"),
+        ("Rename…", "app.fo-rename"),
+        ("Delete…", "app.delete-files"),
+    ]]);
     sub("ReplayGain", &[&[
         ("Scan per-file track gain", "app.rg-tracks"),
         ("Scan as a single album", "app.rg-album"),
@@ -1625,25 +1743,23 @@ fn context_model(read_only: bool) -> gio::Menu {
         ("Format from other fields…", "app.format-fields"),
         ("Automatically fill values…", "app.fill-values"),
     ], &[
+        ("Rewrite file tags", "app.rewrite-tags"),
+        ("Remove tags from file(s)…", "app.remove-tags"),
+        ("Reload info from file(s)", "app.reload-info"),
+        ("Sanitize tags…", "app.sanitize"),
+        ("Copy name(s)", "app.copy-names"),
+    ], &[
         ("Look up on MusicBrainz…", "app.mb-lookup"),
     ]]);
-    sub("Utilities", &[
-        &[("Optimize file layout", "app.optimize"), ("Optimize file layout + minimize file size", "app.minimize")],
-        &[
-            ("Rewrite file tags", "app.rewrite-tags"),
-            ("Remove tags from file(s)…", "app.remove-tags"),
-            ("Reload info from file(s)", "app.reload-info"),
-            ("Sanitize tags…", "app.sanitize"),
-            ("Copy name(s)", "app.copy-names"),
-        ],
-        &[
-            ("Optimize MP4 layout", "app.optimize-mp4"),
-            ("Rebuild MP3 stream", "app.rebuild-mp3"),
-            ("Remove all pictures…", "app.remove-pictures"),
-        ],
-    ]);
+    sub("Utilities", &[&[
+        ("Optimize file layout", "app.optimize"),
+        ("Optimize file layout + minimize file size", "app.minimize"),
+        ("Optimize MP4 layout", "app.optimize-mp4"),
+        ("Rebuild MP3 stream", "app.rebuild-mp3"),
+        ("Remove all pictures…", "app.remove-pictures"),
+    ]]);
     menu.append_section(None, &groups);
-    menu.append_section(None, &config);
+    menu.append_section(None, &settings);
     menu
 }
 
@@ -1663,11 +1779,12 @@ fn build(app: &gtk::Application) {
     toolbar.set_margin_start(4);
     toolbar.set_margin_end(4);
     toolbar.set_margin_top(4);
-    let output = gtk::DropDown::from_strings(&Out::ALL.map(Out::label));
+    let outputs = Choice::all();
+    let output = gtk::DropDown::builder().model(&output_model(&outputs)).build();
     output.set_tooltip_text(Some("Output"));
     output.set_valign(gtk::Align::Center);
     let start = Out::from_env().unwrap_or(Out::PipeWire);
-    output.set_selected(Out::ALL.iter().position(|o| *o == start).unwrap_or(0) as u32);
+    output.set_selected(outputs.iter().rposition(|c| c.out == start).unwrap_or(0) as u32);
     toolbar.append(&output);
     // ReplayGain on playback: only the System output can apply it (HDMI is bit-perfect, the
     // amp gets the file as it is).
@@ -1819,6 +1936,9 @@ fn build(app: &gtk::Application) {
         duration: Cell::new(0.0),
         paused: Cell::new(false),
         output: output.clone(),
+        outputs: RefCell::new(outputs),
+        refilling: Cell::new(false),
+        gain: gain.clone(),
         volume: volume.clone(),
         mute: mute.clone(),
         volume_sync: Cell::new(false),
@@ -1935,7 +2055,6 @@ fn build(app: &gtk::Application) {
     action("fo-move", &[], Box::new(|ui| dialogs::file_ops(ui, Some(crate::fileops::Op::Move))));
     action("fo-copy", &[], Box::new(|ui| dialogs::file_ops(ui, Some(crate::fileops::Op::Copy))));
     action("fo-rename", &[], Box::new(|ui| dialogs::file_ops(ui, Some(crate::fileops::Op::Rename))));
-    action("fo-link", &[], Box::new(|ui| dialogs::file_ops(ui, Some(crate::fileops::Op::Link))));
     action("delete-files", &[], Box::new(|ui| actions::delete(ui)));
     action("send-to-playlist", &[], Box::new(|ui| actions::send_to_playlist(ui)));
     action("open-folder", &[], Box::new(|ui| actions::open_folder(ui)));
@@ -1947,9 +2066,8 @@ fn build(app: &gtk::Application) {
     action("auto-track", &[], Box::new(|ui| actions::auto_track_number(ui)));
     action("format-fields", &[], Box::new(|ui| actions::format_from_fields(ui)));
     action("fill-values", &[], Box::new(|ui| actions::fill_values(ui)));
-    action("decode-log", &[], Box::new(|ui| problems::open(ui)));
-    action("iso-loading", &[], Box::new(|ui| isoload::open(ui)));
-    action("settings", &[], Box::new(|ui| settings::open(ui)));
+    action("decode-log", &[], Box::new(|ui| settings::open(ui, true)));
+    action("settings", &[], Box::new(|ui| settings::open(ui, false)));
     action("mb-lookup", &[], Box::new(|ui| lookup::open(ui)));
     action("optimize", &[], Box::new(|ui| actions::optimize(ui, false)));
     action("minimize", &[], Box::new(|ui| actions::optimize(ui, true)));
@@ -1967,18 +2085,7 @@ fn build(app: &gtk::Application) {
     action("prev", &[], Box::new(|ui| ui.player.send(Cmd::Prev)));
     action("next", &[], Box::new(|ui| ui.player.send(Cmd::Next)));
     let u = ui.clone();
-    let g = gain.clone();
-    output.connect_selected_notify(move |d| {
-        let o = Out::at(d.selected());
-        g.set_sensitive(o == Out::PipeWire);
-        u.volume.set_sensitive(o == Out::Dlna);
-        u.mute.set_sensitive(o == Out::Dlna);
-        u.player.send(Cmd::Output(o));
-        // The phone output lasts only while the app is there to play: not kept for next time.
-        if o != Out::Phone {
-            u.db.borrow().set_setting("ui.output", o.key());
-        }
-    });
+    output.connect_selected_notify(move |_| u.output_changed());
     let u = ui.clone();
     shuffle.connect_toggled(move |b| {
         u.player.send(Cmd::Shuffle(b.is_active()));
@@ -1991,7 +2098,10 @@ fn build(app: &gtk::Application) {
         // Saved by name; the older saves were 0 (HDMI) and 1 (DLNA).
         let o = saved("ui.output").and_then(|v| Out::from_key(&v).or(match v.as_str() { "1" => Some(Out::Dlna), "0" => Some(Out::Hdmi), _ => None }));
         if let Some(o) = o {
-            output.set_selected(Out::ALL.iter().position(|x| *x == o).unwrap_or(0) as u32);
+            let last = saved("ui.output.device");
+            if !(o == Out::Dlna && ui.choose_output(|c| c.device.is_some() && c.device.as_ref().map(|d| &d.id) == last.as_ref())) {
+                let _ = if o == Out::Dlna { ui.choose_dlna() } else { ui.choose_output(|c| c.out == o) };
+            }
         }
     }
     shuffle.set_active(saved("ui.shuffle").as_deref() == Some("1"));
@@ -2021,8 +2131,8 @@ fn build(app: &gtk::Application) {
         let g = saved("ui.replaygain").and_then(|v| Gain::from_key(&v)).unwrap_or(Gain::Off);
         gain.set_selected(Gain::ALL.iter().position(|x| *x == g).unwrap_or(0) as u32);
         ui.player.send(Cmd::ReplayGain(g));
-        gain.set_sensitive(Out::at(output.selected()) == Out::PipeWire);
-        let dlna = Out::at(output.selected()) == Out::Dlna;
+        gain.set_sensitive(ui.choice().out == Out::PipeWire);
+        let dlna = ui.choice().out == Out::Dlna;
         ui.volume.set_sensitive(dlna);
         ui.mute.set_sensitive(dlna);
         // Slider moves are gathered for 150 ms, so a drag sends a few changes, not dozens.
@@ -2112,11 +2222,25 @@ fn build(app: &gtk::Application) {
 }
 
 const APP_ID: &str = "org.barfoo.Player";
+#[cfg(not(windows))]
 const ICON: &str = include_str!("../assets/barfoo.svg");
+
+/// Started from Explorer, barfoo.exe gets a console of its own (it is also the command-line
+/// program): close that. One shared with a shell is left alone.
+#[cfg(windows)]
+fn leave_console() {
+    use windows::Win32::System::Console::{FreeConsole, GetConsoleProcessList};
+    unsafe {
+        if GetConsoleProcessList(&mut [0; 2]) == 1 {
+            let _ = FreeConsole();
+        }
+    }
+}
 
 /// Put the icon and a launcher entry where the desktop looks for them. On Wayland a window's
 /// icon comes from the launcher entry matching its application id, so this is what makes the
 /// walrus show up in the task bar and window list.
+#[cfg(not(windows))]
 fn install_desktop_entry() {
     let data = crate::config::data_dir();
     let Some(share) = data.parent() else { return };
@@ -2140,6 +2264,9 @@ fn install_desktop_entry() {
 }
 
 pub fn run() {
+    #[cfg(windows)]
+    leave_console();
+    #[cfg(not(windows))]
     install_desktop_entry();
     let app = gtk::Application::builder().application_id(APP_ID).build();
     // Launching barfoo again activates the running copy: bring its window forward rather than

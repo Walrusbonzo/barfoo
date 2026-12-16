@@ -11,11 +11,9 @@ pub enum Op {
     Move,
     Copy,
     Rename,
-    /// Hard link: a second name for the same file, on the same file system.
-    Link,
 }
 
-pub const OPS: [(Op, &str); 4] = [(Op::Move, "Move"), (Op::Copy, "Copy"), (Op::Rename, "Rename"), (Op::Link, "Hard link")];
+pub const OPS: [(Op, &str); 3] = [(Op::Move, "Move"), (Op::Copy, "Copy"), (Op::Rename, "Rename")];
 
 pub const DEFAULT_MOVE: &str = "%album artist%/[%date% - ]%album%/[%discnumber%.]%tracknumber%. %title%";
 pub const DEFAULT_RENAME: &str = "[%discnumber%.]%tracknumber%. %title%";
@@ -93,13 +91,6 @@ pub fn run(step: &Step, op: Op) -> Result<PathBuf, String> {
     };
     match op {
         Op::Copy => copy()?,
-        Op::Link => std::fs::hard_link(src, &dst).map_err(|e| {
-            if e.raw_os_error() == Some(libc::EXDEV) {
-                "source and destination must be on the same device".to_string()
-            } else {
-                format!("link {}: {e}", dst.display())
-            }
-        })?,
         Op::Move | Op::Rename => {
             if std::fs::rename(src, &dst).is_err() {
                 copy()?;

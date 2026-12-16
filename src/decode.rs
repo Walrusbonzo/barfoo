@@ -22,8 +22,9 @@ pub struct PcmFormat {
     pub bits: u8,
     /// FFmpeg AVChannel ids in stream order (FL=0, FR=1, FC=2, LFE=3, BL=4, BR=5, ... SL=9, SR=10).
     pub chmap: Vec<i32>,
-    /// The samples are an IEC 61937 bitstream, not audio: the device must be opened non-audio.
-    pub spdif: bool,
+    /// The samples are an IEC 61937 bitstream of this codec (as `output::passthrough_codecs` names
+    /// them), not audio: the device must be opened non-audio.
+    pub spdif: Option<&'static str>,
 }
 
 pub struct Chunk {
@@ -326,7 +327,7 @@ impl Decoder {
             range_start: 0.0,
             range_len: None,
             trim_to: None,
-            fmt: PcmFormat { rate: 0, channels: 0, bits: 0, chmap: vec![], spdif: false },
+            fmt: PcmFormat { rate: 0, channels: 0, bits: 0, chmap: vec![], spdif: None },
             codec: "dts".to_string(),
         };
         if !w.pull()? {
@@ -339,7 +340,7 @@ impl Decoder {
                 .map(|i| ff::ffi::av_channel_layout_channel_from_index(&(*f).ch_layout, i) as i32)
                 .collect();
             let bits = if matches!(w.frame.format(), Sample::I16(_)) { 16 } else { 32 };
-            w.fmt = PcmFormat { rate: (*f).sample_rate as u32, channels: ch as u16, bits, chmap, spdif: false };
+            w.fmt = PcmFormat { rate: (*f).sample_rate as u32, channels: ch as u16, bits, chmap, spdif: None };
         }
         w.pending = Some(w.produce());
         Ok(w)
@@ -454,12 +455,13 @@ impl Decoder {
             range_start: 0.0,
             range_len: None,
             trim_to: None,
-            fmt: PcmFormat { rate: 0, channels: 0, bits: 0, chmap: vec![], spdif: false },
+            fmt: PcmFormat { rate: 0, channels: 0, bits: 0, chmap: vec![], spdif: None },
             codec,
         };
+        let limited = |rate: u32| max_rate.filter(|m| rate > *m).map_or(rate, |m| rate / rate.div_ceil(m));
         // SACD output is always decimated, so its rate is known before decoding.
         if let Source::Sacd { .. } = &d.src {
-            d.fmt.rate = dsd_pcm_rate(unsafe { (*d.dec.as_ptr()).sample_rate } as u32);
+            d.fmt.rate = limited(dsd_pcm_rate(unsafe { (*d.dec.as_ptr()).sample_rate } as u32));
             d.sacd_seek(0)?;
         }
         // The real output format is only reliable after the first decoded frame.
@@ -477,11 +479,11 @@ impl Decoder {
                 _ => 32,
             };
             if float && rate >= 352800 {
-                rate = dsd_pcm_rate(rate);
+                rate = limited(dsd_pcm_rate(rate));
                 bits = 24;
                 d.resampler = Some(Resampler::new(f, rate, 10f64.powf(crate::config::DSD_GAIN_DB / 20.0), false)?);
-            } else if let Some(max) = max_rate.filter(|m| rate > *m) {
-                rate /= rate.div_ceil(max);
+            } else if limited(rate) != rate {
+                rate = limited(rate);
                 bits = 24;
                 d.resampler = Some(Resampler::new(f, rate, 1.0, true)?);
             }
@@ -495,7 +497,7 @@ impl Decoder {
                     .map(|i| ff::ffi::av_channel_layout_channel_from_index(&(*f).ch_layout, i) as i32)
                     .collect(),
             };
-            d.fmt = PcmFormat { rate, channels: ch as u16, bits, chmap, spdif: false };
+            d.fmt = PcmFormat { rate, channels: ch as u16, bits, chmap, spdif: None };
         }
         if let Source::Dvda { reader, .. } = &d.src {
             // Each MLP access unit decodes to one frame of constant size.
@@ -1137,7 +1139,7 @@ fn probe_bluray(path: &str) -> Result<Vec<Track>> {
     // Playlists listed but none could be opened: copy protection, most likely (a ripped disc
     // that was never decrypted keeps its AACS folder and key file).
     if programmes.is_empty() && !disc.titles.is_empty() && crate::bluray::read_files(path, &["AACS/Unit_Key_RO.inf".to_string()]).is_ok() {
-        bail!("the disc is encrypted (AACS copy protection), which barfoo can't decrypt");
+        bail!("{}", crate::bluray::encryption(path));
     }
     let total = |songs: &[(f64, f64)]| songs.iter().map(|s| s.1).sum::<f64>();
     let mut all: Vec<(usize, usize)> = programmes.iter().enumerate().flat_map(|(p, (_, _, vs))| (0..vs.len()).map(move |v| (p, v))).collect();

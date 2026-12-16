@@ -1,10 +1,8 @@
 //! Decode problems in the window: a warning button in the status bar while there are new
-//! ones, and a window with the log (decode-errors.log, beside the playlist database).
+//! ones, and the Settings tab with the log (decode-errors.log, beside the playlist database).
 
-use super::Ui;
 use gtk::prelude::*;
 use gtk4 as gtk;
-use std::rc::Rc;
 
 /// The status-bar button: hidden until a problem comes in.
 pub struct Indicator {
@@ -40,84 +38,70 @@ impl Indicator {
         self.button.set_visible(true);
     }
 
-    fn seen(&self) {
+    /// The log is on show: hide the button until the next problem.
+    pub fn seen(&self) {
         self.count.set(0);
         self.button.set_visible(false);
     }
 }
 
-/// The log window (app.decode-log).
-pub fn open(ui: &Rc<Ui>) {
-    ui.problems.seen();
-    let path = crate::errlog::log_path();
-    let win = gtk::Window::builder()
-        .title("Decode problems")
-        .transient_for(&ui.win)
-        .modal(true)
-        .default_width(900)
-        .default_height(520)
-        .build();
-    let root = gtk::Box::new(gtk::Orientation::Vertical, 8);
-    for m in [gtk::Box::set_margin_top, gtk::Box::set_margin_bottom, gtk::Box::set_margin_start, gtk::Box::set_margin_end] {
-        m(&root, 14);
+/// The log, as a tab of the Settings window.
+#[derive(Clone)]
+pub struct Tab {
+    pub root: gtk::Box,
+    view: gtk::TextView,
+}
+
+impl Tab {
+    pub fn new(win: &gtk::Window) -> Self {
+        let root = super::settings::page(8);
+        let where_ = gtk::Label::new(Some(&format!("Logged in {}", crate::errlog::log_path().display())));
+        where_.set_xalign(0.0);
+        where_.set_selectable(true);
+        where_.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+        where_.add_css_class("dim-label");
+        root.append(&where_);
+        let view = gtk::TextView::builder().editable(false).cursor_visible(false).monospace(true).wrap_mode(gtk::WrapMode::WordChar).build();
+        let scroll = gtk::ScrolledWindow::builder().child(&view).vexpand(true).hexpand(true).build();
+        scroll.add_css_class("frame");
+        root.append(&scroll);
+        let clear = gtk::Button::with_label("Clear log…");
+        clear.set_halign(gtk::Align::Start);
+        root.append(&clear);
+        let tab = Tab { root, view };
+        let (me, w) = (tab.clone(), win.clone());
+        clear.connect_clicked(move |_| me.clear(&w));
+        tab
     }
-    let where_ = gtk::Label::new(Some(&format!("Logged in {}", path.display())));
-    where_.set_xalign(0.0);
-    where_.set_selectable(true);
-    where_.add_css_class("dim-label");
-    root.append(&where_);
-    let view = gtk::TextView::builder().editable(false).cursor_visible(false).monospace(true).wrap_mode(gtk::WrapMode::WordChar).build();
-    let scroll = gtk::ScrolledWindow::builder().child(&view).vexpand(true).hexpand(true).build();
-    scroll.add_css_class("frame");
-    root.append(&scroll);
-    let fill = {
-        let view = view.clone();
-        move || {
-            let text = crate::errlog::read_log();
-            let text = if text.is_empty() { "No decode problems logged.".to_string() } else { text };
-            let buf = view.buffer();
-            buf.set_text(&text);
-            // Newest at the bottom: show it.
-            let mut end = buf.end_iter();
-            view.scroll_to_iter(&mut end, 0.0, false, 0.0, 1.0);
-        }
-    };
-    fill();
-    let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    buttons.set_halign(gtk::Align::End);
-    let clear = gtk::Button::with_label("Clear log");
-    let close = gtk::Button::with_label("Close");
-    close.add_css_class("suggested-action");
-    buttons.append(&clear);
-    buttons.append(&close);
-    root.append(&buttons);
-    win.set_child(Some(&root));
-    {
-        let w = win.clone();
-        close.connect_clicked(move |_| w.close());
+
+    /// Show the log as it is now.
+    pub fn fill(&self) {
+        let text = crate::errlog::read_log();
+        let text = if text.is_empty() { "No decode problems logged.".to_string() } else { text };
+        let buf = self.view.buffer();
+        buf.set_text(&text);
+        // Newest at the bottom: show it. (By a mark, which waits for the text to be laid out.)
+        let end = buf.create_mark(None, &buf.end_iter(), false);
+        self.view.scroll_to_mark(&end, 0.0, false, 0.0, 1.0);
     }
-    {
-        let w = win.clone();
-        clear.connect_clicked(move |_| {
-            let d = gtk::AlertDialog::builder()
-                .message("Clear the decode problem log?")
-                .detail("Everything logged so far is deleted.")
-                .buttons(["Cancel", "Clear log"])
-                .cancel_button(0)
-                .default_button(1)
-                .modal(true)
-                .build();
-            let fill = fill.clone();
-            let w2 = w.clone();
-            d.choose(Some(&w), gtk::gio::Cancellable::NONE, move |r| {
-                if r == Ok(1) {
-                    if let Err(e) = crate::errlog::clear_log() {
-                        gtk::AlertDialog::builder().message("The log could not be cleared").detail(e.to_string()).modal(true).build().show(Some(&w2));
-                    }
-                    fill();
+
+    fn clear(&self, win: &gtk::Window) {
+        let d = gtk::AlertDialog::builder()
+            .message("Clear the decode problem log?")
+            .detail("Everything logged so far is deleted.")
+            .buttons(["Cancel", "Clear log"])
+            .cancel_button(0)
+            .default_button(1)
+            .modal(true)
+            .build();
+        let (me, w) = (self.clone(), win.clone());
+        d.choose(Some(win), gtk::gio::Cancellable::NONE, move |r| {
+            if r == Ok(1) {
+                if let Err(e) = crate::errlog::clear_log() {
+                    gtk::AlertDialog::builder().message("The log could not be cleared").detail(e.to_string()).modal(true).build().show(Some(&w));
                 }
-            });
+                me.fill();
+            }
         });
     }
-    win.present();
 }

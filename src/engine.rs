@@ -3,7 +3,7 @@
 #![cfg_attr(not(feature = "gui"), allow(dead_code))]
 
 use crate::decode::Stream;
-use crate::output::AlsaOut;
+use crate::output::DeviceOut;
 use crate::track::Track;
 use crate::dlna::Renderer;
 use crate::httpd::{Quality, Server};
@@ -22,6 +22,8 @@ pub enum Cmd {
     Prev,
     /// Switch output. Stops playback.
     Output(Out),
+    /// The renderer the DLNA output plays on (until then, the one the settings name).
+    Renderer(crate::dlna::Device),
     /// Play the queue in random order (each track once) instead of top to bottom.
     Shuffle(bool),
     /// ReplayGain on playback (System output only). Takes effect at once.
@@ -131,18 +133,7 @@ pub enum Out {
 }
 
 impl Out {
-    /// In the order the drop-down shows them.
     pub const ALL: [Out; 4] = [Out::PipeWire, Out::Hdmi, Out::Dlna, Out::Phone];
-
-    /// The output at a drop-down position.
-    pub fn at(i: u32) -> Out {
-        Out::ALL[(i as usize).min(Out::ALL.len() - 1)]
-    }
-
-    /// The drop-down position of an output.
-    pub fn index(self) -> u32 {
-        Out::ALL.iter().position(|o| *o == self).unwrap_or(0) as u32
-    }
 
     pub fn key(self) -> &'static str {
         match self {
@@ -155,7 +146,9 @@ impl Out {
 
     pub fn label(self) -> &'static str {
         match self {
+            Out::Hdmi if cfg!(windows) => "Exclusive (bit-perfect)",
             Out::Hdmi => "HDMI (bit-perfect)",
+            Out::PipeWire if cfg!(windows) => "System (Windows)",
             Out::PipeWire => "System (PipeWire)",
             Out::Dlna => "DLNA amp",
             Out::Phone => "Phone (barfoo app)",
@@ -205,7 +198,7 @@ impl Player {
                 let sink = crate::output::passthrough_codecs(&device);
                 let mut e = Engine {
                     rx, etx, queue: q, hdmi: (device.clone(), sink.clone()), device, buffer_ms, cur: None, sink, out: None,
-                    paused: false, dlna: false, link: None, remote: None, shuffle: false, order: Vec::new(),
+                    paused: false, dlna: false, link: None, renderer: None, server: None, remote: None, shuffle: false, order: Vec::new(),
                     pipewire: false, gain_mode: Gain::Off, gain: 1.0, gain_info: String::new(),
                     volume: None, volume_check: Instant::now(),
                     phone: false, phone_client: String::new(), phone_quality: Quality::High, phone_server: None, phone_now: None,
@@ -243,11 +236,14 @@ struct Engine {
     cur: Option<(usize, Stream)>,
     /// Compressed formats the sink accepts as a bitstream.
     sink: Vec<String>,
-    out: Option<AlsaOut>,
+    out: Option<DeviceOut>,
     paused: bool,
     /// DLNA output selected; `link` is the renderer and our media server once found.
     dlna: bool,
     link: Option<(Renderer, Server)>,
+    /// The renderer chosen, and our media server kept from the one before it.
+    renderer: Option<crate::dlna::Device>,
+    server: Option<Server>,
     remote: Option<Remote>,
     shuffle: bool,
     /// Random playing order (queue indices) while shuffle is on; rebuilt when stale.
@@ -398,16 +394,28 @@ impl Engine {
         r.set_uri(next, &self.url(&p.path), p.mime, p.features, &track.display_title(), &track.artist, &track.album, duration)
             .map_err(|e| format!("{e:#}"))?;
         let how = if span.len() > 1 { format!("{} | tracks {}–{} as one stream", p.how, track.subtrack, last) } else { p.how };
-        Ok(Some((p.path, format!("{} | {} → DLNA {}", track.codec.to_uppercase(), how, r.name), span)))
+        Ok(Some((p.path, format!("{} | {} → DLNA {}", track.codec.to_uppercase(), how, r.label()), span)))
     }
 
     /// Find the renderer and start our media server, once.
     fn ensure_link(&mut self) -> bool {
         if self.link.is_none() {
-            let found = crate::dlna::discover(&crate::config::dlna_renderer())
-                .and_then(|r| Ok((r, Server::start(crate::config::DLNA_PORT)?)));
+            let found = match &self.renderer {
+                Some(d) => crate::dlna::find(d),
+                None => crate::dlna::discover(&crate::config::dlna_renderer()),
+            };
+            let found = found.and_then(|r| {
+                let server = match self.server.take() {
+                    Some(s) => s,
+                    None => Server::start(crate::config::DLNA_PORT)?,
+                };
+                Ok((r, server))
+            });
             match found {
-                Ok(l) => self.link = Some(l),
+                Ok((r, s)) => {
+                    s.set_device(&r.id);
+                    self.link = Some((r, s));
+                }
                 Err(e) => {
                     self.emit(Event::Error(format!("{e:#}")));
                     return false;
@@ -495,7 +503,7 @@ impl Engine {
                 rem.span = span;
                 rem.started = Instant::now();
                 let info = self.queue.lock().unwrap().get(idx).map(|t| t.codec.to_uppercase()).unwrap_or_default();
-                let name = r.name.clone();
+                let name = r.label();
                 self.emit(Event::TrackStarted(idx, format!("{info} | gapless → DLNA {name}")));
                 return self.remote_queue_next();
             }
@@ -521,7 +529,7 @@ impl Engine {
                 }
                 if let Some(i) = moved {
                     let codec = self.queue.lock().unwrap().get(i).map(|t| t.codec.to_uppercase()).unwrap_or_default();
-                    self.emit(Event::TrackStarted(i, format!("{codec} | native DSD, one stream (no gap) → DLNA {}", r.name)));
+                    self.emit(Event::TrackStarted(i, format!("{codec} | native DSD, one stream (no gap) → DLNA {}", r.label())));
                 }
                 self.emit(Event::Position(secs));
             }
@@ -593,7 +601,7 @@ impl Engine {
                     }
                 }
             }
-            Cmd::Output(_) | Cmd::Shuffle(_) | Cmd::ReplayGain(_) | Cmd::Quit(_) | Cmd::Volume(_) | Cmd::Mute(_) | Cmd::Current(_)
+            Cmd::Output(_) | Cmd::Renderer(_) | Cmd::Shuffle(_) | Cmd::ReplayGain(_) | Cmd::Quit(_) | Cmd::Volume(_) | Cmd::Mute(_) | Cmd::Current(_)
             | Cmd::PhoneTarget { .. } | Cmd::PhoneReport { .. } => {}
         }
     }
@@ -763,7 +771,7 @@ impl Engine {
     /// gain can be applied (or changed mid-track) without losing precision or reopening.
     fn device_fmt(&self, f: &crate::decode::PcmFormat) -> crate::decode::PcmFormat {
         let mut f = f.clone();
-        if self.pipewire && !f.spdif {
+        if self.pipewire && f.spdif.is_none() {
             f.bits = 32;
         }
         f
@@ -851,7 +859,7 @@ impl Engine {
                         o.drain();
                     }
                 }
-                match AlsaOut::open(&self.device, &want, self.buffer_ms) {
+                match DeviceOut::open(&self.device, &want, self.buffer_ms) {
                     Ok(o) => self.out = Some(o),
                     Err(e) => {
                         self.emit(Event::Error(format!("{e:#}")));
@@ -860,7 +868,7 @@ impl Engine {
                 }
             }
             let o = self.out.as_ref().unwrap();
-            let info = if dec.fmt().spdif {
+            let info = if dec.fmt().spdif.is_some() {
                 format!("{} bitstream (untouched) → {} {:?}", dec.codec().to_uppercase(), self.device, o.sample_format)
             } else {
                 format!(
@@ -940,6 +948,19 @@ impl Engine {
             let _ = done.send(());
             return;
         }
+        if let Cmd::Renderer(d) = cmd {
+            if self.renderer.as_ref().is_none_or(|r| r.id != d.id) {
+                if self.remote.is_some() {
+                    self.remote_stop();
+                }
+                if let Some((_, server)) = self.link.take() {
+                    self.server = Some(server);
+                }
+                self.volume = None;
+            }
+            self.renderer = Some(d);
+            return;
+        }
         if let Cmd::Output(o) = cmd {
             // Switching to the phone mid-track carries on there from the same place.
             let playing = self.cur.as_ref().map(|c| c.0).or(self.remote.as_ref().map(|r| r.idx)).or(self.phone_now.as_ref().map(|n| n.idx));
@@ -953,11 +974,13 @@ impl Engine {
             }
             self.select(o);
             let name = match o {
-                Out::Dlna => match crate::config::dlna_renderer() {
+                Out::Dlna => match self.renderer.as_ref().map_or_else(crate::config::dlna_renderer, |d| d.label()) {
                     r if r.is_empty() => "DLNA".to_string(),
                     r => format!("DLNA {r}"),
                 },
+                Out::PipeWire if cfg!(windows) => "Windows (system output)".to_string(),
                 Out::PipeWire => "PipeWire (system output)".to_string(),
+                Out::Hdmi if cfg!(windows) => format!("{} (exclusive)", self.device),
                 Out::Hdmi => format!("HDMI {}", self.device),
                 Out::Phone => "the phone running the barfoo app".to_string(),
             };
@@ -991,7 +1014,7 @@ impl Engine {
             return self.phone_handle(cmd);
         }
         match cmd {
-            Cmd::Output(_) | Cmd::Shuffle(_) | Cmd::ReplayGain(_) | Cmd::Quit(_) | Cmd::Volume(_) | Cmd::Mute(_) | Cmd::Current(_)
+            Cmd::Output(_) | Cmd::Renderer(_) | Cmd::Shuffle(_) | Cmd::ReplayGain(_) | Cmd::Quit(_) | Cmd::Volume(_) | Cmd::Mute(_) | Cmd::Current(_)
             | Cmd::PhoneTarget { .. } | Cmd::PhoneReport { .. } => {}
             Cmd::Play(i) => {
                 self.order.clear();

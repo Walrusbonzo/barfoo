@@ -119,7 +119,7 @@ fn encode(text: &str) -> String {
 /// GET a URL with the system's curl (following redirects): the HTTP status and the body.
 /// curl rather than a Rust HTTP client keeps a TLS stack out of the binary.
 fn fetch(url: &str, ua: &str, accept: &str) -> Result<(u16, Vec<u8>)> {
-    let out = std::process::Command::new("curl")
+    let out = crate::config::tool("curl")
         .args(["-sS", "-L", "--max-time", "30", "--max-filesize", "67108864", "-w", "\n%{http_code}"])
         .args(["-A", ua, "-H", &format!("Accept: {accept}"), "--", url])
         .output()

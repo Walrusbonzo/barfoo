@@ -5,7 +5,7 @@ use alsa::pcm::{Access, Chmap, ChmapPosition, Format, HwParams, PCM};
 use alsa::{Direction, ValueOr};
 use anyhow::{anyhow, Context, Result};
 
-pub struct AlsaOut {
+pub struct DeviceOut {
     pcm: PCM,
     pub fmt: PcmFormat,
     pub sample_format: Format,
@@ -40,9 +40,9 @@ fn position(av: i32) -> ChmapPosition {
     }
 }
 
-impl AlsaOut {
+impl DeviceOut {
     pub fn open(device: &str, fmt: &PcmFormat, buffer_ms: u32) -> Result<Self> {
-        let name = if fmt.spdif { non_audio_device(device, fmt.rate)? } else { device.to_string() };
+        let name = if fmt.spdif.is_some() { non_audio_device(device, fmt.rate)? } else { device.to_string() };
         let pcm = PCM::new(&name, Direction::Playback, false).with_context(|| format!("open ALSA device {name}"))?;
         let (sample_format, can_pause) = {
             let hwp = HwParams::any(&pcm)?;
@@ -75,7 +75,7 @@ impl AlsaOut {
         // Channel order: ask the device to adopt ours; otherwise permute to its map.
         let want: Vec<ChmapPosition> = fmt.chmap.iter().map(|c| position(*c)).collect();
         let mut perm = None;
-        if fmt.channels > 2 && !fmt.spdif && pcm.set_chmap(&Chmap::from(&want[..])).is_err() {
+        if fmt.channels > 2 && fmt.spdif.is_none() && pcm.set_chmap(&Chmap::from(&want[..])).is_err() {
             if let Ok(dev) = pcm.get_chmap() {
                 let dev: Vec<ChmapPosition> = (&dev).into();
                 let find = |p: ChmapPosition| want.iter().position(|w| *w == p);
@@ -97,7 +97,7 @@ impl AlsaOut {
             }
         }
         pcm.prepare()?;
-        Ok(AlsaOut { pcm, fmt: fmt.clone(), sample_format, perm, buf: Vec::new(), can_pause })
+        Ok(DeviceOut { pcm, fmt: fmt.clone(), sample_format, perm, buf: Vec::new(), can_pause })
     }
 
     pub fn write(&mut self, samples: &[i32]) -> Result<()> {

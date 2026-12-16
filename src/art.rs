@@ -102,6 +102,7 @@ mod tests {
         assert_eq!(default_image(&n(&["back.jpg", "Front.png", "cover.png", "Cover.JPG"])), Some("Cover.JPG".into()));
         assert_eq!(default_image(&n(&["front.bmp", "scan1.jpg"])), Some("front.bmp".into()));
         assert_eq!(default_image(&n(&["scan1.jpg"])), None);
+        #[cfg(feature = "gui")]
         assert!(is_default("FOLDER.jpg") && !is_default("back.jpg"));
     }
 }

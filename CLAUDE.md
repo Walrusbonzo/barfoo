@@ -42,9 +42,9 @@ a narrower set than FFmpeg can decode.
 
 No personal paths or device names in the code. Machine-specific settings (library folders,
 ALSA device, DLNA renderer) are edited in the Settings window ([src/ui/settings.rs](src/ui/settings.rs),
-right-click > Configuration) and stored in `~/.config/barfoo/config` by
+right-click > Settings) and stored in `~/.config/barfoo/config` by
 [src/config.rs](src/config.rs); `BARFOO_LIBRARY`, `BARFOO_DEVICE` and `BARFOO_RENDERER`
-override them. Option windows go in the Configuration submenu. Everything else stays fixed in
+override them. New options go in a tab of the Settings window. Everything else stays fixed in
 code.
 
 ## Machines barfoo has to run on
@@ -56,6 +56,17 @@ One binary per architecture, no `target-cpu=native`: CPU-specific code is chosen
 - aarch64 Linux: none of the x86 code paths apply.
 
 Any x86-only fast path needs a portable path beside it that stays correct and reasonably fast.
+
+## Windows
+
+- [src/output_windows.rs](src/output_windows.rs) stands in for `src/output.rs` there, with the
+  same public interface: change both together. `Out::Hdmi` is WASAPI exclusive mode (bit-perfect,
+  IEC 61937 passthrough), `Out::PipeWire` is shared mode (the device name `system`).
+- Build with `windows\build.ps1` (tests: `windows\build.ps1 test`), after `windows\setup-deps.ps1`
+  has built FFmpeg, libbluray and GTK once. `-DaemonOnly` leaves GTK out. vcpkg's FFmpeg has no
+  libbluray option, so the setup script adds it.
+- Run helper programs through `config::tool`, so they don't open console windows.
+- A symbolic icon GTK doesn't bundle needs an SVG in `windows/icons`.
 
 ## DST decoder ([src/dst.rs](src/dst.rs))
 
@@ -71,6 +82,16 @@ Any x86-only fast path needs a portable path beside it that stays correct and re
   Calls or panics inside the loop push its state onto the stack and cost a lot.
 - Not checked on ARM: the portable path is plain Rust and has only been compiled and run
   on x86.
+
+## DLNA device profiles ([src/profile.rs](src/profile.rs))
+
+- `Server::choose` ([src/httpd.rs](src/httpd.rs)) sends what the renderer's profile says it plays:
+  original file, else DSF, else `Profile::wav`. Without a profile it uses `untested_mime` and
+  `UNTESTED_WAV`, fixed rules from a Sony TA-AN1000. New device quirks belong in a profile, not there.
+- Profiles are JSON in `dlna-profiles/` beside `barfoo.db`, named by the device's UDN.
+- A renderer reports PLAYING even when it is silent, so only a listener's answer is certain
+  (`heard`). Lost contact or a blocked port must never be recorded as an unsupported format.
+- `discover` falls back to any renderer it finds; the test refuses one whose name doesn't match.
 
 ## Phone output (companion app)
 

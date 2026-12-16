@@ -76,6 +76,9 @@ pub struct Request {
 }
 
 pub fn host_name() -> String {
+    if cfg!(windows) {
+        return std::env::var("COMPUTERNAME").unwrap_or_else(|_| "barfoo".into());
+    }
     std::fs::read_to_string("/proc/sys/kernel/hostname").map(|s| s.trim().to_string()).unwrap_or_else(|_| "barfoo".into())
 }
 
@@ -287,7 +290,18 @@ fn route(method: &str, path: &str, body: &Value, tx: &Sender<Request>) -> Reply 
 fn allowed(path: &str) -> Result<PathBuf, String> {
     let real = Path::new(path).canonicalize().map_err(|e| format!("{path}: {e}"))?;
     let inside = crate::config::library().iter().filter_map(|r| r.canonicalize().ok()).any(|r| real.starts_with(r));
-    if inside { Ok(real) } else { Err(format!("{path} is outside the library")) }
+    if inside { Ok(plain(real)) } else { Err(format!("{path} is outside the library")) }
+}
+
+/// Windows returns canonical paths in their `\\?\` form, which FFmpeg and libbluray may not open:
+/// back to the ordinary one. Other paths are left alone.
+fn plain(p: PathBuf) -> PathBuf {
+    let Some(s) = p.to_str().filter(|_| cfg!(windows)) else { return p };
+    match (s.strip_prefix(r"\\?\UNC\"), s.strip_prefix(r"\\?\")) {
+        (Some(share), _) => PathBuf::from(format!(r"\\{share}")),
+        (_, Some(local)) => PathBuf::from(local),
+        _ => p,
+    }
 }
 
 /// One folder of the library: sub-folders and audio files. An empty path lists the library roots.

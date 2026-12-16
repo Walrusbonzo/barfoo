@@ -309,7 +309,7 @@ pub fn foobar_matrix(input: &[i32], output: &[i32]) -> Option<Vec<Vec<f64>>> {
 }
 
 /// For a matrix that only moves channels: which input feeds each output (None: silent).
-fn as_permutation(m: &[Vec<f64>]) -> Option<Vec<Option<usize>>> {
+pub fn as_permutation(m: &[Vec<f64>]) -> Option<Vec<Option<usize>>> {
     m.iter()
         .map(|row| {
             let nz: Vec<usize> = (0..row.len()).filter(|&i| row[i] != 0.0).collect();
@@ -440,7 +440,7 @@ fn encoder(codec: Codec, quality: usize, channels: usize, fields: &Fields, out: 
     let mut c;
     match codec {
         Codec::Flac => {
-            c = Command::new("flac");
+            c = crate::config::tool("flac");
             c.args(["-s", "-f", "--ignore-chunk-sizes", &format!("-{quality}")]);
             for (k, v) in tags::writable_fields(fields) {
                 c.arg("-T").arg(format!("{}={v}", tags::vorbis_key(k)));
@@ -451,7 +451,7 @@ fn encoder(codec: Codec, quality: usize, channels: usize, fields: &Fields, out: 
             };
         }
         Codec::WavPack => {
-            c = Command::new("wavpack");
+            c = crate::config::tool("wavpack");
             // foobar2000's line is "-i -q [mode] -m"; -y lets the temporary file be replaced.
             c.args(["-i", "-q", "-y", "-m"]);
             c.args(match quality {
@@ -477,7 +477,7 @@ fn encoder(codec: Codec, quality: usize, channels: usize, fields: &Fields, out: 
             };
         }
         Codec::Mp3 => {
-            c = Command::new("lame");
+            c = crate::config::tool("lame");
             c.args(["-S", "--noreplaygain", "--add-id3v2", "--ignore-tag-errors"]);
             match quality {
                 0 => c.args(["-b", "320"]),
@@ -507,7 +507,7 @@ fn encoder(codec: Codec, quality: usize, channels: usize, fields: &Fields, out: 
         }
         Codec::Aac => {
             let kbps = [320, 256, 192, 160, 128][quality.min(4)] * channels.div_ceil(2);
-            c = Command::new("ffmpeg");
+            c = crate::config::tool("ffmpeg");
             c.args(["-nostdin", "-v", "error", "-y", "-f", "wav", "-ignore_length", "1", "-i", "-", "-c:a", "aac"]);
             c.arg("-b:a").arg(format!("{kbps}k"));
             for (k, v) in tags::ffmpeg_pairs(fields) {
