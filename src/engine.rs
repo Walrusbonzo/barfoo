@@ -438,6 +438,10 @@ impl Engine {
     }
 
     fn remote_start(&mut self, idx: usize) {
+        if crate::formattest::running() {
+            self.emit(Event::Error("a format test is using the renderer: stop it first".into()));
+            return self.emit(Event::Stopped);
+        }
         if !self.ensure_link() {
             return self.emit(Event::Stopped);
         }

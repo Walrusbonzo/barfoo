@@ -69,16 +69,20 @@ most faithful form the renderer accepts:
 
 ### Teaching barfoo what your amp plays
 
-Renderers differ in what they support, so barfoo can find out by trying. **Test formats…** beside a
-device in Settings (or `barfoo profile`) lists every format in your playlists and library
-folders, then plays part of a random track in each on the renderer. Where a format doesn't play,
-it tries WAV versions, losing as little as possible, until one does. The result is kept for that
-renderer, and barfoo uses it from then on.
+Renderers differ in what they support, so barfoo can find out by trying. **Test formats…**
+beside a device in Settings (or `barfoo profile`) lists every format in your playlists (or your
+library folders, if the playlists are empty), then plays part of a random track in each on the
+renderer. Where a format doesn't play, it tries WAV versions, losing as little as possible,
+until one does. The result is kept for that renderer, and barfoo uses it from then on.
 
-Some renderers accept a format but play silence, or use the wrong speakers, and don't report it.
-So barfoo asks what you hear for each format that seems to play. `barfoo profile auto` skips the
-questions and takes the renderer's word. A renderer that hasn't been tested gets fixed rules
-that suit the Sony TA-AN1000.
+Some renderers accept a format but play silence, or use the wrong speakers, and don't report
+it. So barfoo asks what you hear for each format that seems to play. You can answer on the PC
+or in the Android app (**⋮ > Test formats…**), which can also start the test. The quick test
+tries only the best version of each format, and takes it that lower rates and depths play too;
+it leaves out anything beyond 7.1. A format that is refused, silent or wrong is checked with a
+second track before barfoo gives up on it. `barfoo profile auto` skips the questions and takes
+the renderer's word. A renderer that hasn't been tested gets fixed rules that suit the Sony
+TA-AN1000.
 
 barfoo is developed and tested against a Sony TA-AN1000 integrated amplifier.
 

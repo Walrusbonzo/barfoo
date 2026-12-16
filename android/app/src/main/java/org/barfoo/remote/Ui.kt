@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -100,13 +101,14 @@ fun App(discovery: Discovery, foreground: () -> Boolean) {
     MaterialTheme(colorScheme = colors) {
         Surface(Modifier.fillMaxSize()) {
             Box(Modifier.fillMaxSize().safeDrawingPadding()) {
-                // 0 = playlists, 1 = adding music, 2 = search
+                // 0 = playlists, 1 = adding music, 2 = search, 3 = format test
                 var screen by remember { mutableStateOf(0) }
                 when {
                     remote.player == null -> PlayerList(discovery, remote)
                     screen == 1 -> Browser(remote) { screen = 0 }
                     screen == 2 -> Search(remote) { screen = 0 }
-                    else -> PlayerScreen(remote, browse = { screen = 1 }, search = { screen = 2 })
+                    screen == 3 -> FormatTestScreen(remote) { screen = 0 }
+                    else -> PlayerScreen(remote, browse = { screen = 1 }, search = { screen = 2 }, test = { screen = 3 })
                 }
             }
         }
@@ -163,7 +165,7 @@ fun PlayerList(discovery: Discovery, remote: Remote) {
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-fun PlayerScreen(remote: Remote, browse: () -> Unit, search: () -> Unit) {
+fun PlayerScreen(remote: Remote, browse: () -> Unit, search: () -> Unit, test: () -> Unit) {
     val status = remote.status
     val selected = remote.selected
     var menu by remember { mutableStateOf(false) }
@@ -215,8 +217,8 @@ fun PlayerScreen(remote: Remote, browse: () -> Unit, search: () -> Unit) {
                 AssistChip(
                     onClick = { outputs = true },
                     label = {
-                        Text(when (status?.output) {
-                            "dlna" -> "DLNA amp"
+                        val name = when (status?.output) {
+                            "dlna" -> status.device?.name ?: "DLNA amp"
                             "pipewire" -> "System"
                             "phone" -> when {
                                 mine -> "This phone"
@@ -224,25 +226,30 @@ fun PlayerScreen(remote: Remote, browse: () -> Unit, search: () -> Unit) {
                                 else -> "Phone"
                             }
                             else -> "HDMI"
-                        } + " ▾")
+                        }
+                        Row {
+                            Text(name, Modifier.widthIn(max = 110.dp), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(" ▾")
+                        }
                     },
                 )
                 DropdownMenu(expanded = outputs, onDismissRequest = { outputs = false }) {
-                    listOf(
-                        "pipewire" to "System (PipeWire)",
-                        "hdmi" to "HDMI (bit-perfect)",
-                        "dlna" to "DLNA amp",
-                        "phone" to "This phone…",
-                    ).forEach { (key, label) ->
-                        val current = status?.output == key && (key != "phone" || mine)
-                        DropdownMenuItem(
-                            text = { Text(if (current) "$label ✓" else label) },
-                            onClick = {
-                                outputs = false
-                                if (key == "phone") asking = true else if (status?.output != key) remote.act { it.output(key) }
-                            },
-                        )
+                    @Composable
+                    fun choice(label: String, current: Boolean, choose: () -> Unit) = DropdownMenuItem(
+                        text = { Text(if (current) "$label ✓" else label) },
+                        onClick = { outputs = false; choose() },
+                    )
+                    val out = status?.output
+                    choice("System (PipeWire)", out == "pipewire") { if (out != "pipewire") remote.act { it.output("pipewire") } }
+                    choice("HDMI (bit-perfect)", out == "hdmi") { if (out != "hdmi") remote.act { it.output("hdmi") } }
+                    val devices = status?.devices ?: listOf()
+                    devices.forEach { d ->
+                        val current = out == "dlna" && status?.device == d
+                        choice(d.name, current) { if (!current) remote.act { it.dlnaOutput(d) } }
                     }
+                    // None found yet, or a barfoo too old to list them.
+                    if (devices.isEmpty()) choice("DLNA amp", out == "dlna") { if (out != "dlna") remote.act { it.output("dlna") } }
+                    choice("This phone…", mine) { asking = true }
                 }
             }
             Box {
@@ -260,6 +267,7 @@ fun PlayerScreen(remote: Remote, browse: () -> Unit, search: () -> Unit) {
                         item("Delete playlist", selected != null) {
                             confirm = "Delete the playlist \"$name\"?" to { remote.act { it.delete(selected!!) } }
                         },
+                        item("Test formats…", action = test),
                         item("Disconnect") { remote.disconnect() },
                     ).forEach { (label, enabled, action) ->
                         DropdownMenuItem(text = { Text(label) }, enabled = enabled, onClick = { menu = false; action() })
@@ -339,6 +347,9 @@ fun PlayerScreen(remote: Remote, browse: () -> Unit, search: () -> Unit) {
         }
 
         HorizontalDivider()
+        if (status?.testing == true) {
+            TextButton(onClick = test, modifier = Modifier.fillMaxWidth()) { Text("A format test is running: show it") }
+        }
         remote.message?.let {
             Text(it, Modifier.padding(horizontal = 16.dp, vertical = 4.dp), color = MaterialTheme.colorScheme.error)
         }

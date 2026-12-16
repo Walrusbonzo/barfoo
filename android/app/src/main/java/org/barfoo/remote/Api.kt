@@ -29,6 +29,9 @@ data class Stream(
     val quality: String,
 )
 
+/** A DLNA device, by the name the user gave it in barfoo. */
+data class Device(val id: String, val name: String)
+
 data class Status(
     val name: String, val state: String, val playlist: Long?, val index: Int?, val track: Track?,
     val position: Double, val duration: Double, val info: String, val output: String,
@@ -37,6 +40,22 @@ data class Status(
     val volume: Int?, val muted: Boolean?,
     /** Set while the output is a phone and something is playing. */
     val stream: Stream?,
+    /** A format test is running. */
+    val testing: Boolean,
+    val devices: List<Device>,
+    /** The DLNA device in use, or that would be, when known. */
+    val device: Device?,
+)
+
+data class TestResult(val label: String, val result: String)
+
+/** The format test as barfoo last had it; [question] numbers the one being asked. */
+data class FormatTest(
+    val stage: String, val running: Boolean, val device: String, val surveyed: Int, val n: Int, val total: Int,
+    val label: String, val sending: String, val file: String, val question: Long, val summary: String,
+    /** Why this is tried, when that needs saying. */
+    val note: String,
+    val results: List<TestResult>,
 )
 
 data class Hit(val playlist: Long, val index: Int, val track: Track)
@@ -91,6 +110,7 @@ class Api(private val player: Player) {
 
     fun status(): Status {
         val o = JSONObject(call("GET", "state"))
+        val devices = o.optJSONArray("devices")?.map { Device(it.getString("id"), it.getString("name")) } ?: listOf()
         return Status(
             o.getString("name"), o.getString("state"),
             if (o.isNull("playlist")) null else o.getLong("playlist"),
@@ -106,6 +126,9 @@ class Api(private val player: Player) {
                     it.getDouble("start"), it.getBoolean("seekable"), it.optString("quality"),
                 )
             },
+            o.optBoolean("testing"),
+            devices,
+            if (o.isNull("device")) null else devices.firstOrNull { it.id == o.getString("device") },
         )
     }
 
@@ -131,6 +154,23 @@ class Api(private val player: Player) {
         return Results(o.getInt("count"), hits)
     }
 
+    fun formatTest(): FormatTest {
+        val o = JSONObject(call("GET", "test"))
+        return FormatTest(
+            o.getString("stage"), o.getBoolean("running"), o.getString("device"), o.getInt("surveyed"), o.getInt("n"), o.getInt("total"),
+            o.getString("label"), o.getString("sending"), o.getString("file"), o.getLong("question"), o.getString("summary"),
+            o.optString("note"),
+            o.getJSONArray("results").map { TestResult(it.getString("label"), it.getString("result")) },
+        )
+    }
+
+    /** Test [device], or without one the device that barfoo's settings name. */
+    fun startTest(device: Device?, quick: Boolean, fresh: Boolean) =
+        post("test/start", "quick" to quick, "fresh" to fresh, "device" to (device?.id ?: ""))
+    /** "plays", "silent", "wrong", "again", "ahead" or "skip", for question number [question]. */
+    fun answerTest(question: Long, answer: String) = post("test/answer", "question" to question, "answer" to answer)
+    fun stopTest() = post("test/stop")
+
     fun play(playlist: Long, index: Int) = post("play", "playlist" to playlist, "index" to index)
     fun pause() = post("pause")
     fun stop() = post("stop")
@@ -138,6 +178,8 @@ class Api(private val player: Player) {
     fun prev() = post("prev")
     fun seek(position: Double) = post("seek", "position" to position)
     fun output(name: String) = post("output", "output" to name)
+    /** Play on a DLNA device. */
+    fun dlnaOutput(device: Device) = post("output", "output" to "dlna", "device" to device.id)
     /** Play on this phone, app [client], at "low" or "high" quality. */
     fun phoneOutput(client: String, quality: String) =
         post("output", "output" to "phone", "client" to client, "quality" to quality)

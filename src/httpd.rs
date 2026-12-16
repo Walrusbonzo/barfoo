@@ -230,10 +230,7 @@ impl Server {
         original(mime)
             .or_else(|| as_dsf(track, last).filter(|(_, ch)| ch.is_some_and(|(_, out)| p.plays(&Format::dsf(out as u16)))))
             .unwrap_or_else(|| {
-                let spec = match Decoder::open(&track.path, track.subtrack) {
-                    Ok(d) => p.wav(d.fmt.rate, wav_bits(&d.fmt, UNTESTED_WAV), d.fmt.channels),
-                    Err(_) => UNTESTED_WAV,
-                };
+                let spec = wav_source(track).map_or(UNTESTED_WAV, |(rate, bits, channels)| p.wav(rate, bits, channels));
                 (Delivery::Wav(spec), None)
             })
     }
@@ -367,6 +364,12 @@ fn wav_decoder(track: &Track, spec: WavSpec) -> Result<Decoder> {
 /// accept.
 fn wav_bits(fmt: &PcmFormat, spec: WavSpec) -> u8 {
     if spec.bits == 0 { fmt.bits.min(24) } else { spec.bits }
+}
+
+/// (rate, bits, channels) that the WAV of a track is made from.
+pub fn wav_source(track: &Track) -> Result<(u32, u8, u16)> {
+    let d = Decoder::open(&track.path, track.subtrack)?;
+    Ok((d.fmt.rate, wav_bits(&d.fmt, UNTESTED_WAV), d.fmt.channels))
 }
 
 /// Which source channels go into each channel of the WAV.

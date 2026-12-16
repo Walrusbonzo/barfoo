@@ -247,6 +247,8 @@ pub fn open(ui: &Rc<Ui>, log: bool) {
     let win = gtk::Window::builder().title("Settings").transient_for(&ui.win).modal(true).default_width(900).default_height(620).build();
     let tabs = gtk::Notebook::new();
     tabs.set_vexpand(true);
+    // The look of the playlist tabs (the style is in ui.rs).
+    tabs.add_css_class("folders");
 
     // Library folders.
     let root = page(8);

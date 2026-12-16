@@ -183,6 +183,11 @@ impl Choice {
         all
     }
 
+    /// Which device, as the companion app names it ("": known only by name).
+    fn id(&self) -> String {
+        self.device.as_ref().map(|d| d.id.clone()).unwrap_or_default()
+    }
+
     fn label(&self) -> String {
         match (&self.device, self.out) {
             (Some(d), _) => d.label(),
@@ -1370,6 +1375,11 @@ impl Ui {
                     paused: self.paused.get(),
                     info: &self.info.borrow(),
                     output: self.choice().out,
+                    devices: self.outputs.borrow().iter().filter(|c| c.out == Out::Dlna).map(|c| (c.id(), c.label())).collect(),
+                    device: match self.choice() {
+                        c if c.out == Out::Dlna => Some(c.id()),
+                        _ => crate::config::dlna_device().map(|d| d.id),
+                    },
                     volume: self.amp_volume.get(),
                     shuffle: self.shuffle.is_active(),
                     rev: self.rev.get(),
@@ -1436,12 +1446,16 @@ impl Ui {
             Call::Prev => { self.player.send(Cmd::Prev); ok }
             Call::Seek(p) => { self.player.send(Cmd::Seek(p.clamp(0.0, self.duration.get()))); ok }
             // Setting the widgets sends the command, exactly as a click would.
-            Call::Output(o, phone) => {
+            Call::Output(o, phone, device) => {
                 if let Some((client, quality)) = phone {
                     self.player.send(Cmd::PhoneTarget { client, quality });
                 }
                 // Setting the drop-down sends the command (when it changes), as a click would.
-                if o == Out::Dlna && !self.choose_dlna() {
+                if let Some(id) = device {
+                    if !self.choose_output(|c| c.out == Out::Dlna && c.id() == id) {
+                        return Err("that DLNA device is no longer in barfoo's list".into());
+                    }
+                } else if o == Out::Dlna && !self.choose_dlna() {
                     return Err("no DLNA device yet: search for one in barfoo's Settings".into());
                 }
                 if o != Out::Dlna {
@@ -1839,7 +1853,7 @@ fn build(app: &gtk::Application) {
          columnview listview row cell { padding: 0; }
          columnview listview row cell > label { padding: 3px 10px; }
          columnview header button { padding-left: 10px; padding-right: 10px; }
-         /* Playlist tabs drawn as folder tabs: rounded top corners, a little apart. */
+         /* Playlist and Settings tabs drawn as folder tabs: rounded top corners, a little apart. */
          notebook.folders > header { padding-top: 4px; }
          /* Column drag: where it will land, and the heading being dragged. */
          columnview header button.drop-left { box-shadow: inset 3px 0 0 0 #3daee9; }

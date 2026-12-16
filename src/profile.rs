@@ -17,7 +17,8 @@ use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{Receiver, Sender, TryRecvError};
+use std::sync::atomic::Ordering;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -25,7 +26,7 @@ use std::time::{Duration, Instant};
 // Formats
 
 /// A format as a device sees it.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Format {
     /// File extension, with one spelling per container.
     pub container: String,
@@ -202,13 +203,20 @@ impl Profile {
     /// Does the device play this? As tested; for a format that was not, yes when the same
     /// thing at an equal or higher rate and depth plays.
     pub fn plays(&self, f: &Format) -> bool {
-        if let Some(found) = self.formats.get(f) {
-            return found.verdict == Verdict::Plays;
+        match self.formats.get(f) {
+            Some(found) => found.verdict == Verdict::Plays,
+            None => self.follows(f, false),
         }
+    }
+
+    /// Does the same thing, with the same number of channels, play at an equal or higher rate and
+    /// depth? With `heard`, only what a
+    /// listener confirmed counts.
+    fn follows(&self, f: &Format, heard: bool) -> bool {
         // WAVs of different depths are different codecs to FFmpeg, but one thing to a device.
         let same = |a: &Format| a.codec == f.codec || (f.container == "wav" && a.codec.starts_with("pcm_s") && f.codec.starts_with("pcm_s"));
         self.formats.iter().any(|(a, found)| {
-            found.verdict == Verdict::Plays && a.container == f.container && same(a) && a.channels == f.channels && a.rate >= f.rate && a.bits >= f.bits
+            found.verdict == Verdict::Plays && (found.heard || !heard) && a.container == f.container && same(a) && a.channels == f.channels && a.rate >= f.rate && a.bits >= f.bits
         })
     }
 
@@ -247,6 +255,11 @@ impl Profile {
                 bits: f["bits"].as_u64()? as u8,
                 channels: f["channels"].as_u64()? as u16,
             };
+            // No PCM is this fast: an earlier version put DSD from WavPack, sent as 176.4 kHz, down
+            // under the DSD's own rate.
+            if format.container == "wav" && format.rate >= 1_411_200 {
+                continue;
+            }
             p.formats.insert(format, Found { verdict: *verdict, heard: f["heard"].as_bool().unwrap_or(false) });
         }
         Some(p)
@@ -346,26 +359,38 @@ fn group(tracks: Vec<Track>) -> Vec<Group> {
     groups.into_values().collect()
 }
 
-/// Every distinct format in the playlists and the library folders.
-pub fn survey(progress: &dyn Fn(usize)) -> Result<Vec<Group>> {
+/// The most demanding first, so that what follows from them can be left out.
+fn best_first(groups: &mut [Group]) {
+    let demand = |g: &Group| g.native.as_ref().map_or((g.pcm.0, g.pcm.1), |f| (f.rate.max(g.pcm.0), f.bits.max(g.pcm.1)));
+    groups.sort_by_key(|g| std::cmp::Reverse(demand(g)));
+}
+
+/// Every distinct format in the playlists, going by what the database says of each track, or in
+/// the library folders when the playlists are empty. Whether a file is still there is left to
+/// `Tester::pick`: asking about every one takes minutes on a network share. `progress` gets the
+/// number found so far, and returns false to stop early.
+pub fn survey(progress: &dyn Fn(usize) -> bool) -> Result<Vec<Group>> {
     let db = crate::db::Db::open()?;
     let mut tracks: Vec<Track> = Vec::new();
     let mut seen = HashSet::new();
     for (id, _) in db.playlists()? {
         tracks.extend(db.tracks(id)?.into_iter().filter(|t| seen.insert((t.path.clone(), t.subtrack, t.start.to_bits()))));
+        if !progress(tracks.len()) {
+            return Ok(Vec::new());
+        }
     }
-    // Files that have gone (an unplugged disk, a moved folder) can't be tried.
-    let mut exists: HashMap<String, bool> = HashMap::new();
-    tracks.retain(|t| *exists.entry(t.path.clone()).or_insert_with(|| Path::new(&t.path).exists()));
-    progress(tracks.len());
-    let known: HashSet<PathBuf> = tracks.iter().map(|t| PathBuf::from(&t.path)).collect();
-    let files: Vec<PathBuf> = crate::scan::expand(&crate::config::library()).into_iter().map(PathBuf::from).filter(|f| !known.contains(f)).collect();
-    if !files.is_empty() {
+    if tracks.is_empty() {
         let (tx, rx) = std::sync::mpsc::channel();
-        crate::scan::spawn(files, (), tx);
-        for (_, batch) in rx {
-            tracks.extend(batch);
-            progress(tracks.len());
+        let scan = crate::scan::spawn(crate::config::library(), (), tx);
+        loop {
+            match rx.recv_timeout(Duration::from_millis(200)) {
+                Ok((_, batch)) => tracks.extend(batch),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+            if !progress(tracks.len().max(scan.found.load(Ordering::Relaxed))) {
+                return Ok(Vec::new());
+            }
         }
     }
     Ok(group(tracks))
@@ -376,12 +401,13 @@ pub fn survey(progress: &dyn Fn(usize)) -> Result<Vec<Group>> {
 
 /// What the test is doing, for the window or the terminal.
 pub enum Step {
-    /// Tracks looked at so far.
+    /// The device was found; tracks looked at so far.
     Survey(usize),
     /// The device, and how many formats there are.
     Start(String, usize),
-    /// Format number (0: the first check), its description, what is being sent, and the file.
-    Testing { n: usize, label: String, sending: String, track: String },
+    /// Format number (0: the first check), the format being sent, what it is made from, the file,
+    /// and why it is tried, when that needs saying.
+    Testing { n: usize, label: String, sending: String, track: String, note: String },
     /// It seems to play: waits for an `Answer`.
     Ask,
     Result(String, Found),
@@ -397,9 +423,26 @@ pub enum Answer {
     Wrong,
     /// Play it once more.
     Again,
+    /// Go further into the track, past a quiet start.
+    Ahead,
     /// Leave this format untested.
     Skip,
     Stop,
+}
+
+impl Answer {
+    /// As the companion app names them. Stopping has a call of its own.
+    pub fn from_key(k: &str) -> Option<Answer> {
+        Some(match k {
+            "plays" => Answer::Plays,
+            "silent" => Answer::Silent,
+            "wrong" => Answer::Wrong,
+            "again" => Answer::Again,
+            "ahead" => Answer::Ahead,
+            "skip" => Answer::Skip,
+            _ => return None,
+        })
+    }
 }
 
 pub struct Options {
@@ -409,6 +452,9 @@ pub struct Options {
     pub ask: bool,
     /// Test everything again, not only what is new.
     pub fresh: bool,
+    /// Leave out what follows from a better version of the same format playing, and more than
+    /// 8 channels.
+    pub quick: bool,
 }
 
 /// Run the whole test, reporting through `tx`. Dropping the other end of `answers` stops it.
@@ -433,12 +479,26 @@ fn test_all(o: &Options, tx: &Sender<Step>, answers: &Receiver<Answer>) -> Resul
             found
         }
     };
-    if matches!(device.state()?.as_str(), "PLAYING" | "TRANSITIONING") {
-        bail!("{} is playing something: stop it first", device.label());
+    if matches!(device.state()?.as_str(), "PLAYING" | "TRANSITIONING" | "PAUSED_PLAYBACK") {
+        bail!("{} is playing something, or paused: stop it first", device.label());
     }
-    let groups = survey(&|n| {
+    let stopped = std::cell::Cell::new(false);
+    let go_on = |n| {
         let _ = tx.send(Step::Survey(n));
-    })?;
+        if matches!(answers.try_recv(), Ok(Answer::Stop) | Err(TryRecvError::Disconnected)) {
+            stopped.set(true);
+        }
+        !stopped.get()
+    };
+    let mut groups = if go_on(0) { survey(&go_on)? } else { Vec::new() };
+    if o.quick {
+        // Beyond 7.1 is for studios: such files are mixed down without asking.
+        groups.retain(|g| g.pcm.2 <= 8);
+        best_first(&mut groups);
+    }
+    if stopped.get() {
+        return Ok("Stopped: nothing was tested.".into());
+    }
     if groups.is_empty() {
         bail!("no music found in the playlists or library folders");
     }
@@ -447,7 +507,7 @@ fn test_all(o: &Options, tx: &Sender<Step>, answers: &Receiver<Answer>) -> Resul
     let profile = Profile { id: device.id.clone(), name: device.name.clone(), ..profile };
     let server = Server::start(crate::config::DLNA_PORT)?;
     let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(1) | 1;
-    let mut t = Tester { o, tx, answers, device, server, profile, n: 0, seed, stopped: false };
+    let mut t = Tester { o, tx, answers, device, server, profile, n: 0, seed, stopped: false, skipped: HashSet::new() };
     let outcome = t.all(&groups);
     let _ = t.device.stop();
     outcome?;
@@ -471,11 +531,29 @@ struct Tester<'a> {
     n: usize,
     seed: u64,
     stopped: bool,
+    /// Formats the listener skipped: not to be asked again when other music leads to them too.
+    skipped: HashSet<Format>,
+}
+
+/// What is said about a track while it plays: see `Step::Testing`.
+#[derive(Clone, Copy)]
+struct Words<'a> {
+    sending: &'a str,
+    note: &'a str,
 }
 
 /// How long a device gets to start playing, and how many seconds of a track count as playing.
 const START: Duration = Duration::from_secs(15);
 const PLAYED: f64 = 2.5;
+/// How many tracks of a group to look for before taking it that its files have gone.
+const LOOK: usize = 200;
+
+/// Where "ahead" goes from `at`: a quarter of the track on, and round to the start when that
+/// leaves little to hear.
+fn further(at: f64, duration: f64) -> f64 {
+    let to = at + duration / 4.0;
+    if to + 10.0 < duration { to } else { 0.0 }
+}
 
 impl Tester<'_> {
     fn all(&mut self, groups: &[Group]) -> Result<()> {
@@ -501,7 +579,9 @@ impl Tester<'_> {
         }
         order.sort_by_key(|t| t.duration < 20.0);
         // A DTS-CD rip says it is 16-bit PCM and is not: no test of that format.
-        order.into_iter().filter(|t| !crate::httpd::disguised_dts(t)).take(n).map(|t| Arc::new(t.clone())).collect()
+        // Files that have gone (an unplugged disk, a moved folder) can't be tried.
+        let there = order.into_iter().take(LOOK).filter(|t| Path::new(&t.path).exists());
+        there.filter(|t| !crate::httpd::disguised_dts(t)).take(n).map(|t| Arc::new(t.clone())).collect()
     }
 
     /// Plain 16-bit stereo WAV first. Any device plays that, so when it doesn't the trouble is
@@ -514,12 +594,16 @@ impl Tester<'_> {
                 break;
             }
         }
+        if tracks.is_empty() {
+            bail!("none of the music files tried could be found: is the disk or network share they are on connected?");
+        }
         for track in &tracks {
             let Ok(dec) = crate::decode::Decoder::open(&track.path, track.subtrack) else { continue };
             let (format, spec) = plain_wav(dec.fmt.rate, dec.fmt.channels);
             drop(dec);
             let known = self.profile.formats.get(&format).is_some_and(|f| f.verdict == Verdict::Plays && (f.heard || !self.o.ask));
-            let (plays, fetched) = self.play(track, Form::Wav(spec), "First check", &format)?;
+            let words = Words { sending: "a plain WAV made by barfoo", note: "First check: any device should play this" };
+            let (plays, fetched) = self.play(track, Form::Wav(spec), words, &format)?;
             if self.stopped {
                 return Ok(());
             }
@@ -530,7 +614,7 @@ impl Tester<'_> {
                 continue;
             }
             if !known {
-                match self.ask(track, Form::Wav(spec), "First check", &format)? {
+                match self.ask(track, Form::Wav(spec), words, &format)? {
                     Heard::Skipped => {}
                     Heard::Verdict(f) if f.verdict != Verdict::Plays => {
                         bail!("plain 16-bit stereo was not heard properly: check the device's volume and speakers, then test again")
@@ -555,7 +639,10 @@ impl Tester<'_> {
                 return Ok(());
             }
         }
-        for (f, spec) in wav_candidates(g.pcm.0, g.pcm.1, g.pcm.2) {
+        // By what the decoder really gives, as `Server::choose` goes by: the details in the playlist
+        // can say otherwise (DSD in WavPack).
+        let pcm = self.pick(&g.tracks, 1).first().and_then(|t| crate::httpd::wav_source(t).ok()).unwrap_or(g.pcm);
+        for (f, spec) in wav_candidates(pcm.0, pcm.1, pcm.2) {
             if self.settle(g, &f, Form::Wav(spec))? {
                 return Ok(());
             }
@@ -565,7 +652,7 @@ impl Tester<'_> {
 
     /// Test one format, unless it is known already. True when the group needs no more tests.
     fn settle(&mut self, g: &Group, f: &Format, form: Form) -> Result<bool> {
-        if self.stopped {
+        if self.stopped || self.skipped.contains(f) {
             return Ok(true);
         }
         if let Some(found) = self.profile.formats.get(f) {
@@ -574,16 +661,33 @@ impl Tester<'_> {
                 return Ok(found.verdict == Verdict::Plays);
             }
         }
+        if self.o.quick && self.profile.follows(f, self.o.ask) {
+            return Ok(true);
+        }
         // A second track before giving up on a format: the first may be damaged, or quiet.
+        let sending = match form {
+            Form::Original => "the original file".to_string(),
+            _ => format!("a version made by barfoo from {}", g.label),
+        };
         let mut last = None;
         for track in self.pick(&g.tracks, 2) {
-            let (plays, _) = self.play(&track, form, &g.label, f)?;
+            let note = match last {
+                Some(Found { verdict: Verdict::Silent, .. }) => "You heard nothing: checking with another track",
+                Some(Found { verdict: Verdict::Wrong, .. }) => "That sounded wrong: checking with another track",
+                Some(_) => "That was refused: checking with another track",
+                None => "",
+            };
+            let words = Words { sending: &sending, note };
+            let (plays, _) = self.play(&track, form, words, f)?;
             if self.stopped {
                 return Ok(true);
             }
             let found = if plays {
-                match self.ask(&track, form, &g.label, f)? {
-                    Heard::Skipped => return Ok(true),
+                match self.ask(&track, form, words, f)? {
+                    Heard::Skipped => {
+                        self.skipped.insert(f.clone());
+                        return Ok(true);
+                    }
                     Heard::Verdict(v) => v,
                 }
             } else {
@@ -617,9 +721,8 @@ impl Tester<'_> {
 
     /// Send a track and watch the device: (whether it plays, whether it fetched the data).
     /// An error means contact was lost, which says nothing about the format.
-    fn play(&mut self, track: &Arc<Track>, form: Form, label: &str, f: &Format) -> Result<(bool, bool)> {
-        let sending = if matches!(form, Form::Original) { "the original file".to_string() } else { f.label() };
-        let _ = self.tx.send(Step::Testing { n: self.n, label: label.to_string(), sending, track: track.path.clone() });
+    fn play(&mut self, track: &Arc<Track>, form: Form, words: Words, f: &Format) -> Result<(bool, bool)> {
+        let _ = self.tx.send(Step::Testing { n: self.n, label: f.label(), sending: words.sending.into(), track: track.path.clone(), note: words.note.into() });
         let Some(p) = self.server.publish_as(track, form) else { return Ok((false, true)) };
         let _ = self.device.stop();
         let url = format!("http://{}:{}{}", self.device.local_ip, self.server.port, p.path);
@@ -679,16 +782,9 @@ impl Tester<'_> {
     }
 
     /// Ask the listener about the track now playing.
-    fn ask(&mut self, track: &Arc<Track>, form: Form, label: &str, f: &Format) -> Result<Heard> {
+    fn ask(&mut self, track: &Arc<Track>, form: Form, words: Words, f: &Format) -> Result<Heard> {
         if !self.o.ask {
             return Ok(Heard::Verdict(Found { verdict: Verdict::Plays, heard: false }));
-        }
-        // On into the track, past a quiet start. If the device stops at that, play it again.
-        if track.duration > 30.0 && self.device.seek(track.duration / 3.0).is_ok() {
-            std::thread::sleep(Duration::from_millis(1200));
-            if self.device.state().is_ok_and(|s| s == "STOPPED" || s == "NO_MEDIA_PRESENT") {
-                self.play(track, form, label, f)?;
-            }
         }
         loop {
             if self.stopped {
@@ -701,7 +797,17 @@ impl Tester<'_> {
                 Ok(Answer::Wrong) => Verdict::Wrong,
                 Ok(Answer::Skip) => return Ok(Heard::Skipped),
                 Ok(Answer::Again) => {
-                    self.play(track, form, label, f)?;
+                    self.play(track, form, words, f)?;
+                    continue;
+                }
+                // Only when asked for: a seek makes the device stop and start again, with a pop.
+                Ok(Answer::Ahead) => {
+                    let to = further(self.device.position().map_or(0.0, |p| p.secs), track.duration);
+                    let moved = self.device.seek(to).is_ok();
+                    std::thread::sleep(Duration::from_millis(1200));
+                    if !moved || self.device.state().is_ok_and(|s| s == "STOPPED" || s == "NO_MEDIA_PRESENT") {
+                        self.play(track, form, words, f)?;
+                    }
                     continue;
                 }
                 Ok(Answer::Stop) | Err(_) => {
@@ -731,10 +837,15 @@ mod tests {
     fn untested_formats_follow_better_ones() {
         let p = profile(&[(flac(96_000, 24, 2), Verdict::Plays), (flac(48_000, 16, 2), Verdict::Silent)]);
         assert!(p.plays(&flac(44_100, 16, 2)));
+        assert!(p.follows(&flac(44_100, 16, 2), true));
         // Its own result counts for more than a better format's.
         assert!(!p.plays(&flac(48_000, 16, 2)));
         assert!(!p.plays(&flac(192_000, 24, 2)));
         assert!(!p.plays(&flac(96_000, 24, 6)));
+        // Nor does anything follow for fewer channels: surround playing says nothing of stereo.
+        let p = profile(&[(flac(192_000, 24, 6), Verdict::Plays)]);
+        assert!(p.follows(&flac(96_000, 24, 6), true));
+        assert!([1, 2, 4, 5].iter().all(|ch| !p.plays(&flac(96_000, 24, *ch))));
     }
 
     #[test]
@@ -752,6 +863,29 @@ mod tests {
         // Nothing known: plain stereo.
         assert_eq!(profile(&[]).wav(192_000, 24, 6), spec(48_000, 16, 2));
         assert_eq!(profile(&[]).wav(44_100, 16, 2), spec(44_100, 16, 0));
+    }
+
+    #[test]
+    fn ahead_stays_in_the_track() {
+        assert_eq!(further(5.0, 200.0), 55.0);
+        assert_eq!(further(150.0, 200.0), 0.0);
+        assert_eq!(further(3.0, 8.0), 0.0);
+    }
+
+    #[test]
+    fn impossible_wavs_are_dropped() {
+        // What the first version recorded on a TA-AN1000: 352.8 kHz must come down to 176.4, not
+        // go out as 16 bit because of the misnamed one.
+        let p = profile(&[
+            (Format::wav(1_411_200, 16, 2), Verdict::Plays),
+            (Format::wav(352_800, 24, 2), Verdict::Silent),
+            (Format::wav(384_000, 24, 2), Verdict::Silent),
+            (Format::wav(192_000, 24, 2), Verdict::Plays),
+        ]);
+        let p = Profile::from_json(&p.to_json()).unwrap();
+        assert_eq!(p.formats.len(), 3);
+        assert_eq!(p.wav(352_800, 24, 2), WavSpec { max_rate: 176_400, bits: 24, channels: 0 });
+        assert_eq!(p.wav(384_000, 24, 2), WavSpec { max_rate: 192_000, bits: 24, channels: 0 });
     }
 
     #[test]
@@ -780,6 +914,9 @@ mod tests {
             Track { end: 60.0, ..t("/a.flac", "flac", 44_100, 16, 2, 0) },
         ]);
         assert_eq!(g.len(), 5);
+        let mut g = g;
+        best_first(&mut g);
+        assert!(g[0].dsf.is_some() && g[1].pcm == (96_000, 24, 2));
         assert!(g.iter().any(|g| g.tracks.len() == 2 && g.native.is_some()));
         assert!(g.iter().any(|g| g.dsf == Some(6) && g.native.is_none()));
         // TAK has no MIME type, so it is never offered as it is. Nor is part of a file.

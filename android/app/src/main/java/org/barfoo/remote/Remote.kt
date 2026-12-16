@@ -114,6 +114,14 @@ class Remote(private val scope: CoroutineScope, private val foreground: () -> Bo
         }
     }
 
+    /** The app is on screen. */
+    val visible: Boolean get() = foreground()
+
+    suspend fun <T> call(block: (Api) -> T): T {
+        val a = api ?: throw IllegalStateException("Not connected")
+        return withContext(Dispatchers.IO) { block(a) }
+    }
+
     suspend fun search(query: String, playlist: Long?): Results {
         val a = api ?: throw IllegalStateException("Not connected")
         return withContext(Dispatchers.IO) { a.search(query, playlist) }

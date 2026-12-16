@@ -91,6 +91,9 @@ Any x86-only fast path needs a portable path beside it that stays correct and re
 - Profiles are JSON in `dlna-profiles/` beside `barfoo.db`, named by the device's UDN.
 - A renderer reports PLAYING even when it is silent, so only a listener's answer is certain
   (`heard`). Lost contact or a blocked port must never be recorded as an unsupported format.
+- The window and the app share one test, held by [src/formattest.rs](src/formattest.rs) and served as
+  `/api/test`. It outlives the window, and answers carry the question's number so that a late one
+  is refused. The engine won't start a track on the renderer while a test runs.
 - `discover` falls back to any renderer it finds; the test refuses one whose name doesn't match.
 
 ## Phone output (companion app)

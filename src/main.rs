@@ -18,6 +18,7 @@ mod mp3fix;
 #[cfg(feature = "gui")]
 mod musicbrainz;
 mod fileops;
+mod formattest;
 mod httpd;
 #[cfg_attr(windows, path = "output_windows.rs")]
 mod output;
@@ -51,7 +52,8 @@ fn usage() {
          barfoo devices              list the outputs (HDMI; on Windows, all of them)\n\
          barfoo renderer             find the DLNA renderer and show its state\n\
          barfoo profile              play your music's formats on the DLNA renderer to learn what it supports\n\
-         \x20                           (profile auto: without asking what you hear; again: from scratch)\n\
+         \x20                           (profile auto: without asking what you hear; again: from scratch;\n\
+         \x20                            quick: leave out what follows from a better version playing)\n\
          barfoo profile show         what the renderer was found to play\n\
          barfoo profile formats      the formats in your music\n\
          (set BARFOO_OUTPUT=dlna to play through the DLNA renderer instead of HDMI)"
@@ -396,12 +398,12 @@ fn main() {
 fn profile_command(args: &[String]) {
     use profile::{Answer, Step};
     let has = |w: &str| args.iter().any(|a| a == w);
-    if let Some(a) = args.iter().find(|a| !["auto", "again", "show", "formats"].contains(&a.as_str())) {
+    if let Some(a) = args.iter().find(|a| !["auto", "again", "quick", "show", "formats"].contains(&a.as_str())) {
         eprintln!("unknown option {a}");
         return usage();
     }
     if has("formats") {
-        match profile::survey(&|_| {}) {
+        match profile::survey(&|_| true) {
             Ok(groups) => groups.iter().for_each(|g| println!("{}", g.describe())),
             Err(e) => eprintln!("{e:#}"),
         }
@@ -423,7 +425,7 @@ fn profile_command(args: &[String]) {
         return;
     }
     let ask = !has("auto");
-    let options = profile::Options { device: None, ask, fresh: has("again") };
+    let options = profile::Options { device: None, ask, fresh: has("again"), quick: has("quick") };
     println!("Plays part of a track in each format on the DLNA renderer, at its current volume.");
     let (tx, steps) = std::sync::mpsc::channel();
     let (answer, answers) = std::sync::mpsc::channel();
@@ -436,11 +438,16 @@ fn profile_command(args: &[String]) {
                 total = n;
                 println!("\n{n} formats to try on {device}");
             }
-            Step::Testing { n, label, sending, track } => println!("\n[{n}/{total}] {label}\n  sending {sending}: {track}"),
+            Step::Testing { n, label, sending, track, note } => {
+                println!("\n[{n}/{total}] {label}\n  sending {sending}: {track}");
+                if !note.is_empty() {
+                    println!("  {note}");
+                }
+            }
             Step::Result(label, found) => println!("  {}: {label}", found.verdict.key()),
             Step::Ask => {
                 let a = loop {
-                    print!("  Heard properly? y = yes, n = silent, w = noise or wrong speakers, r = play again, s = skip, q = stop: ");
+                    print!("  Heard properly? y = yes, n = silent, w = noise or wrong speakers, r = play again, a = skip ahead, s = skip this format, q = stop: ");
                     let _ = std::io::Write::flush(&mut std::io::stdout());
                     let mut line = String::new();
                     if std::io::stdin().read_line(&mut line).unwrap_or(0) == 0 {
@@ -451,6 +458,7 @@ fn profile_command(args: &[String]) {
                         "n" | "no" => break Answer::Silent,
                         "w" => break Answer::Wrong,
                         "r" => break Answer::Again,
+                        "a" => break Answer::Ahead,
                         "s" => break Answer::Skip,
                         "q" => break Answer::Stop,
                         _ => {}

@@ -3,8 +3,11 @@
 //! answered by whoever owns the player (the window, or `Headless` when there is none).
 
 use crate::db::Db;
+use crate::dlna::Device;
 use crate::engine::{Cmd, Event, Out, PhoneState, PhoneStream, Player};
+use crate::formattest;
 use crate::httpd::Quality;
+use crate::profile::{Answer, Options};
 use crate::track::Track;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -32,8 +35,9 @@ pub enum Call {
     Next,
     Prev,
     Seek(f64),
-    /// Switch output; for the phone, which app and at what quality.
-    Output(Out, Option<(String, Quality)>),
+    /// Switch output; for the phone, which app and at what quality; for DLNA, the id of the
+    /// device ("" for one known only by name), or None for the one last used.
+    Output(Out, Option<(String, Quality)>, Option<String>),
     /// The phone output's app reporting on its stream.
     PhoneReport { client: String, gen: u64, position: f64, state: PhoneState },
     Shuffle(bool),
@@ -99,6 +103,10 @@ pub struct Snapshot<'a> {
     pub paused: bool,
     pub info: &'a str,
     pub output: Out,
+    /// The DLNA devices to choose from: ids, and the names the user knows them by.
+    pub devices: Vec<(String, String)>,
+    /// Id of the one the DLNA output plays on, or would.
+    pub device: Option<String>,
     /// The amp's volume and mute, once known.
     pub volume: Option<(u32, bool)>,
     pub shuffle: bool,
@@ -120,9 +128,11 @@ pub fn state_json(s: &Snapshot) -> Value {
         "playlist": s.playing.map(|p| p.0), "index": s.playing.map(|p| p.1),
         "track": s.track.map(track_json), "position": s.position,
         "duration": s.track.map(|t| t.duration).unwrap_or(0.0), "info": s.info,
-        "output": s.output.key(), "shuffle": s.shuffle, "rev": s.rev,
+        "output": s.output.key(), "device": s.device,
+        "devices": s.devices.iter().map(|(id, name)| json!({ "id": id, "name": name })).collect::<Vec<_>>(),
+        "shuffle": s.shuffle, "rev": s.rev,
         "volume": s.volume.map(|v| v.0), "muted": s.volume.map(|v| v.1),
-        "error": s.error,
+        "error": s.error, "testing": formattest::running(),
         "stream": s.phone.map(|p| json!({
             "client": p.client, "gen": p.gen, "port": p.port, "path": p.path, "start": p.start, "seekable": p.seekable,
             "quality": p.quality.key(),
@@ -232,7 +242,7 @@ fn route(method: &str, path: &str, body: &Value, tx: &Sender<Request>) -> Reply 
         ("POST", ["api", "next"]) => Call::Next,
         ("POST", ["api", "prev"]) => Call::Prev,
         ("POST", ["api", "seek"]) => Call::Seek(body["position"].as_f64().ok_or("position is required")?),
-        // {"output": "hdmi" | "pipewire" | "dlna"}; the older {"dlna": bool} still works.
+        // {"output": "hdmi" | "pipewire" | "dlna"}, for DLNA with "device": id; the older {"dlna": bool} still works.
         // {"output": "phone", "client": id, "quality": "low" | "high"}: play on that app.
         ("POST", ["api", "output"]) => {
             let out = match (body["output"].as_str(), body["dlna"].as_bool()) {
@@ -252,7 +262,7 @@ fn route(method: &str, path: &str, body: &Value, tx: &Sender<Request>) -> Reply 
                 }
                 _ => None,
             };
-            Call::Output(out, phone)
+            Call::Output(out, phone, body["device"].as_str().filter(|_| out == Out::Dlna).map(str::to_string))
         }
         // {"client": id, "gen": n, "position": seconds, "state": "playing" | "paused" | "loading" | "ended" | "error"}
         ("POST", ["api", "phone", "report"]) => Call::PhoneReport {
@@ -278,12 +288,39 @@ fn route(method: &str, path: &str, body: &Value, tx: &Sender<Request>) -> Reply 
             }
             Call::Search(q, body["playlist"].as_i64())
         }
+        // The format test (formattest.rs) runs apart from the player.
+        ("GET", ["api", "test"]) => return Ok(formattest::view().json()),
+        // {"quick": bool, "fresh": bool, "device": id}; without a device, the one the settings name.
+        ("POST", ["api", "test", "start"]) => {
+            let on = |k: &str| body[k].as_bool().unwrap_or(false);
+            let device = match body["device"].as_str().filter(|id| !id.is_empty()) {
+                Some(id) => Some(listed(id)?),
+                None => None,
+            };
+            formattest::start(Options { device, ask: true, fresh: on("fresh"), quick: on("quick") })?;
+            return Ok(json!({}));
+        }
+        // {"question": n, "answer": "plays" | "silent" | "wrong" | "again" | "ahead" | "skip"}
+        ("POST", ["api", "test", "answer"]) => {
+            let answer = body["answer"].as_str().and_then(Answer::from_key).ok_or("answer is not one of the known ones")?;
+            formattest::answer(body["question"].as_u64().ok_or("question is required")?, answer)?;
+            return Ok(json!({}));
+        }
+        ("POST", ["api", "test", "stop"]) => {
+            formattest::stop();
+            return Ok(json!({}));
+        }
         ("POST", ["api", "browse"]) => return browse(body["path"].as_str().unwrap_or("")),
         _ => return Err(format!("no such call: {method} {path}")),
     };
     let (reply, answer) = channel();
     tx.send(Request { call, reply }).map_err(|_| "player has gone away".to_string())?;
     answer.recv_timeout(Duration::from_secs(10)).map_err(|_| "player did not answer".to_string())?
+}
+
+/// The DLNA device with this id, from those found in Settings.
+fn listed(id: &str) -> Result<Device, String> {
+    crate::config::settings().dlna_devices.into_iter().find(|d| d.id == id).ok_or_else(|| "that DLNA device is no longer in barfoo's list".to_string())
 }
 
 /// Resolve a path from the app, refusing anything outside the library folders.
@@ -349,6 +386,8 @@ struct Headless {
     paused: bool,
     info: String,
     output: Out,
+    /// The DLNA device, once chosen or found among those in the settings.
+    device: Option<Device>,
     volume: Option<(u32, bool)>,
     shuffle: bool,
     rev: u64,
@@ -368,7 +407,7 @@ pub fn run_headless() -> anyhow::Result<()> {
     let player = Player::new(crate::config::device(), crate::config::BUFFER_MS);
     player.send(Cmd::Output(output));
     let mut h = Headless {
-        db, player, loaded: 0, index: None, position: 0.0, paused: false, info: String::new(), output, volume: None,
+        db, player, loaded: 0, index: None, position: 0.0, paused: false, info: String::new(), output, device: crate::config::dlna_device(), volume: None,
         shuffle: false, rev: 1, error: String::new(), phone: None, scan_tx,
     };
     let calls = start();
@@ -411,6 +450,17 @@ pub fn run_headless() -> anyhow::Result<()> {
 }
 
 impl Headless {
+    fn devices(&self) -> Vec<(String, String)> {
+        let listed = crate::config::settings().dlna_devices;
+        // One asked for by name without a search.
+        if self.device.is_none() {
+            let named = crate::config::dlna_renderer();
+            let own = (String::new(), if named.is_empty() { "DLNA".to_string() } else { named });
+            return std::iter::once(own).chain(listed.iter().map(|d| (d.id.clone(), d.label()))).collect();
+        }
+        listed.iter().map(|d| (d.id.clone(), d.label())).collect()
+    }
+
     fn reload_queue(&mut self) -> Result<(), String> {
         let tracks = self.db.tracks(self.loaded).map_err(|e| e.to_string())?;
         *self.player.queue.lock().unwrap() = tracks.into_iter().map(Arc::new).collect();
@@ -430,6 +480,8 @@ impl Headless {
                     paused: self.paused,
                     info: &self.info,
                     output: self.output,
+                    devices: self.devices(),
+                    device: Some(self.device.as_ref().map(|d| d.id.clone()).unwrap_or_default()),
                     volume: self.volume,
                     shuffle: self.shuffle,
                     rev: self.rev,
@@ -486,11 +538,17 @@ impl Headless {
             Call::Next => return { self.player.send(Cmd::Next); ok },
             Call::Prev => return { self.player.send(Cmd::Prev); ok },
             Call::Seek(p) => return { self.player.send(Cmd::Seek(p)); ok },
-            Call::Output(o, phone) => {
+            Call::Output(o, phone, device) => {
+                let device = device.filter(|id| !id.is_empty()).map(|id| listed(&id)).transpose()?;
+                let moved = device.is_some() && device.as_ref().map(|d| &d.id) != self.device.as_ref().map(|d| &d.id);
+                if let Some(d) = device {
+                    self.player.send(Cmd::Renderer(d.clone()));
+                    self.device = Some(d);
+                }
                 if let Some((client, quality)) = phone {
                     self.player.send(Cmd::PhoneTarget { client, quality });
                 }
-                if o != self.output {
+                if o != self.output || moved {
                     self.output = o;
                     self.player.send(Cmd::Output(o));
                 }

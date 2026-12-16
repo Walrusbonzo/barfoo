@@ -215,6 +215,12 @@ pub fn dlna_renderer() -> String {
     overridden("BARFOO_RENDERER").unwrap_or_else(|| settings().dlna_renderer).trim().to_string()
 }
 
+/// The renderer found by searching that `dlna_renderer` names.
+pub fn dlna_device() -> Option<crate::dlna::Device> {
+    let named = dlna_renderer().to_lowercase();
+    settings().dlna_devices.into_iter().find(|d| !named.is_empty() && d.name.to_lowercase().contains(&named))
+}
+
 /// What to call the renderer `id`: the user's name for it, else its own.
 pub fn dlna_label(id: &str, own: &str) -> String {
     settings().dlna_names.into_iter().find(|(i, _)| i == id).map_or_else(|| own.to_string(), |(_, n)| n)
