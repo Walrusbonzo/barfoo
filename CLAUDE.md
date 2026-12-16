@@ -11,6 +11,7 @@ FFmpeg shared libraries (`libavcodec`, `libavformat`, `libavutil`, `libswresampl
 - The binary is not portable to systems without a compatible FFmpeg.
 - Make release builds with `./build.sh` (arguments go to cargo). A plain `cargo build --release`
   puts the home folder's path into the binary, in the crates' panic messages.
+- `./package.sh` makes the archive to give away, with [linux/README.txt](linux/README.txt) inside.
 - Don't make FFmpeg static or add heavy crates without asking: keep the binary small. External tools (curl, ffmpeg, metaflac, flac, wavpack, lame) are run as subprocesses.
 
 ## What FFmpeg decodes vs what barfoo does itself

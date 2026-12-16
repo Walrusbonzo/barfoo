@@ -153,7 +153,9 @@ cargo build --release
 ```
 
 To share the binary, build it with `./build.sh` instead: it leaves out the path of your home
-folder, which Rust otherwise puts into the program.
+folder, which Rust otherwise puts into the program. `./package.sh` does that and packs the result
+into `dist/barfoo-linux-x86_64.tar.xz` (`./package.sh app.apk` adds the Android app). It runs only
+on systems with the same major versions of FFmpeg and the other libraries.
 
 To build a daemon-only binary that doesn't need GTK:
 
