@@ -152,6 +152,9 @@ barfoo needs Rust and the development packages for FFmpeg, ALSA, GTK 4 and libbl
 cargo build --release
 ```
 
+To share the binary, build it with `./build.sh` instead: it leaves out the path of your home
+folder, which Rust otherwise puts into the program.
+
 To build a daemon-only binary that doesn't need GTK:
 
 ```bash

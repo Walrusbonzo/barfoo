@@ -9,6 +9,8 @@ FFmpeg shared libraries (`libavcodec`, `libavformat`, `libavutil`, `libswresampl
 - Decoding is done by the distro's FFmpeg. A minor FFmpeg update is picked up without a
   rebuild. A major version change (new `.so` number) needs one.
 - The binary is not portable to systems without a compatible FFmpeg.
+- Make release builds with `./build.sh` (arguments go to cargo). A plain `cargo build --release`
+  puts the home folder's path into the binary, in the crates' panic messages.
 - Don't make FFmpeg static or add heavy crates without asking: keep the binary small. External tools (curl, ffmpeg, metaflac, flac, wavpack, lame) are run as subprocesses.
 
 ## What FFmpeg decodes vs what barfoo does itself
