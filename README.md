@@ -170,8 +170,9 @@ It needs Rust (MSVC), Visual Studio's C++ and Clang components, and [vcpkg](http
 with `VCPKG_ROOT` set. In PowerShell:
 
 ```powershell
-windows\setup-deps.ps1   # once, and slow: builds FFmpeg, libbluray and GTK into vcpkg_installed\
+windows\setup-deps.ps1   # once, and slow: builds FFmpeg, libbluray and GTK into barfoo\ in the vcpkg folder
 windows\build.ps1        # target\release\barfoo.exe, with everything it needs beside it
+windows\package.ps1      # packs it all into dist\barfoo-windows-x64.7z (-Apk adds the Android app)
 ```
 
 Add `-DaemonOnly` to both for the build without a window. The command-line tools other than

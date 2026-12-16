@@ -3,4 +3,4 @@
 /android/build
 /android/app/build
 /android/local.properties
-/vcpkg_installed
+/dist

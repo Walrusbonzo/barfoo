@@ -69,6 +69,9 @@ Any x86-only fast path needs a portable path beside it that stays correct and re
   libbluray option, so the setup script adds it.
 - Run helper programs through `config::tool`, so they don't open console windows.
 - A symbolic icon GTK doesn't bundle needs an SVG in `windows/icons`.
+- `windows\package.ps1` makes the 7z to give away. No build may hold the user's name or home
+  folder: `build.ps1` strips source paths from the program, the libraries are built outside the
+  home folder, and the packaging stops if it finds one.
 
 ## DST decoder ([src/dst.rs](src/dst.rs))
 

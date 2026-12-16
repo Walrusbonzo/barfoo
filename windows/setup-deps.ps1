@@ -1,5 +1,6 @@
 # Builds the shared FFmpeg, libbluray and GTK 4 that barfoo links against on Windows, with
-# vcpkg, into vcpkg_installed\ in this repository (ignored by git). Needs VCPKG_ROOT.
+# vcpkg, into barfoo\ in the vcpkg folder. Needs VCPKG_ROOT, which must not be in a user's own
+# folder: some libraries keep the path they were built for.
 # -DaemonOnly leaves GTK out.
 #
 # vcpkg's ffmpeg port has no libbluray option, and barfoo reads Blu-ray discs through FFmpeg's
@@ -8,11 +9,10 @@
 param([switch]$DaemonOnly)
 
 $ErrorActionPreference = 'Stop'
-$repo = Split-Path -Parent $PSScriptRoot
 $vcpkg = $env:VCPKG_ROOT
 if (-not $vcpkg -or -not (Test-Path "$vcpkg\vcpkg.exe")) { throw 'Set VCPKG_ROOT to a bootstrapped vcpkg folder.' }
 
-$root = "$repo\vcpkg_installed"
+$root = "$vcpkg\barfoo"
 $overlay = "$root\overlay-ports"
 $port = "$overlay\ffmpeg"
 if (Test-Path $port) { Remove-Item -Recurse -Force $port }
