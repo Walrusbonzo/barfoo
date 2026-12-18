@@ -13,6 +13,11 @@ android {
         targetSdk = 35
         versionCode = 1
         versionName = "0.1.0"
+        // barfoo's engine is built for these two only (android/native/build-engine.sh); a
+        // library's own 32-bit builds would otherwise offer the app to devices it can't run on.
+        ndk {
+            abiFilters += listOf("arm64-v8a", "x86_64")
+        }
     }
     buildFeatures {
         compose = true
