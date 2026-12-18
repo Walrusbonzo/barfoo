@@ -125,7 +125,9 @@ with `BARFOO_LISTEN=127.0.0.1` (no mDNS, nothing reachable from the network) and
   then `android/native/build-engine.sh <abi> [release]`, then Gradle. ABIs: `arm64-v8a` (devices),
   `x86_64` (emulator). Needs rustup's toolchain in `~/.cargo/bin`: the system Rust has no Android std.
 - Output: [src/output_android.rs](src/output_android.rs), AAudio, same interface as output.rs. No passthrough yet,
-  no USB bit-perfect mode yet (Android 14's mixer attributes are set from Java).
+  no USB bit-perfect mode yet (Android 14's mixer attributes are set from Java). More than two
+  channels are downmixed to stereo there with `convert::matrix` (as the converter does), not
+  by Android's mixer.
 - SMB: paths `smb://server[:port]/share/...`, read by libsmb2 ([src/smb.rs](src/smb.rs)); FFmpeg opens them through
   `io_open`/`io_close2` ([src/vfs.rs](src/vfs.rs)), so tags, probing and decoding need no other change.
   Logins are `smb_login = //server/share | user | password` in the settings. Never call

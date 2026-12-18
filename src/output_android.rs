@@ -7,6 +7,11 @@
 //!
 //! No bitstream passthrough yet (AAudio has IEC 61937 only from Android 14), so compressed
 //! formats are decoded.
+//!
+//! More than two channels are downmixed to stereo here, with the converter's matrix
+//! (`convert::matrix`: ITU-R BS.775, centre and surrounds at -3 dB, LFE dropped, scaled so it
+//! can't clip), rather than left to Android's mixer, whose coefficients vary by version and
+//! maker.
 
 use crate::decode::PcmFormat;
 use anyhow::{bail, Result};
@@ -68,6 +73,8 @@ fn text(r: i32) -> String {
 pub struct SampleFormat {
     format: i32,
     exclusive: bool,
+    /// The source's channels, when barfoo downmixes them to stereo.
+    downmixed: Option<u16>,
 }
 
 impl std::fmt::Debug for SampleFormat {
@@ -77,6 +84,9 @@ impl std::fmt::Debug for SampleFormat {
             FORMAT_I32 => "S32",
             _ => "float",
         })?;
+        if let Some(n) = self.downmixed {
+            write!(f, " stereo, downmixed from {n} ch")?;
+        }
         f.write_str(if self.exclusive { " (exclusive)" } else { " (shared: mixed by Android)" })
     }
 }
@@ -87,6 +97,10 @@ pub struct DeviceOut {
     pub sample_format: SampleFormat,
     /// For each stream channel, the source channel feeding it.
     map: Vec<usize>,
+    /// Downmixing: for each stream channel (left, right), the weight of each source channel.
+    mix: Option<Vec<Vec<f64>>>,
+    /// Channels in the stream.
+    channels: usize,
     running: bool,
     paused: bool,
     buf: Vec<u8>,
@@ -129,14 +143,17 @@ impl DeviceOut {
             bail!("{device} can't take a bitstream");
         }
         let shared_only = device == crate::config::PIPEWIRE_DEVICE;
+        let mix = (fmt.channels > 2).then(|| crate::convert::matrix(&fmt.chmap, &[0, 1]));
+        let channels: u16 = if mix.is_some() { 2 } else { fmt.channels };
         // 32-bit integers keep 24-bit samples whole; Android before 12 offers float instead,
-        // which also holds 24 bits exactly.
-        let formats: &[i32] = if fmt.bits == 16 { &[FORMAT_I16, FORMAT_I32, FORMAT_FLOAT] } else { &[FORMAT_I32, FORMAT_FLOAT] };
+        // which also holds 24 bits exactly. A downmix has more than 16 bits even from 16-bit
+        // sources, so it never goes out as 16-bit.
+        let formats: &[i32] = if fmt.bits == 16 && mix.is_none() { &[FORMAT_I16, FORMAT_I32, FORMAT_FLOAT] } else { &[FORMAT_I32, FORMAT_FLOAT] };
         let sharing: &[i32] = if shared_only { &[SHARING_SHARED] } else { &[SHARING_EXCLUSIVE, SHARING_SHARED] };
         let mut last = 0;
         for &mode in sharing {
             for &format in formats {
-                match open_stream(fmt.rate, fmt.channels, format, mode, buffer_ms) {
+                match open_stream(fmt.rate, channels, format, mode, buffer_ms) {
                     Ok(stream) => {
                         let exclusive = unsafe { AAudioStream_getSharingMode(stream) } == SHARING_EXCLUSIVE;
                         // Android's channel order is the WAVE mask order, which is ascending
@@ -146,8 +163,10 @@ impl DeviceOut {
                         return Ok(DeviceOut {
                             stream,
                             fmt: fmt.clone(),
-                            sample_format: SampleFormat { format, exclusive },
+                            sample_format: SampleFormat { format, exclusive, downmixed: mix.is_some().then_some(fmt.channels) },
                             map,
+                            mix: mix.clone(),
+                            channels: channels as usize,
                             running: false,
                             paused: false,
                             buf: Vec::new(),
@@ -166,20 +185,34 @@ impl DeviceOut {
     fn pack(&mut self, samples: &[i32]) {
         self.buf.clear();
         let ch = self.fmt.channels as usize;
-        for frame in samples.chunks_exact(ch) {
-            for &i in &self.map {
-                let s = frame[i];
-                match self.sample_format.format {
-                    FORMAT_I16 => self.buf.extend_from_slice(&((s >> 16) as i16).to_ne_bytes()),
-                    FORMAT_I32 => self.buf.extend_from_slice(&s.to_ne_bytes()),
-                    _ => self.buf.extend_from_slice(&((s as f64 / 2147483648.0) as f32).to_ne_bytes()),
+        let format = self.sample_format.format;
+        let buf = &mut self.buf;
+        let mut put = |s: i32| match format {
+            FORMAT_I16 => buf.extend_from_slice(&((s >> 16) as i16).to_ne_bytes()),
+            FORMAT_I32 => buf.extend_from_slice(&s.to_ne_bytes()),
+            _ => buf.extend_from_slice(&((s as f64 / 2147483648.0) as f32).to_ne_bytes()),
+        };
+        match &self.mix {
+            Some(mix) => {
+                for frame in samples.chunks_exact(ch) {
+                    for row in mix {
+                        let v: f64 = row.iter().zip(frame).map(|(w, &s)| w * s as f64).sum();
+                        put(v.round().clamp(i32::MIN as f64, i32::MAX as f64) as i32);
+                    }
+                }
+            }
+            None => {
+                for frame in samples.chunks_exact(ch) {
+                    for &i in &self.map {
+                        put(frame[i]);
+                    }
                 }
             }
         }
     }
 
     fn frame_bytes(&self) -> usize {
-        self.fmt.channels as usize * if self.sample_format.format == FORMAT_I16 { 2 } else { 4 }
+        self.channels * if self.sample_format.format == FORMAT_I16 { 2 } else { 4 }
     }
 
     pub fn write(&mut self, samples: &[i32]) -> Result<()> {
