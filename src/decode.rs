@@ -215,6 +215,13 @@ pub struct Decoder {
 }
 
 pub(crate) fn open_input(path: &str) -> Result<(ff::format::context::Input, usize)> {
+    #[cfg(target_os = "android")]
+    let ictx = if crate::vfs::is_remote(path) {
+        crate::vfs::ffmpeg_input(path)?
+    } else {
+        ff::format::input(&path).with_context(|| format!("open {path}"))?
+    };
+    #[cfg(not(target_os = "android"))]
     let ictx = ff::format::input(&path).with_context(|| format!("open {path}"))?;
     let idx = ictx
         .streams()

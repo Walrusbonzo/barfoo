@@ -1,0 +1,192 @@
+package org.barfoo.remote
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.net.wifi.WifiManager
+import android.os.Build
+import android.os.IBinder
+import android.os.PowerManager
+import android.util.Log
+import java.io.File
+
+/**
+ * Player mode: barfoo itself, running on this device. The engine is the same program as on
+ * Linux (`barfoo daemon`), built for Android and installed with the app as libbarfoo.so. It
+ * answers only on this device (127.0.0.1), and the app's screens drive it as they drive a
+ * barfoo on a PC.
+ */
+object Engine {
+    val player = Player("This device", "127.0.0.1", DEFAULT_PORT)
+
+    /** The engine's home folder: its settings and playlists live under it. */
+    fun home(context: Context) = context.filesDir
+
+    private fun configFile(context: Context) = File(home(context), ".config/barfoo/config")
+
+    /** Where music comes from: library folders, local or `smb://server/share/folder`. */
+    data class Sources(val folders: List<String>, val logins: List<Login>)
+
+    /** A share's login, as barfoo's settings keep it. */
+    data class Login(val share: String, val user: String, val password: String)
+
+    fun sources(context: Context): Sources {
+        val lines = configFile(context).takeIf { it.exists() }?.readLines() ?: listOf()
+        fun values(key: String) = lines.mapNotNull { l ->
+            val (k, v) = l.split('=', limit = 2).takeIf { it.size == 2 } ?: return@mapNotNull null
+            if (k.trim().equals(key, ignoreCase = true) && !l.trimStart().startsWith("#")) v.trim() else null
+        }
+        val logins = values("smb_login").mapNotNull { v ->
+            val f = v.split(" | ", limit = 3)
+            if (f.size == 3) Login(f[0], f[1], f[2]) else null
+        }
+        return Sources(values("library"), logins)
+    }
+
+    /**
+     * Save the sources into barfoo's settings file, keeping every other setting in it, and
+     * restart the engine so it reads them.
+     */
+    fun saveSources(context: Context, s: Sources) {
+        val f = configFile(context)
+        f.parentFile?.mkdirs()
+        val kept = (if (f.exists()) f.readLines() else listOf()).filter { l ->
+            val k = l.substringBefore('=').trim().lowercase()
+            k != "library" && k != "smb_login"
+        }
+        // Nothing typed may start a line of its own.
+        fun clean(v: String) = v.replace(Regex("[\\r\\n]"), " ")
+        val text = buildString {
+            kept.forEach { appendLine(it) }
+            s.folders.forEach { appendLine("library = ${clean(it)}") }
+            s.logins.forEach { appendLine("smb_login = ${clean(it.share)} | ${clean(it.user)} | ${clean(it.password)}") }
+        }
+        val tmp = File(f.path + ".tmp")
+        tmp.writeText(text)
+        tmp.renameTo(f)
+        if (EngineService.running) restart(context)
+    }
+
+    fun start(context: Context) {
+        context.startForegroundService(Intent(context, EngineService::class.java))
+    }
+
+    fun restart(context: Context) {
+        context.startForegroundService(Intent(context, EngineService::class.java).setAction(EngineService.ACTION_RESTART))
+    }
+
+    fun stop(context: Context) {
+        context.stopService(Intent(context, EngineService::class.java))
+    }
+}
+
+/** Keeps the engine running, with the screen off too, while Player mode is in use. */
+class EngineService : Service() {
+    companion object {
+        private const val CHANNEL = "engine"
+        private const val NOTE = 2
+        const val ACTION_RESTART = "org.barfoo.remote.RESTART"
+        private const val ACTION_QUIT = "org.barfoo.remote.QUIT"
+
+        @Volatile var running = false
+            private set
+    }
+
+    private var process: Process? = null
+    private var wake: PowerManager.WakeLock? = null
+    private var wifi: WifiManager.WifiLock? = null
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        running = true
+        getSystemService(NotificationManager::class.java)
+            .createNotificationChannel(NotificationChannel(CHANNEL, "Player", NotificationManager.IMPORTANCE_LOW))
+        // Shares are read over Wi-Fi while the screen is off.
+        wake = getSystemService(PowerManager::class.java).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "barfoo:engine").apply { acquire() }
+        @Suppress("DEPRECATION")
+        wifi = (applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager)
+            .createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "barfoo:engine").apply { acquire() }
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        goForeground()
+        when (intent?.action) {
+            ACTION_QUIT -> { stopSelf(); return START_NOT_STICKY }
+            ACTION_RESTART -> { kill(); launch() }
+            else -> if (process?.isAlive != true) launch()
+        }
+        return START_NOT_STICKY
+    }
+
+    override fun onDestroy() {
+        running = false
+        kill()
+        wake?.takeIf { it.isHeld }?.release()
+        wifi?.takeIf { it.isHeld }?.release()
+        super.onDestroy()
+    }
+
+    private fun launch() {
+        val lib = applicationInfo.nativeLibraryDir
+        val home = Engine.home(this)
+        val pb = ProcessBuilder("$lib/libbarfoo.so", "daemon").directory(home).redirectErrorStream(true)
+        pb.environment().apply {
+            put("HOME", home.path)
+            put("LD_LIBRARY_PATH", lib)
+            put("TMPDIR", cacheDir.path)
+            put("BARFOO_LISTEN", "127.0.0.1")
+            // Start on this device's own output; the amp is one tap away in the outputs list.
+            put("BARFOO_OUTPUT", "pipewire")
+        }
+        val p = try {
+            pb.start()
+        } catch (e: Exception) {
+            Log.e("barfoo", "engine did not start", e)
+            stopSelf()
+            return
+        }
+        process = p
+        // The engine's messages go to the system log (adb logcat -s barfoo).
+        Thread {
+            runCatching { p.inputStream.bufferedReader().forEachLine { Log.i("barfoo", it) } }
+        }.apply { isDaemon = true }.start()
+    }
+
+    private fun kill() {
+        process?.let { p ->
+            p.destroy()
+            runCatching { p.waitFor(2, java.util.concurrent.TimeUnit.SECONDS) }
+            if (p.isAlive) p.destroyForcibly()
+        }
+        process = null
+    }
+
+    private fun goForeground() {
+        val open = PendingIntent.getActivity(
+            this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE,
+        )
+        val quit = PendingIntent.getService(
+            this, 1, Intent(this, EngineService::class.java).setAction(ACTION_QUIT), PendingIntent.FLAG_IMMUTABLE,
+        )
+        val note = Notification.Builder(this, CHANNEL)
+            .setSmallIcon(android.R.drawable.ic_media_play)
+            .setContentTitle("barfoo player")
+            .setContentText("Playing on this device")
+            .setContentIntent(open)
+            .setOngoing(true)
+            .addAction(Notification.Action.Builder(null, "Quit", quit).build())
+            .build()
+        if (Build.VERSION.SDK_INT >= 29) {
+            startForeground(NOTE, note, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
+        } else {
+            startForeground(NOTE, note)
+        }
+    }
+}

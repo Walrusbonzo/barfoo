@@ -21,17 +21,21 @@ mod fileops;
 mod formattest;
 mod httpd;
 #[cfg_attr(windows, path = "output_windows.rs")]
+#[cfg_attr(target_os = "android", path = "output_android.rs")]
 mod output;
 mod profile;
 mod rg;
 mod remote;
 mod sacd;
 mod scan;
+#[cfg(target_os = "android")]
+mod smb;
 mod sort;
 mod spdif;
 mod tags;
 mod titlefmt;
 mod track;
+mod vfs;
 #[cfg(feature = "gui")]
 mod ui;
 

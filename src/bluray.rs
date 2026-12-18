@@ -135,6 +135,30 @@ struct Bluray {
     _private: [u8; 0],
 }
 
+#[cfg(target_os = "android")]
+use android_none::*;
+
+/// libbluray isn't built for Android yet: every disc fails to open, and nothing else is reached.
+#[cfg(target_os = "android")]
+#[allow(clippy::missing_safety_doc)]
+mod android_none {
+    use super::*;
+    pub unsafe fn bd_open(_: *const c_char, _: *const c_char) -> *mut Bluray { std::ptr::null_mut() }
+    pub unsafe fn bd_close(_: *mut Bluray) {}
+    pub unsafe fn bd_get_titles(_: *mut Bluray, _: u8, _: u32) -> u32 { 0 }
+    pub unsafe fn bd_get_title_info(_: *mut Bluray, _: u32, _: u32) -> *mut TitleInfo { std::ptr::null_mut() }
+    pub unsafe fn bd_get_playlist_info(_: *mut Bluray, _: u32, _: u32) -> *mut TitleInfo { std::ptr::null_mut() }
+    pub unsafe fn bd_free_title_info(_: *mut TitleInfo) {}
+    pub unsafe fn bd_select_playlist(_: *mut Bluray, _: u32) -> c_int { 0 }
+    pub unsafe fn bd_seek_time(_: *mut Bluray, _: u64) -> i64 { -1 }
+    pub unsafe fn bd_tell_time(_: *mut Bluray) -> u64 { 0 }
+    pub unsafe fn bd_get_disc_info(_: *mut Bluray) -> *const DiscInfo { std::ptr::null() }
+    pub unsafe fn bd_get_meta(_: *mut Bluray) -> *const MetaDl { std::ptr::null() }
+    pub unsafe fn bd_set_debug_mask(_: u32) {}
+    pub unsafe fn bd_read_file(_: *mut Bluray, _: *const c_char, _: *mut *mut c_void, _: *mut i64) -> c_int { 0 }
+}
+
+#[cfg(not(target_os = "android"))]
 #[link(name = "bluray")]
 extern "C" {
     fn bd_open(device_path: *const c_char, keyfile_path: *const c_char) -> *mut Bluray;

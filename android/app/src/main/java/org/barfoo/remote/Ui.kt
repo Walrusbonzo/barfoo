@@ -101,27 +101,73 @@ fun App(discovery: Discovery, foreground: () -> Boolean) {
     MaterialTheme(colorScheme = colors) {
         Surface(Modifier.fillMaxSize()) {
             Box(Modifier.fillMaxSize().safeDrawingPadding()) {
-                // 0 = playlists, 1 = adding music, 2 = search, 3 = format test
+                // "remote": control a barfoo on the network. "player": barfoo runs on this device.
+                val prefs = remember { context.getSharedPreferences("barfoo", Context.MODE_PRIVATE) }
+                var mode by remember { mutableStateOf(prefs.getString("mode", null)) }
+                // 0 = playlists, 1 = adding music, 2 = search, 3 = format test, 4 = music sources
                 var screen by remember { mutableStateOf(0) }
+                fun choose(m: String?) {
+                    prefs.edit().putString("mode", m).apply()
+                    remote.disconnect()
+                    if (m != "player") Engine.stop(context)
+                    screen = 0
+                    mode = m
+                }
+                val local = mode == "player"
+                LaunchedEffect(mode) {
+                    if (local) {
+                        Engine.start(context)
+                        remote.connect(Engine.player)
+                    }
+                }
                 when {
-                    remote.player == null -> PlayerList(discovery, remote)
+                    mode == null -> ModeChoice { choose(it) }
+                    local && screen == 4 -> SourcesScreen { screen = 0 }
+                    remote.player == null -> PlayerList(discovery, remote) { choose(null) }
                     screen == 1 -> Browser(remote) { screen = 0 }
                     screen == 2 -> Search(remote) { screen = 0 }
                     screen == 3 -> FormatTestScreen(remote) { screen = 0 }
-                    else -> PlayerScreen(remote, browse = { screen = 1 }, search = { screen = 2 }, test = { screen = 3 })
+                    else -> PlayerScreen(
+                        remote, browse = { screen = 1 }, search = { screen = 2 }, test = { screen = 3 },
+                        local = local, sources = { screen = 4 }, changeMode = { choose(null) },
+                    )
                 }
             }
         }
     }
 }
 
+/** The first screen: control a barfoo elsewhere, or play on this device. */
+@Composable
+fun ModeChoice(choose: (String) -> Unit) {
+    Column(Modifier.fillMaxSize().padding(24.dp), verticalArrangement = Arrangement.Center) {
+        Text("barfoo", style = MaterialTheme.typography.headlineMedium)
+        Spacer(Modifier.size(24.dp))
+        Button(onClick = { choose("remote") }, modifier = Modifier.fillMaxWidth()) { Text("Remote Control") }
+        Text(
+            "Control barfoo on a computer, and play its music on this device if you like.",
+            Modifier.padding(top = 4.dp, bottom = 20.dp),
+            style = MaterialTheme.typography.bodySmall,
+        )
+        Button(onClick = { choose("player") }, modifier = Modifier.fillMaxWidth()) { Text("Player") }
+        Text(
+            "barfoo runs on this device: music from SMB shares and this device's storage, played here or on a DLNA amp.",
+            Modifier.padding(top = 4.dp),
+            style = MaterialTheme.typography.bodySmall,
+        )
+    }
+}
+
 /** The players found on the network, plus a box for typing an address by hand. */
 @Composable
-fun PlayerList(discovery: Discovery, remote: Remote) {
+fun PlayerList(discovery: Discovery, remote: Remote, changeMode: () -> Unit) {
     val prefs = LocalContext.current.getSharedPreferences("barfoo", Context.MODE_PRIVATE)
     var address by remember { mutableStateOf(prefs.getString("address", "") ?: "") }
     Column(Modifier.fillMaxSize().padding(16.dp)) {
-        Text("barfoo players", style = MaterialTheme.typography.headlineSmall)
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("barfoo players", style = MaterialTheme.typography.headlineSmall, modifier = Modifier.weight(1f))
+            TextButton(onClick = changeMode) { Text("Change mode") }
+        }
         Spacer(Modifier.size(12.dp))
         if (discovery.players.isEmpty()) {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -165,7 +211,16 @@ fun PlayerList(discovery: Discovery, remote: Remote) {
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-fun PlayerScreen(remote: Remote, browse: () -> Unit, search: () -> Unit, test: () -> Unit) {
+fun PlayerScreen(
+    remote: Remote,
+    browse: () -> Unit,
+    search: () -> Unit,
+    test: () -> Unit,
+    /** Player mode: barfoo runs on this device. */
+    local: Boolean = false,
+    sources: () -> Unit = {},
+    changeMode: () -> Unit = {},
+) {
     val status = remote.status
     val selected = remote.selected
     var menu by remember { mutableStateOf(false) }
@@ -194,7 +249,8 @@ fun PlayerScreen(remote: Remote, browse: () -> Unit, search: () -> Unit, test: (
         val p = remote.player
         if (mine && p != null && !PhonePlayback.running) PhonePlayback.start(context, p)
     }
-    BackHandler { remote.disconnect() }
+    // In Player mode there is nothing to go back to: Back leaves the app, which keeps playing.
+    BackHandler(enabled = !local) { remote.disconnect() }
 
     Column(Modifier.fillMaxSize()) {
         Row(Modifier.padding(start = 16.dp, end = 4.dp, top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -217,7 +273,7 @@ fun PlayerScreen(remote: Remote, browse: () -> Unit, search: () -> Unit, test: (
                 AssistChip(
                     onClick = { outputs = true },
                     label = {
-                        val name = when (status?.output) {
+                        val name = if (local && status?.output != "dlna") "This device" else when (status?.output) {
                             "dlna" -> status.device?.name ?: "DLNA amp"
                             "pipewire" -> "System"
                             "phone" -> when {
@@ -240,8 +296,12 @@ fun PlayerScreen(remote: Remote, browse: () -> Unit, search: () -> Unit, test: (
                         onClick = { outputs = false; choose() },
                     )
                     val out = status?.output
-                    choice("System (PipeWire)", out == "pipewire") { if (out != "pipewire") remote.act { it.output("pipewire") } }
-                    choice("HDMI (bit-perfect)", out == "hdmi") { if (out != "hdmi") remote.act { it.output("hdmi") } }
+                    if (local) {
+                        choice("This device", out == "pipewire" || out == "hdmi") { if (out != "pipewire") remote.act { it.output("pipewire") } }
+                    } else {
+                        choice("System (PipeWire)", out == "pipewire") { if (out != "pipewire") remote.act { it.output("pipewire") } }
+                        choice("HDMI (bit-perfect)", out == "hdmi") { if (out != "hdmi") remote.act { it.output("hdmi") } }
+                    }
                     val devices = status?.devices ?: listOf()
                     devices.forEach { d ->
                         val current = out == "dlna" && status?.device == d
@@ -249,7 +309,7 @@ fun PlayerScreen(remote: Remote, browse: () -> Unit, search: () -> Unit, test: (
                     }
                     // None found yet, or a barfoo too old to list them.
                     if (devices.isEmpty()) choice("DLNA amp", out == "dlna") { if (out != "dlna") remote.act { it.output("dlna") } }
-                    choice("This phone…", mine) { asking = true }
+                    if (!local) choice("This phone…", mine) { asking = true }
                 }
             }
             Box {
@@ -257,7 +317,7 @@ fun PlayerScreen(remote: Remote, browse: () -> Unit, search: () -> Unit, test: (
                 DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
                     fun item(label: String, enabled: Boolean = true, action: () -> Unit) = Triple(label, enabled, action)
                     val name = remote.playlists.firstOrNull { it.id == selected }?.name ?: ""
-                    listOf(
+                    (listOf(
                         item("Add music…", selected != null, browse),
                         item("New playlist") { naming = 1 },
                         item("Rename playlist", selected != null) { naming = 2 },
@@ -268,8 +328,10 @@ fun PlayerScreen(remote: Remote, browse: () -> Unit, search: () -> Unit, test: (
                             confirm = "Delete the playlist \"$name\"?" to { remote.act { it.delete(selected!!) } }
                         },
                         item("Test formats…", action = test),
-                        item("Disconnect") { remote.disconnect() },
-                    ).forEach { (label, enabled, action) ->
+                    ) + (
+                        if (local) listOf(item("Music sources…", action = sources), item("Change mode", action = changeMode))
+                        else listOf(item("Disconnect") { remote.disconnect() })
+                    )).forEach { (label, enabled, action) ->
                         DropdownMenuItem(text = { Text(label) }, enabled = enabled, onClick = { menu = false; action() })
                     }
                 }

@@ -84,6 +84,8 @@ pub struct Settings {
     /// The user's own names for renderers: (`Device::id`, name). Only for showing: everything
     /// else goes by the id, or the name the device gives itself.
     pub dlna_names: Vec<(String, String)>,
+    /// Logins for SMB shares read by barfoo itself (Android): (`//server/share`, user, password).
+    pub smb_logins: Vec<(String, String, String)>,
 }
 
 impl Settings {
@@ -94,6 +96,12 @@ impl Settings {
                 "library" if !v.is_empty() => s.library.push(v),
                 "device" => s.device = v,
                 "dlna_renderer" => s.dlna_renderer = v,
+                "smb_login" => {
+                    let mut f = v.splitn(3, " | ");
+                    if let (Some(share), Some(user), Some(pw)) = (f.next(), f.next(), f.next()) {
+                        s.smb_logins.push((share.into(), user.into(), pw.into()));
+                    }
+                }
                 "dlna_device" => {
                     if let Some((id, name)) = v.split_once(" | ") {
                         s.dlna_devices.push(crate::dlna::Device { id: id.into(), name: name.into() });
@@ -128,6 +136,9 @@ impl Settings {
         }
         for (id, name) in &self.dlna_names {
             t += &format!("dlna_name = {}\n", pair(id, name));
+        }
+        for (share, user, pw) in &self.smb_logins {
+            t += &format!("smb_login = {share} | {user} | {pw}\n");
         }
         t
     }
@@ -247,6 +258,13 @@ pub fn library() -> Vec<PathBuf> {
     }
 }
 
+/// The login for an SMB share (`smb_login`): (user, password). None: connect as a guest.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub fn smb_login(server: &str, share: &str) -> Option<(String, String)> {
+    let want = format!("//{server}/{share}");
+    settings().smb_logins.into_iter().find(|(s, _, _)| s.trim_end_matches('/').eq_ignore_ascii_case(&want)).map(|(_, u, p)| (u, p))
+}
+
 /// XDG_MUSIC_DIR from `user-dirs.dirs`, else ~/Music.
 pub fn music_dir() -> PathBuf {
     std::fs::read_to_string(config_home().join("user-dirs.dirs"))
@@ -274,7 +292,7 @@ mod tests {
 
     #[test]
     fn settings_round_trip() {
-        let s = Settings { library: vec!["~/Music".into(), "/mnt/a b #2".into()], device: "hw:0,3".into(), dlna_renderer: "My Amp".into(), dlna_devices: vec![crate::dlna::Device { id: "uuid:1-2".into(), name: "My Amp = big | loud (X1)".into() }], dlna_names: vec![("uuid:1-2".into(), "Den | é = 1".into())] };
+        let s = Settings { library: vec!["~/Music".into(), "/mnt/a b #2".into()], device: "hw:0,3".into(), dlna_renderer: "My Amp".into(), dlna_devices: vec![crate::dlna::Device { id: "uuid:1-2".into(), name: "My Amp = big | loud (X1)".into() }], dlna_names: vec![("uuid:1-2".into(), "Den | é = 1".into())], smb_logins: vec![("//nas/music".into(), "me".into(), "p | w = 2".into())] };
         assert_eq!(Settings::from_text(&s.to_text()), s);
         let odd = Settings { dlna_devices: vec![crate::dlna::Device { id: "a".into(), name: "b\ndevice = c".into() }], ..Default::default() };
         assert_eq!(Settings::from_text(&odd.to_text()).device, "");

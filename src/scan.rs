@@ -26,7 +26,18 @@ pub fn expand(paths: &[PathBuf]) -> Vec<String> {
 fn expand_counted(paths: &[PathBuf], found: &AtomicUsize) -> Vec<String> {
     let mut files = Vec::new();
     for p in paths {
-        if p.is_dir() {
+        let s = p.to_string_lossy();
+        if crate::vfs::is_remote(&s) {
+            let mut all = Vec::new();
+            if crate::vfs::is_dir(&s) {
+                crate::vfs::walk(&s, &mut all);
+                all.retain(|f| is_audio(Path::new(f)));
+            } else {
+                all.push(s.into_owned());
+            }
+            found.fetch_add(all.len(), Ordering::Relaxed);
+            files.extend(all);
+        } else if p.is_dir() {
             for e in walkdir::WalkDir::new(p).follow_links(true).sort_by_file_name().into_iter().flatten() {
                 if e.file_type().is_file() && is_audio(e.path()) {
                     files.push(e.path().to_string_lossy().into_owned());

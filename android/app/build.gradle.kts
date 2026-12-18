@@ -17,6 +17,13 @@ android {
     buildFeatures {
         compose = true
     }
+    // Player mode runs barfoo (jniLibs/<abi>/libbarfoo.so, from android/native/build-engine.sh)
+    // as a program, so the libraries must be unpacked onto the device, not read from the APK.
+    packaging {
+        jniLibs {
+            useLegacyPackaging = true
+        }
+    }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17

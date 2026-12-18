@@ -144,11 +144,15 @@ pub fn state_json(s: &Snapshot) -> Value {
 pub fn start() -> Receiver<Request> {
     let (tx, rx) = channel();
     let port = crate::config::REMOTE_PORT;
-    match TcpListener::bind(("0.0.0.0", port)) {
+    // BARFOO_LISTEN=127.0.0.1 serves only this machine (the Android app's own Player mode),
+    // and then nothing is advertised.
+    let listen = std::env::var("BARFOO_LISTEN").unwrap_or_else(|_| "0.0.0.0".into());
+    let local = listen != "0.0.0.0";
+    match TcpListener::bind((listen.as_str(), port)) {
         Ok(listener) => {
             std::thread::spawn(move || {
                 // Kept alive for as long as we accept connections.
-                let _mdns = advertise(port).map_err(|e| eprintln!("barfoo: mDNS advertising failed: {e}"));
+                let _mdns = (!local).then(|| advertise(port).map_err(|e| eprintln!("barfoo: mDNS advertising failed: {e}")));
                 for conn in listener.incoming().flatten() {
                     let tx = tx.clone();
                     std::thread::spawn(move || serve(conn, &tx));
@@ -325,6 +329,16 @@ fn listed(id: &str) -> Result<Device, String> {
 
 /// Resolve a path from the app, refusing anything outside the library folders.
 fn allowed(path: &str) -> Result<PathBuf, String> {
+    if crate::vfs::is_remote(path) {
+        // No `..` gets this far (smb::split refuses it), so a prefix check is enough.
+        let path = path.trim_end_matches('/');
+        let inside = crate::config::library().iter().any(|r| {
+            let r = r.to_string_lossy();
+            let r = r.trim_end_matches('/');
+            path.eq_ignore_ascii_case(r) || (path.len() > r.len() && path[..r.len()].eq_ignore_ascii_case(r) && path.as_bytes()[r.len()] == b'/')
+        });
+        return if inside && !path.split('/').any(|c| c == "..") { Ok(PathBuf::from(path)) } else { Err(format!("{path} is outside the library")) };
+    }
     let real = Path::new(path).canonicalize().map_err(|e| format!("{path}: {e}"))?;
     let inside = crate::config::library().iter().filter_map(|r| r.canonicalize().ok()).any(|r| real.starts_with(r));
     if inside { Ok(plain(real)) } else { Err(format!("{path} is outside the library")) }
@@ -345,17 +359,15 @@ fn plain(p: PathBuf) -> PathBuf {
 fn browse(path: &str) -> Reply {
     let entry = |p: &Path| json!({ "name": p.file_name().unwrap_or(p.as_os_str()).to_string_lossy(), "path": p.to_string_lossy() });
     if path.is_empty() {
-        let roots: Vec<Value> = crate::config::library().iter().filter(|r| r.is_dir()).map(|r| entry(r)).collect();
+        let roots: Vec<Value> = crate::config::library().iter().filter(|r| crate::vfs::is_dir(&r.to_string_lossy())).map(|r| entry(r)).collect();
         return Ok(json!({ "path": "", "parent": Value::Null, "dirs": roots, "files": [] }));
     }
     let dir = allowed(path)?;
     let (mut dirs, mut files) = (Vec::new(), Vec::new());
-    for e in std::fs::read_dir(&dir).map_err(|e| e.to_string())?.flatten() {
-        let p = e.path();
-        if e.file_name().to_string_lossy().starts_with('.') {
-            continue;
-        }
-        if p.is_dir() {
+    let d = dir.to_string_lossy();
+    for (name, is_dir) in crate::vfs::list(&d).map_err(|e| e.to_string())? {
+        let p = PathBuf::from(crate::vfs::join(&d, &name));
+        if is_dir {
             dirs.push(p);
         } else if crate::scan::is_audio(&p) {
             files.push(p);

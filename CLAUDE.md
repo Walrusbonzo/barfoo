@@ -112,3 +112,24 @@ Quality High sends the original file when Android plays it and it is at most 16-
 otherwise FLAC 16-bit stereo at 44.1/48 kHz; Low is LAME V4. Encoding is `convert::stream`
 (the converter's pipeline into `lame`/`flac` on stdout). Encoded streams have no length, so a
 seek is a new stream with `?start=`. Test on the emulator: the host is `10.0.2.2`.
+
+## Android Player mode (proof of concept)
+
+The companion app opens on a mode choice: Remote Control (the app as before) or Player, where
+barfoo itself runs on the device. The engine is `barfoo daemon` built for Android, shipped as
+`jniLibs/<abi>/libbarfoo.so` and started by `EngineService` ([android/app/src/main/java/org/barfoo/remote/Engine.kt](android/app/src/main/java/org/barfoo/remote/Engine.kt))
+with `BARFOO_LISTEN=127.0.0.1` (no mDNS, nothing reachable from the network) and
+`BARFOO_OUTPUT=pipewire`; the app's usual screens drive it over the same API.
+
+- Build: `android/native/build-deps.sh <abi>` once (FFmpeg and libsmb2 into `~/Android/barfoo-deps`),
+  then `android/native/build-engine.sh <abi> [release]`, then Gradle. ABIs: `arm64-v8a` (devices),
+  `x86_64` (emulator). Needs rustup's toolchain in `~/.cargo/bin`: the system Rust has no Android std.
+- Output: [src/output_android.rs](src/output_android.rs), AAudio, same interface as output.rs. No passthrough yet,
+  no USB bit-perfect mode yet (Android 14's mixer attributes are set from Java).
+- SMB: paths `smb://server[:port]/share/...`, read by libsmb2 ([src/smb.rs](src/smb.rs)); FFmpeg opens them through
+  `io_open`/`io_close2` ([src/vfs.rs](src/vfs.rs)), so tags, probing and decoding need no other change.
+  Logins are `smb_login = //server/share | user | password` in the settings. Never call
+  `smb2_disconnect_share` after a failed call: destroying the context is enough and is safe.
+- Device storage: folders by path, which needs All files access (ISOs and cue sheets aren't media).
+- Not on Android yet: libbluray (stubbed in bluray.rs), libsoxr, NFS, the helper programs
+  (conversion, tag writing), DLNA renderer discovery from the app.
