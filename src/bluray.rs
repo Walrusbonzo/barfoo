@@ -175,10 +175,13 @@ unsafe impl Send for Handle {}
 /// Returns the whole blocks read.
 #[cfg(target_os = "android")]
 unsafe extern "C" fn read_blocks(handle: *mut c_void, buf: *mut c_void, lba: c_int, n: c_int) -> c_int {
-    let f = unsafe { &mut *(handle as *mut crate::smb::File) };
+    use std::io::{Read, Seek, SeekFrom};
+    let f = unsafe { &mut *(handle as *mut crate::vfs::File) };
     let want = n.max(0) as usize * 2048;
     let out = unsafe { std::slice::from_raw_parts_mut(buf as *mut u8, want) };
-    f.pos = lba.max(0) as u64 * 2048;
+    if f.seek(SeekFrom::Start(lba.max(0) as u64 * 2048)).is_err() {
+        return 0;
+    }
     let mut got = 0;
     while got < want {
         match f.read(&mut out[got..]) {
@@ -219,8 +222,8 @@ impl Handle {
         }
         #[cfg(target_os = "android")]
         {
-            let mut file = Box::new(crate::smb::File::open(path)?);
-            let image: *mut crate::smb::File = &mut *file;
+            let mut file = Box::new(crate::vfs::File::open(path)?);
+            let image: *mut crate::vfs::File = &mut *file;
             let bd = unsafe { bd_init() };
             if bd.is_null() {
                 bail!("out of memory");

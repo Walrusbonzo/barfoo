@@ -50,6 +50,7 @@ fun SourcesScreen(close: () -> Unit) {
     val context = LocalContext.current
     var sources by remember { mutableStateOf(Engine.sources(context)) }
     var addingShare by remember { mutableStateOf(false) }
+    var addingNfs by remember { mutableStateOf(false) }
     var removing by remember { mutableStateOf<String?>(null) }
     fun save(s: Sources) {
         sources = s
@@ -73,7 +74,7 @@ fun SourcesScreen(close: () -> Unit) {
             TextButton(onClick = close) { Text("Done") }
         }
         Text(
-            "Folders that Add music… can add from: on SMB shares, or on this device.",
+            "Folders that Add music… can add from: on SMB or NFS shares, or on this device.",
             style = MaterialTheme.typography.bodySmall,
         )
         Spacer(Modifier.size(12.dp))
@@ -92,7 +93,7 @@ fun SourcesScreen(close: () -> Unit) {
                 HorizontalDivider()
             }
         }
-        if (!filesAccess && sources.folders.any { !it.startsWith("smb://", ignoreCase = true) }) {
+        if (!filesAccess && sources.folders.any { !it.startsWith("smb://", ignoreCase = true) && !it.startsWith("nfs://", ignoreCase = true) }) {
             Text(
                 "barfoo needs All files access to read the folders on this device.",
                 color = MaterialTheme.colorScheme.error,
@@ -101,6 +102,7 @@ fun SourcesScreen(close: () -> Unit) {
         }
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Button(onClick = { addingShare = true }, modifier = Modifier.weight(1f)) { Text("Add SMB share") }
+            Button(onClick = { addingNfs = true }, modifier = Modifier.weight(1f)) { Text("Add NFS share") }
             OutlinedButton(
                 onClick = {
                     if (Build.VERSION.SDK_INT >= 30 && !Environment.isExternalStorageManager()) {
@@ -123,7 +125,17 @@ fun SourcesScreen(close: () -> Unit) {
             if (added != null) {
                 val (folder, login) = added
                 val logins = sources.logins.filter { !it.share.equals(login?.share, ignoreCase = true) } + listOfNotNull(login)
-                save(Sources(if (folder in sources.folders) sources.folders else sources.folders + folder, logins))
+                save(sources.copy(folders = if (folder in sources.folders) sources.folders else sources.folders + folder, logins = logins))
+            }
+        }
+    }
+    if (addingNfs) {
+        NfsDialog { added ->
+            addingNfs = false
+            if (added != null) {
+                val (folder, export) = added
+                val exports = if (sources.exports.any { it.equals(export, ignoreCase = true) }) sources.exports else sources.exports + export
+                save(sources.copy(folders = if (folder in sources.folders) sources.folders else sources.folders + folder, exports = exports))
             }
         }
     }
@@ -138,7 +150,9 @@ fun SourcesScreen(close: () -> Unit) {
                     val folders = sources.folders - f
                     // A share's login goes once no folder on that share is left.
                     val logins = sources.logins.filter { l -> folders.any { shareOf(it).equals(l.share, ignoreCase = true) } }
-                    save(Sources(folders, logins))
+                    // An export goes once no folder in it is left.
+                    val exports = sources.exports.filter { e -> folders.any { inExport(it, e) } }
+                    save(Sources(folders, logins, exports))
                 }) { Text("Remove") }
             },
             dismissButton = { TextButton(onClick = { removing = null }) { Text("Cancel") } },
@@ -147,6 +161,13 @@ fun SourcesScreen(close: () -> Unit) {
 }
 
 private typealias Sources = Engine.Sources
+
+/** Whether `nfs://server/export/a` is in the export `//server/export`. */
+private fun inExport(folder: String, export: String): Boolean {
+    if (!folder.startsWith("nfs://", ignoreCase = true)) return false
+    val root = "nfs:" + export.trimEnd('/')
+    return folder.equals(root, ignoreCase = true) || folder.startsWith("$root/", ignoreCase = true)
+}
 
 /** `smb://server/share/a/b` → `//server/share`, as logins are kept. */
 private fun shareOf(folder: String): String {
@@ -200,6 +221,42 @@ private fun ShareDialog(done: (Pair<String, Engine.Login?>?) -> Unit) {
                 val path = "smb:$root" + bare(folder).let { if (it.isEmpty()) "" else "/$it" }
                 val login = if (user.isBlank()) null else Engine.Login(root, user.trim(), password)
                 done(path to login)
+            }) { Text("Add") }
+        },
+        dismissButton = { TextButton(onClick = { done(null) }) { Text("Cancel") } },
+    )
+}
+
+/**
+ * Asks for an NFS export: its server, the export's path and a folder in it. Gives back
+ * (folder, export) as `nfs://server/export/folder` and `//server/export`.
+ */
+@Composable
+private fun NfsDialog(done: (Pair<String, String>?) -> Unit) {
+    var server by remember { mutableStateOf("") }
+    var export by remember { mutableStateOf("") }
+    var folder by remember { mutableStateOf("") }
+    fun bare(s: String) = s.trim().trim('/')
+    val ok = bare(server).isNotEmpty() && !bare(server).contains('/') && bare(export).isNotEmpty() &&
+        (".." !in bare(export).split('/')) && (".." !in bare(folder).split('/'))
+    AlertDialog(
+        onDismissRequest = { done(null) },
+        title = { Text("Add an NFS share") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                OutlinedTextField(server, { server = it }, label = { Text("Server (name or address)") }, singleLine = true)
+                OutlinedTextField(export, { export = it }, label = { Text("Export (e.g. /srv/music)") }, singleLine = true)
+                OutlinedTextField(folder, { folder = it }, label = { Text("Folder in the export (optional)") }, singleLine = true)
+                Text(
+                    "The server must let apps connect: on Linux, the export needs the insecure option.",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(enabled = ok, onClick = {
+                val root = "//${bare(server)}/${bare(export)}"
+                done("nfs:$root" + bare(folder).let { if (it.isEmpty()) "" else "/$it" } to root)
             }) { Text("Add") }
         },
         dismissButton = { TextButton(onClick = { done(null) }) { Text("Cancel") } },

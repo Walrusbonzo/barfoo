@@ -43,7 +43,7 @@ pub fn source(path: &str, subtrack: u32) -> String {
         return path.to_string();
     }
     // Without the file, what kind of disc it was (and so which track) can't be told.
-    if !std::path::Path::new(path).exists() {
+    if !crate::vfs::exists(path) {
         return format!("{path} · subtrack {subtrack} (file not found)");
     }
     let which = if path.to_ascii_lowercase().ends_with(".iso") || crate::bluray::is_folder_disc(path) {

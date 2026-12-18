@@ -229,18 +229,12 @@ impl Tab {
     }
 
     /// Keep the choices, for discs added from now on.
-    pub fn save(&self, ui: &Ui) {
-        let p = Prefs {
+    pub fn save(&self, _ui: &Ui) {
+        isoformat::save(Prefs {
             all: self.all.is_active(),
             both: self.both.is_active(),
             multi: self.multi.items.borrow().clone(),
             stereo: self.stereo.items.borrow().clone(),
-        };
-        let db = ui.db.borrow();
-        db.set_setting(isoformat::KEY_ALL, if p.all { "1" } else { "0" });
-        db.set_setting(isoformat::KEY_BOTH, if p.both { "1" } else { "0" });
-        db.set_setting(isoformat::KEY_MULTI, &p.multi.join("\n"));
-        db.set_setting(isoformat::KEY_STEREO, &p.stereo.join("\n"));
-        isoformat::set_prefs(p);
+        });
     }
 }

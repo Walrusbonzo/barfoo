@@ -48,8 +48,6 @@ import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
-import androidx.compose.material3.dynamicDarkColorScheme
-import androidx.compose.material3.dynamicLightColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -67,6 +65,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -87,6 +86,32 @@ fun format(t: Track): String {
     return "${t.codec} $khz kHz$bits ${t.channels} ch"
 }
 
+/**
+ * barfoo's own colours, in place of the ones Android takes from the wallpaper (which can be
+ * faint): a strong blue, with white text on it clearly readable (about 6:1 in light mode, 4.9:1
+ * in dark) and the playing track standing out.
+ */
+private val LightColors = lightColorScheme(
+    primary = Color(0xFF1A56DB),
+    onPrimary = Color.White,
+    primaryContainer = Color(0xFFD6E2FF),
+    onPrimaryContainer = Color(0xFF0A2A7A),
+    secondaryContainer = Color(0xFFD6E2FF),
+    onSecondaryContainer = Color(0xFF0A2A7A),
+    // Neutral, not Material's default pink-tinged white.
+    background = Color(0xFFFBFCFF),
+    surface = Color(0xFFFBFCFF),
+)
+
+private val DarkColors = darkColorScheme(
+    primary = Color(0xFF3366F0),
+    onPrimary = Color.White,
+    primaryContainer = Color(0xFF1E3F99),
+    onPrimaryContainer = Color(0xFFDCE6FF),
+    secondaryContainer = Color(0xFF1E3F99),
+    onSecondaryContainer = Color(0xFFDCE6FF),
+)
+
 @Composable
 fun App(discovery: Discovery, foreground: () -> Boolean) {
     val scope = rememberCoroutineScope()
@@ -94,9 +119,8 @@ fun App(discovery: Discovery, foreground: () -> Boolean) {
     val context = LocalContext.current
     val dark = isSystemInDarkTheme()
     val colors = when {
-        Build.VERSION.SDK_INT >= 31 -> if (dark) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
-        dark -> darkColorScheme()
-        else -> lightColorScheme()
+        dark -> DarkColors
+        else -> LightColors
     }
     MaterialTheme(colorScheme = colors) {
         Surface(Modifier.fillMaxSize()) {
@@ -104,8 +128,11 @@ fun App(discovery: Discovery, foreground: () -> Boolean) {
                 // "remote": control a barfoo on the network. "player": barfoo runs on this device.
                 val prefs = remember { context.getSharedPreferences("barfoo", Context.MODE_PRIVATE) }
                 var mode by remember { mutableStateOf(prefs.getString("mode", null)) }
-                // 0 = playlists, 1 = adding music, 2 = search, 3 = format test, 4 = music sources
+                // 0 = playlists, 1 = adding music, 2 = search, 3 = format test, 4 = music sources,
+                // 5 = settings (Player mode), 6 = ISO Track Loading
                 var screen by remember { mutableStateOf(0) }
+                // The renderer a test from Player mode's Settings is for.
+                var testing by remember { mutableStateOf<Device?>(null) }
                 fun choose(m: String?) {
                     prefs.edit().putString("mode", m).apply()
                     remote.disconnect()
@@ -122,14 +149,19 @@ fun App(discovery: Discovery, foreground: () -> Boolean) {
                 }
                 when {
                     mode == null -> ModeChoice { choose(it) }
-                    local && screen == 4 -> SourcesScreen { screen = 0 }
+                    local && screen == 4 -> SourcesScreen { screen = 5 }
                     remote.player == null -> PlayerList(discovery, remote) { choose(null) }
+                    local && screen == 5 -> SettingsScreen(
+                        remote, sources = { screen = 4 }, iso = { screen = 6 }, test = { testing = it; screen = 3 }, close = { screen = 0 },
+                    )
+                    local && screen == 6 -> IsoScreen(remote) { screen = 5 }
                     screen == 1 -> Browser(remote) { screen = 0 }
                     screen == 2 -> Search(remote) { screen = 0 }
-                    screen == 3 -> FormatTestScreen(remote) { screen = 0 }
+                    // In Player mode the format test opens from Settings, and goes back there.
+                    screen == 3 -> FormatTestScreen(remote, if (local) testing else null) { screen = if (local) 5 else 0 }
                     else -> PlayerScreen(
                         remote, browse = { screen = 1 }, search = { screen = 2 }, test = { screen = 3 },
-                        local = local, sources = { screen = 4 }, changeMode = { choose(null) },
+                        local = local, settings = { screen = 5 }, changeMode = { choose(null) },
                     )
                 }
             }
@@ -218,7 +250,8 @@ fun PlayerScreen(
     test: () -> Unit,
     /** Player mode: barfoo runs on this device. */
     local: Boolean = false,
-    sources: () -> Unit = {},
+    /** Player mode's Settings screen (DLNA devices, music sources, ISO Track Loading, format test). */
+    settings: () -> Unit = {},
     changeMode: () -> Unit = {},
 ) {
     val status = remote.status
@@ -302,13 +335,15 @@ fun PlayerScreen(
                         choice("System (PipeWire)", out == "pipewire") { if (out != "pipewire") remote.act { it.output("pipewire") } }
                         choice("HDMI (bit-perfect)", out == "hdmi") { if (out != "hdmi") remote.act { it.output("hdmi") } }
                     }
-                    val devices = status?.devices ?: listOf()
+                    // In Player mode only the renderers found by a search (Settings), by name; the
+                    // engine's stand-in for "whichever answers first" (no id) isn't offered.
+                    val devices = (status?.devices ?: listOf()).filter { !local || it.id.isNotEmpty() }
                     devices.forEach { d ->
                         val current = out == "dlna" && status?.device == d
                         choice(d.name, current) { if (!current) remote.act { it.dlnaOutput(d) } }
                     }
                     // None found yet, or a barfoo too old to list them.
-                    if (devices.isEmpty()) choice("DLNA amp", out == "dlna") { if (out != "dlna") remote.act { it.output("dlna") } }
+                    if (devices.isEmpty() && !local) choice("DLNA amp", out == "dlna") { if (out != "dlna") remote.act { it.output("dlna") } }
                     if (!local) choice("This phone…", mine) { asking = true }
                 }
             }
@@ -327,10 +362,9 @@ fun PlayerScreen(
                         item("Delete playlist", selected != null) {
                             confirm = "Delete the playlist \"$name\"?" to { remote.act { it.delete(selected!!) } }
                         },
-                        item("Test formats…", action = test),
                     ) + (
-                        if (local) listOf(item("Music sources…", action = sources), item("Change mode", action = changeMode))
-                        else listOf(item("Disconnect") { remote.disconnect() })
+                        if (local) listOf(item("Settings…", action = settings), item("Change mode", action = changeMode))
+                        else listOf(item("Test formats…", action = test), item("Disconnect") { remote.disconnect() })
                     )).forEach { (label, enabled, action) ->
                         DropdownMenuItem(text = { Text(label) }, enabled = enabled, onClick = { menu = false; action() })
                     }

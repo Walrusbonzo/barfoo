@@ -1,13 +1,15 @@
-//! Paths barfoo reads itself rather than through the operating system: SMB shares on Android
-//! (`smb://server/share/...`). Elsewhere shares are mounted and every path is an ordinary one.
+//! Paths barfoo reads itself rather than through the operating system: SMB and NFS shares on
+//! Android (`smb://server/share/...`, `nfs://server/export/...`). Elsewhere shares are mounted
+//! and every path is an ordinary one.
 
 use anyhow::Result;
+use std::io::{Read, Seek, SeekFrom};
 
 /// A path on a share that barfoo reads itself.
 pub fn is_remote(path: &str) -> bool {
     #[cfg(target_os = "android")]
     {
-        crate::smb::is_smb(path)
+        crate::smb::is_smb(path) || crate::nfs::is_nfs(path)
     }
     #[cfg(not(target_os = "android"))]
     {
@@ -16,10 +18,23 @@ pub fn is_remote(path: &str) -> bool {
     }
 }
 
+/// Whether a share path is a folder, and its size; None when it isn't there (or can't be
+/// reached). None for other paths too.
+#[cfg(target_os = "android")]
+fn remote_stat(path: &str) -> Option<Option<(bool, u64)>> {
+    if crate::smb::is_smb(path) {
+        Some(crate::smb::stat(path))
+    } else if crate::nfs::is_nfs(path) {
+        Some(crate::nfs::stat(path))
+    } else {
+        None
+    }
+}
+
 pub fn is_dir(path: &str) -> bool {
     #[cfg(target_os = "android")]
-    if crate::smb::is_smb(path) {
-        return crate::smb::is_dir(path);
+    if let Some(st) = remote_stat(path) {
+        return st.is_some_and(|(dir, _)| dir);
     }
     std::path::Path::new(path).is_dir()
 }
@@ -29,6 +44,10 @@ pub fn list(path: &str) -> Result<Vec<(String, bool)>> {
     #[cfg(target_os = "android")]
     if crate::smb::is_smb(path) {
         return crate::smb::list(path);
+    }
+    #[cfg(target_os = "android")]
+    if crate::nfs::is_nfs(path) {
+        return crate::nfs::list(path);
     }
     let mut out = Vec::new();
     for e in std::fs::read_dir(path)?.flatten() {
@@ -40,20 +59,178 @@ pub fn list(path: &str) -> Result<Vec<(String, bool)>> {
     Ok(out)
 }
 
+/// Idle connections to shares, kept for reuse: opening one (and for NFS, mounting) is several
+/// round trips, and listing a large folder tree opens one per folder. Kept a minute at most,
+/// as servers drop idle sessions; a pooled connection that fails is retried on a new one.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub struct Pool<C> {
+    idle: std::sync::Mutex<Option<std::collections::HashMap<String, Vec<(std::time::Instant, C)>>>>,
+}
+
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+impl<C: Send> Pool<C> {
+    /// Longest a connection waits idle, and most kept for one share.
+    const IDLE: std::time::Duration = std::time::Duration::from_secs(60);
+    const MOST: usize = 32;
+
+    pub const fn new() -> Self {
+        Pool { idle: std::sync::Mutex::new(None) }
+    }
+
+    /// The most recently used idle connection to `key`, if one is fresh enough.
+    pub fn take(&self, key: &str) -> Option<C> {
+        let mut stale = Vec::new();
+        let found = {
+            let mut idle = self.idle.lock().unwrap();
+            let list = idle.get_or_insert_with(Default::default).entry(key.to_string()).or_default();
+            let now = std::time::Instant::now();
+            let keep = list.iter().position(|(t, _)| now.duration_since(*t) < Self::IDLE).unwrap_or(list.len());
+            stale.extend(list.drain(..keep));
+            list.pop().map(|(_, c)| c)
+        };
+        // Closed outside the lock: closing is a call to the server.
+        drop(stale);
+        found
+    }
+
+    pub fn give(&self, key: &str, conn: C) {
+        let spare = {
+            let mut idle = self.idle.lock().unwrap();
+            let list = idle.get_or_insert_with(Default::default).entry(key.to_string()).or_default();
+            list.push((std::time::Instant::now(), conn));
+            (list.len() > Self::MOST).then(|| list.remove(0))
+        };
+        drop(spare);
+    }
+
+    pub fn clear(&self) {
+        let all = self.idle.lock().unwrap().take();
+        drop(all);
+    }
+
+    /// Run `f` on a connection to `key`: a pooled one, or (when there is none, or `f` fails on
+    /// it) a new one from `open`. The connection goes back to the pool unless `f` failed.
+    pub fn with<T>(&self, key: &str, open: impl Fn() -> Result<C>, f: impl Fn(&C) -> Result<T>) -> Result<T> {
+        if let Some(c) = self.take(key) {
+            if let Ok(v) = f(&c) {
+                self.give(key, c);
+                return Ok(v);
+            }
+        }
+        let c = open()?;
+        let v = f(&c)?;
+        self.give(key, c);
+        Ok(v)
+    }
+}
+
+/// Close idle share connections (the settings changed: logins or exports may have too).
+pub fn drop_connections() {
+    #[cfg(target_os = "android")]
+    {
+        crate::smb::POOL.clear();
+        crate::nfs::POOL.clear();
+    }
+}
+
+/// A file on a share, as its protocol reads it: at a position, with no state of its own.
+pub trait Source: Send {
+    fn size(&self) -> u64;
+    /// Up to `buf.len()` bytes at `at`; 0 at the end.
+    fn pread(&mut self, buf: &mut [u8], at: u64) -> Result<usize>;
+}
+
+/// How much a small read fetches: each read is a round trip to the server.
+const AHEAD: usize = 1 << 20;
+
+/// A share's file read like a local one: a position, and reading ahead of small reads
+/// (libbluray asks for 6 KiB at a time).
+pub struct Remote {
+    src: Box<dyn Source>,
+    size: u64,
+    pos: u64,
+    ahead: Vec<u8>,
+    ahead_at: u64,
+}
+
+impl Remote {
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    fn new(src: Box<dyn Source>) -> Self {
+        Remote { size: src.size(), src, pos: 0, ahead: Vec::new(), ahead_at: 0 }
+    }
+
+    fn read_ahead(&mut self, buf: &mut [u8]) -> Result<usize> {
+        let left = self.size.saturating_sub(self.pos);
+        if left == 0 || buf.is_empty() {
+            return Ok(0);
+        }
+        if buf.len() >= AHEAD {
+            let want = (buf.len() as u64).min(left) as usize;
+            let n = self.src.pread(&mut buf[..want], self.pos)?;
+            self.pos += n as u64;
+            return Ok(n);
+        }
+        let held = self.pos >= self.ahead_at && self.pos < self.ahead_at + self.ahead.len() as u64;
+        if !held {
+            let mut ahead = std::mem::take(&mut self.ahead);
+            ahead.resize((AHEAD as u64).min(left) as usize, 0);
+            let r = self.src.pread(&mut ahead, self.pos);
+            ahead.truncate(*r.as_ref().unwrap_or(&0));
+            self.ahead = ahead;
+            self.ahead_at = self.pos;
+            if r? == 0 {
+                return Ok(0);
+            }
+        }
+        let from = (self.pos - self.ahead_at) as usize;
+        let n = buf.len().min(self.ahead.len() - from);
+        buf[..n].copy_from_slice(&self.ahead[from..from + n]);
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+
+impl Read for Remote {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.read_ahead(buf).map_err(std::io::Error::other)
+    }
+}
+
+impl Seek for Remote {
+    fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+        let p = match to {
+            SeekFrom::Start(p) => p as i64,
+            SeekFrom::End(d) => self.size as i64 + d,
+            SeekFrom::Current(d) => self.pos as i64 + d,
+        };
+        if p < 0 {
+            return Err(std::io::Error::other("seek before the start"));
+        }
+        self.pos = p as u64;
+        Ok(self.pos)
+    }
+}
+
 /// A file opened for reading, here or on a share: what barfoo's own readers (SACD, DVD-Audio,
-/// DSF packaging, the DLNA server) use in place of `std::fs::File`.
+/// DSF packaging, the DLNA server, FFmpeg's input from shares) use in place of `std::fs::File`.
 pub enum File {
     Local(std::fs::File),
-    #[cfg(target_os = "android")]
-    Smb(Box<crate::smb::File>),
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    Remote(Remote),
 }
 
 impl File {
     pub fn open(path: impl AsRef<str>) -> std::io::Result<Self> {
         let path = path.as_ref();
         #[cfg(target_os = "android")]
-        if crate::smb::is_smb(path) {
-            return crate::smb::File::open(path).map(|f| File::Smb(Box::new(f))).map_err(std::io::Error::other);
+        {
+            let other = std::io::Error::other;
+            if crate::smb::is_smb(path) {
+                return crate::smb::File::open(path).map(|f| File::Remote(Remote::new(Box::new(f)))).map_err(other);
+            }
+            if crate::nfs::is_nfs(path) {
+                return crate::nfs::File::open(path).map(|f| File::Remote(Remote::new(Box::new(f)))).map_err(other);
+            }
         }
         std::fs::File::open(path).map(File::Local)
     }
@@ -61,35 +238,31 @@ impl File {
     pub fn len(&self) -> std::io::Result<u64> {
         match self {
             File::Local(f) => Ok(f.metadata()?.len()),
-            #[cfg(target_os = "android")]
-            File::Smb(f) => Ok(f.size),
+            File::Remote(r) => Ok(r.size),
         }
     }
 }
 
-impl std::io::Read for File {
+impl Read for File {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         match self {
             File::Local(f) => f.read(buf),
-            #[cfg(target_os = "android")]
-            File::Smb(f) => std::io::Read::read(&mut **f, buf),
+            File::Remote(r) => r.read(buf),
         }
     }
 }
 
-impl std::io::Seek for File {
-    fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
+impl Seek for File {
+    fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
         match self {
             File::Local(f) => f.seek(to),
-            #[cfg(target_os = "android")]
-            File::Smb(f) => f.seek(to),
+            File::Remote(r) => r.seek(to),
         }
     }
 }
 
 /// A whole file.
 pub fn read(path: &str) -> Result<Vec<u8>> {
-    use std::io::Read;
     let mut d = Vec::new();
     File::open(path)?.read_to_end(&mut d)?;
     Ok(d)
@@ -98,8 +271,8 @@ pub fn read(path: &str) -> Result<Vec<u8>> {
 /// A file (not a folder) that is there.
 pub fn is_file(path: &str) -> bool {
     #[cfg(target_os = "android")]
-    if crate::smb::is_smb(path) {
-        return crate::smb::stat(path).is_some_and(|(dir, _)| !dir);
+    if let Some(st) = remote_stat(path) {
+        return st.is_some_and(|(dir, _)| !dir);
     }
     std::path::Path::new(path).is_file()
 }
@@ -107,28 +280,23 @@ pub fn is_file(path: &str) -> bool {
 /// A file's size; 0 when it can't be read.
 pub fn size(path: &str) -> u64 {
     #[cfg(target_os = "android")]
-    if crate::smb::is_smb(path) {
-        return crate::smb::stat(path).map(|(_, n)| n).unwrap_or(0);
+    if let Some(st) = remote_stat(path) {
+        return st.map(|(_, n)| n).unwrap_or(0);
     }
     std::fs::metadata(path).map(|m| m.len()).unwrap_or(0)
 }
 
 /// A whole (small) file: barfoo's XML beside a disc image, say.
 pub fn read_to_string(path: &str) -> Result<String> {
-    #[cfg(target_os = "android")]
-    if crate::smb::is_smb(path) {
-        use std::io::Read;
-        let mut s = String::new();
-        crate::smb::File::open(path)?.read_to_string(&mut s)?;
-        return Ok(s);
-    }
-    Ok(std::fs::read_to_string(path)?)
+    let mut s = String::new();
+    File::open(path)?.read_to_string(&mut s)?;
+    Ok(s)
 }
 
 pub fn exists(path: &str) -> bool {
     #[cfg(target_os = "android")]
-    if crate::smb::is_smb(path) {
-        return crate::smb::stat(path).is_some();
+    if let Some(st) = remote_stat(path) {
+        return st.is_some();
     }
     std::path::Path::new(path).exists()
 }
@@ -166,7 +334,7 @@ pub fn ffmpeg_input(path: &str) -> Result<ffmpeg_next::format::context::Input> {
     const BUF: usize = 1 << 16;
 
     unsafe extern "C" fn read(opaque: *mut c_void, buf: *mut u8, size: c_int) -> c_int {
-        let f = unsafe { &mut *(opaque as *mut crate::smb::File) };
+        let f = unsafe { &mut *(opaque as *mut File) };
         let to = unsafe { std::slice::from_raw_parts_mut(buf, size as usize) };
         match f.read(to) {
             Ok(0) => AVERROR_EOF,
@@ -176,19 +344,15 @@ pub fn ffmpeg_input(path: &str) -> Result<ffmpeg_next::format::context::Input> {
     }
 
     unsafe extern "C" fn seek(opaque: *mut c_void, offset: i64, whence: c_int) -> i64 {
-        let f = unsafe { &mut *(opaque as *mut crate::smb::File) };
+        let f = unsafe { &mut *(opaque as *mut File) };
         let to = match whence & !AVSEEK_FORCE {
-            AVSEEK_SIZE => return f.size as i64,
-            libc::SEEK_SET => offset,
-            libc::SEEK_CUR => f.pos as i64 + offset,
-            libc::SEEK_END => f.size as i64 + offset,
+            AVSEEK_SIZE => return f.len().map(|n| n as i64).unwrap_or(AVERROR(libc::EIO) as i64),
+            libc::SEEK_SET => SeekFrom::Start(offset.max(0) as u64),
+            libc::SEEK_CUR => SeekFrom::Current(offset),
+            libc::SEEK_END => SeekFrom::End(offset),
             _ => return AVERROR(libc::EINVAL) as i64,
         };
-        if to < 0 {
-            return AVERROR(libc::EINVAL) as i64;
-        }
-        f.pos = to as u64;
-        to
+        f.seek(to).map(|p| p as i64).unwrap_or(AVERROR(libc::EINVAL) as i64)
     }
 
     unsafe extern "C" fn open(_s: *mut AVFormatContext, pb: *mut *mut AVIOContext, url: *const c_char, flags: c_int, _o: *mut *mut AVDictionary) -> c_int {
@@ -197,7 +361,7 @@ pub fn ffmpeg_input(path: &str) -> Result<ffmpeg_next::format::context::Input> {
         }
         let url = unsafe { std::ffi::CStr::from_ptr(url) }.to_string_lossy();
         // Not ENOENT: an unreachable server would read as a missing file.
-        let Ok(file) = crate::smb::File::open(&url) else { return AVERROR(libc::EIO) };
+        let Ok(file) = File::open(&*url) else { return AVERROR(libc::EIO) };
         unsafe {
             let buf = av_malloc(BUF) as *mut u8;
             if buf.is_null() {
@@ -207,7 +371,7 @@ pub fn ffmpeg_input(path: &str) -> Result<ffmpeg_next::format::context::Input> {
             let ctx = avio_alloc_context(buf, BUF as c_int, 0, opaque, Some(read), None, Some(seek));
             if ctx.is_null() {
                 av_free(buf as *mut c_void);
-                drop(Box::from_raw(opaque as *mut crate::smb::File));
+                drop(Box::from_raw(opaque as *mut File));
                 return AVERROR(libc::ENOMEM);
             }
             *pb = ctx;
@@ -220,7 +384,7 @@ pub fn ffmpeg_input(path: &str) -> Result<ffmpeg_next::format::context::Input> {
             return 0;
         }
         unsafe {
-            drop(Box::from_raw((*pb).opaque as *mut crate::smb::File));
+            drop(Box::from_raw((*pb).opaque as *mut File));
             av_freep(&mut (*pb).buffer as *mut *mut u8 as *mut c_void);
             let mut pb = pb;
             avio_context_free(&mut pb);

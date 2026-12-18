@@ -113,6 +113,8 @@ pub const KEY_ALL: &str = "iso.all";
 pub const KEY_BOTH: &str = "iso.both";
 pub const KEY_MULTI: &str = "iso.multi";
 pub const KEY_STEREO: &str = "iso.stereo";
+/// The Android app's single list (multi-channel and stereo together): where each kind sits.
+pub const KEY_ORDER: &str = "iso.order";
 /// Every format seen on a disc so far, so the lists can offer them.
 pub const KEY_KNOWN: &str = "iso.known";
 
@@ -154,6 +156,54 @@ pub fn prefs() -> Prefs {
 
 pub fn set_prefs(p: Prefs) {
     *PREFS.write().unwrap() = Some(p);
+}
+
+/// Both lists as one, for the Android app: the saved arrangement of multi-channel and stereo
+/// places (the app's), filled from the two lists in their own order (which the Linux window may
+/// have changed since). Without one, every stereo format comes after the multi-channel ones.
+pub fn combined(p: &Prefs) -> Vec<String> {
+    let known = known();
+    let mut multi = ordered(&p.multi, &known, true).into_iter();
+    let mut stereo = ordered(&p.stereo, &known, false).into_iter();
+    let order = db().map(|c| lines(setting(&c, KEY_ORDER))).unwrap_or_default();
+    let mut out = Vec::new();
+    for kind in order.iter().filter_map(|l| Format::parse(l)).map(|f| f.multichannel()) {
+        if let Some(l) = if kind { multi.next() } else { stereo.next() } {
+            out.push(l);
+        }
+    }
+    out.extend(multi);
+    out.extend(stereo);
+    out
+}
+
+/// Save the app's single list: its arrangement, and the two lists it holds.
+pub fn save_combined(all: bool, both: bool, order: Vec<String>) {
+    let kind = |l: &String, multi: bool| Format::parse(l).is_some_and(|f| f.multichannel() == multi);
+    let p = Prefs {
+        all,
+        both,
+        multi: order.iter().filter(|l| kind(l, true)).cloned().collect(),
+        stereo: order.iter().filter(|l| kind(l, false)).cloned().collect(),
+    };
+    if let Some(c) = db() {
+        let _ = c.execute("INSERT OR REPLACE INTO settings(key, value) VALUES(?1, ?2)", rusqlite::params![KEY_ORDER, order.join("\n")]);
+    }
+    save(p);
+}
+
+/// Keep the choices in the database and use them for discs added from now on.
+pub fn save(p: Prefs) {
+    if let Some(c) = db() {
+        let set = |k: &str, v: &str| {
+            let _ = c.execute("INSERT OR REPLACE INTO settings(key, value) VALUES(?1, ?2)", rusqlite::params![k, v]);
+        };
+        set(KEY_ALL, if p.all { "1" } else { "0" });
+        set(KEY_BOTH, if p.both { "1" } else { "0" });
+        set(KEY_MULTI, &p.multi.join("\n"));
+        set(KEY_STEREO, &p.stereo.join("\n"));
+    }
+    set_prefs(p);
 }
 
 /// Every format seen on a disc (in the database and since barfoo started).

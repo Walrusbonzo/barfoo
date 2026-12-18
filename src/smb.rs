@@ -75,8 +75,11 @@ fn split(path: &str) -> Result<(&str, &str, &str)> {
     Ok((server, share, inner.trim_matches('/')))
 }
 
+/// Idle connections, by `server/share`.
+pub static POOL: crate::vfs::Pool<Conn> = crate::vfs::Pool::new();
+
 /// A connection to one share.
-struct Conn(*mut Context);
+pub struct Conn(*mut Context);
 unsafe impl Send for Conn {}
 
 impl Drop for Conn {
@@ -120,72 +123,54 @@ impl Conn {
     }
 }
 
-/// An open file on a share.
+/// An open file on a share. Positions and read-ahead are `vfs::Remote`'s. Its connection
+/// goes back to the pool when it is closed.
 pub struct File {
-    conn: Conn,
+    conn: Option<Conn>,
+    key: String,
     fh: *mut c_void,
-    pub size: u64,
-    pub pos: u64,
+    size: u64,
     /// A call failed: the connection is not used again, not even to close the file.
     broken: bool,
-    /// Read ahead of small reads (libbluray asks for 6 KiB at a time), and where it starts.
-    ahead: Vec<u8>,
-    ahead_at: u64,
 }
 unsafe impl Send for File {}
-
-/// How much a small read fetches: each read is a round trip to the server.
-const AHEAD: usize = 1 << 20;
 
 impl File {
     pub fn open(path: &str) -> Result<Self> {
         let (server, share, inner) = split(path)?;
-        let conn = Conn::open(server, share)?;
+        let key = format!("{server}/{share}");
         let p = CString::new(inner)?;
-        let fh = unsafe { smb2_open(conn.0, p.as_ptr(), libc::O_RDONLY) };
-        if fh.is_null() {
-            bail!("open {path}: {}", conn.error());
-        }
-        let mut st = Stat::default();
-        let size = if unsafe { smb2_fstat(conn.0, fh, &mut st) } == 0 { st.size } else { 0 };
-        Ok(File { conn, fh, size, pos: 0, broken: false, ahead: Vec::new(), ahead_at: 0 })
-    }
-
-    /// Read at the current position; 0 at the end.
-    pub fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
-        // Reading at or past the end is an error over SMB, not a short read.
-        let left = self.size.saturating_sub(self.pos);
-        if left == 0 || buf.is_empty() {
-            return Ok(0);
-        }
-        if buf.len() >= AHEAD {
-            let n = self.pread(buf, self.pos)?;
-            self.pos += n as u64;
-            return Ok(n);
-        }
-        let held = self.pos >= self.ahead_at && self.pos < self.ahead_at + self.ahead.len() as u64;
-        if !held {
-            let mut ahead = std::mem::take(&mut self.ahead);
-            ahead.resize((AHEAD as u64).min(left) as usize, 0);
-            let r = self.pread(&mut ahead, self.pos);
-            let n = *r.as_ref().unwrap_or(&0);
-            ahead.truncate(n);
-            self.ahead = ahead;
-            self.ahead_at = self.pos;
-            r?;
-            if n == 0 {
-                return Ok(0);
+        let try_open = |conn: Conn| -> Result<Self, (Conn, String)> {
+            let fh = unsafe { smb2_open(conn.0, p.as_ptr(), libc::O_RDONLY) };
+            if fh.is_null() {
+                let e = conn.error();
+                return Err((conn, e));
+            }
+            let mut st = Stat::default();
+            let size = if unsafe { smb2_fstat(conn.0, fh, &mut st) } == 0 { st.size } else { 0 };
+            Ok(File { conn: Some(conn), key: key.clone(), fh, size, broken: false })
+        };
+        // A pooled connection the server has dropped fails here: then a new one.
+        if let Some(conn) = POOL.take(&key) {
+            if let Ok(f) = try_open(conn) {
+                return Ok(f);
             }
         }
-        let from = (self.pos - self.ahead_at) as usize;
-        let n = buf.len().min(self.ahead.len() - from);
-        buf[..n].copy_from_slice(&self.ahead[from..from + n]);
-        self.pos += n as u64;
-        Ok(n)
+        try_open(Conn::open(server, share)?).map_err(|(_, e)| anyhow!("open {path}: {e}"))
     }
 
-    /// One read from the server at `at`, up to 1 MiB (libsmb2 splits it into the server's
-    /// maximum itself); 0 at the end.
+    fn conn(&self) -> *mut Context {
+        self.conn.as_ref().map(|c| c.0).unwrap_or(std::ptr::null_mut())
+    }
+}
+
+impl crate::vfs::Source for File {
+    fn size(&self) -> u64 {
+        self.size
+    }
+
+    /// One read from the server, up to 1 MiB (libsmb2 splits it into the server's maximum
+    /// itself). Reading past the end is an error over SMB, so `vfs::Remote` never asks to.
     fn pread(&mut self, buf: &mut [u8], at: u64) -> Result<usize> {
         if self.broken {
             bail!("read: the connection failed earlier");
@@ -194,10 +179,10 @@ impl File {
         if n == 0 {
             return Ok(0);
         }
-        let r = unsafe { smb2_pread(self.conn.0, self.fh, buf.as_mut_ptr(), n, at) };
+        let r = unsafe { smb2_pread(self.conn(), self.fh, buf.as_mut_ptr(), n, at) };
         if r < 0 {
             self.broken = true;
-            bail!("read: {}", self.conn.error());
+            bail!("read: {}", self.conn.as_ref().map(Conn::error).unwrap_or_default());
         }
         Ok(r as usize)
     }
@@ -205,38 +190,21 @@ impl File {
 
 impl Drop for File {
     fn drop(&mut self) {
-        if !self.broken {
-            unsafe { smb2_close(self.conn.0, self.fh) };
+        let Some(conn) = self.conn.take() else { return };
+        if !self.broken && unsafe { smb2_close(conn.0, self.fh) } >= 0 {
+            POOL.give(&self.key, conn);
         }
-    }
-}
-
-impl std::io::Read for File {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        File::read(self, buf).map_err(std::io::Error::other)
-    }
-}
-
-impl std::io::Seek for File {
-    fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
-        let p = match to {
-            std::io::SeekFrom::Start(p) => p as i64,
-            std::io::SeekFrom::End(d) => self.size as i64 + d,
-            std::io::SeekFrom::Current(d) => self.pos as i64 + d,
-        };
-        if p < 0 {
-            return Err(std::io::Error::other("seek before the start"));
-        }
-        self.pos = p as u64;
-        Ok(self.pos)
     }
 }
 
 /// A folder's entries: (name, is a folder). Hidden entries are left out.
 pub fn list(path: &str) -> Result<Vec<(String, bool)>> {
     let (server, share, inner) = split(path)?;
-    let conn = Conn::open(server, share)?;
     let p = CString::new(inner)?;
+    POOL.with(&format!("{server}/{share}"), || Conn::open(server, share), |conn| list_on(conn, &p, path))
+}
+
+fn list_on(conn: &Conn, p: &CStr, path: &str) -> Result<Vec<(String, bool)>> {
     let dir = unsafe { smb2_opendir(conn.0, p.as_ptr()) };
     if dir.is_null() {
         bail!("list {path}: {}", conn.error());
@@ -258,18 +226,19 @@ pub fn list(path: &str) -> Result<Vec<(String, bool)>> {
     Ok(out)
 }
 
-pub fn is_dir(path: &str) -> bool {
-    stat(path).is_some_and(|(dir, _)| dir)
-}
-
 /// Whether a path is a folder, and its size; None when it isn't there (or can't be reached).
 pub fn stat(path: &str) -> Option<(bool, u64)> {
     let (server, share, inner) = split(path).ok()?;
-    let conn = Conn::open(server, share).ok()?;
-    if inner.is_empty() {
-        return Some((true, 0));
-    }
     let p = CString::new(inner).ok()?;
-    let mut st = Stat::default();
-    (unsafe { smb2_stat(conn.0, p.as_ptr(), &mut st) } == 0).then_some((st.kind == TYPE_DIRECTORY, st.size))
+    POOL.with(&format!("{server}/{share}"), || Conn::open(server, share), |conn| {
+        if inner.is_empty() {
+            return Ok((true, 0));
+        }
+        let mut st = Stat::default();
+        if unsafe { smb2_stat(conn.0, p.as_ptr(), &mut st) } != 0 {
+            bail!("{}", conn.error());
+        }
+        Ok((st.kind == TYPE_DIRECTORY, st.size))
+    })
+    .ok()
 }

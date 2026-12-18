@@ -89,6 +89,30 @@ pub fn find(d: &Device) -> Result<Renderer> {
     scan(Some(&is))?.into_iter().find(is).ok_or_else(|| anyhow!("{} did not answer: is it switched on and on this network?", d.label()))
 }
 
+/// Put what a search found into the settings: devices found before stay (one may only be
+/// switched off), and the one named as the output keeps that place under the name it has now
+/// (it may have been renamed, or named by its model) rather than being listed twice. Returns
+/// how many are new.
+pub fn merge(s: &mut crate::config::Settings, found: Vec<Renderer>) -> usize {
+    let mut new = 0;
+    let chosen = s.dlna_devices.iter().find(|d| d.name == s.dlna_renderer).map(|d| d.id.clone());
+    let same = |r: &&Renderer| chosen.as_ref().map_or_else(|| r.matches(&s.dlna_renderer), |id| *id == r.id);
+    if let Some(r) = found.iter().find(same).filter(|_| !s.dlna_renderer.is_empty()) {
+        s.dlna_renderer = r.name.clone();
+    }
+    for r in found {
+        let d = Device { id: r.id, name: r.name };
+        match s.dlna_devices.iter_mut().find(|x| x.id == d.id) {
+            Some(x) => *x = d,
+            None => {
+                s.dlna_devices.push(d);
+                new += 1;
+            }
+        }
+    }
+    new
+}
+
 /// Every renderer that answers within a few seconds, for the Settings window.
 pub fn devices() -> Result<Vec<Renderer>> {
     let mut all: Vec<Renderer> = Vec::new();

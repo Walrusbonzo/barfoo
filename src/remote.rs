@@ -315,11 +315,67 @@ fn route(method: &str, path: &str, body: &Value, tx: &Sender<Request>) -> Reply 
             return Ok(json!({}));
         }
         ("POST", ["api", "browse"]) => return browse(body["path"].as_str().unwrap_or("")),
+        ("POST", ["api", "dlna", "search"]) => return dlna_search(),
+        ("POST", ["api", "dlna", "forget"]) => return dlna_forget(body["id"].as_str().ok_or("id is required")?),
+        ("GET", ["api", "iso"]) => return Ok(iso_json()),
+        ("POST", ["api", "iso"]) => return iso_set(&body),
+        // The settings file changed (the Android app's Music sources): read it again. Adds and
+        // playback carry on.
+        ("POST", ["api", "reload"]) => {
+            crate::config::reload();
+            crate::vfs::drop_connections();
+            return Ok(json!({}));
+        }
         _ => return Err(format!("no such call: {method} {path}")),
     };
     let (reply, answer) = channel();
     tx.send(Request { call, reply }).map_err(|_| "player has gone away".to_string())?;
     answer.recv_timeout(Duration::from_secs(10)).map_err(|_| "player did not answer".to_string())?
+}
+
+/// Search the network for DLNA renderers (a few seconds) and add them to the outputs.
+fn dlna_search() -> Reply {
+    let found = crate::dlna::devices().map_err(|e| format!("{e:#}"))?;
+    let names: Vec<String> = found.iter().map(|r| r.name.clone()).collect();
+    let mut s = crate::config::settings();
+    let new = crate::dlna::merge(&mut s, found);
+    crate::config::save(&s).map_err(|e| format!("can't save the settings: {e}"))?;
+    Ok(json!({ "found": names, "new": new }))
+}
+
+/// Take a DLNA device off the outputs (until a search finds it again).
+fn dlna_forget(id: &str) -> Reply {
+    let mut s = crate::config::settings();
+    s.dlna_devices.retain(|d| d.id != id);
+    s.dlna_names.retain(|(d, _)| d != id);
+    crate::config::save(&s).map_err(|e| format!("can't save the settings: {e}"))?;
+    Ok(json!({}))
+}
+
+/// ISO Track Loading: the choices, with each list in the order the window shows it.
+fn iso_json() -> Value {
+    let p = crate::isoformat::prefs();
+    let known = crate::isoformat::known();
+    json!({
+        "all": p.all, "both": p.both,
+        "multi": crate::isoformat::ordered(&p.multi, &known, true),
+        "stereo": crate::isoformat::ordered(&p.stereo, &known, false),
+        // Both lists as one, as the Android app shows them when both are loaded.
+        "order": crate::isoformat::combined(&p),
+    })
+}
+
+fn iso_set(body: &Value) -> Reply {
+    let list = |k: &str| -> Vec<String> {
+        body[k].as_array().map(|a| a.iter().filter_map(|v| v.as_str()).filter(|l| crate::isoformat::Format::parse(l).is_some()).map(str::to_string).collect()).unwrap_or_default()
+    };
+    let (all, both) = (body["all"].as_bool().unwrap_or(false), body["both"].as_bool().unwrap_or(false));
+    if body["order"].is_array() {
+        crate::isoformat::save_combined(all, both, list("order"));
+    } else {
+        crate::isoformat::save(crate::isoformat::Prefs { all, both, multi: list("multi"), stereo: list("stereo") });
+    }
+    Ok(iso_json())
 }
 
 /// The DLNA device with this id, from those found in Settings.
@@ -330,7 +386,7 @@ fn listed(id: &str) -> Result<Device, String> {
 /// Resolve a path from the app, refusing anything outside the library folders.
 fn allowed(path: &str) -> Result<PathBuf, String> {
     if crate::vfs::is_remote(path) {
-        // No `..` gets this far (smb::split refuses it), so a prefix check is enough.
+        // No `..` (the share readers refuse it too), so a prefix check is enough.
         let path = path.trim_end_matches('/');
         let inside = crate::config::library().iter().any(|r| {
             let r = r.to_string_lossy();
@@ -359,7 +415,12 @@ fn plain(p: PathBuf) -> PathBuf {
 fn browse(path: &str) -> Reply {
     let entry = |p: &Path| json!({ "name": p.file_name().unwrap_or(p.as_os_str()).to_string_lossy(), "path": p.to_string_lossy() });
     if path.is_empty() {
-        let roots: Vec<Value> = crate::config::library().iter().filter(|r| crate::vfs::is_dir(&r.to_string_lossy())).map(|r| entry(r)).collect();
+        // A share is listed even when it can't be reached: opening it says why.
+        let shown = |r: &PathBuf| {
+            let s = r.to_string_lossy();
+            crate::vfs::is_remote(&s) || crate::vfs::is_dir(&s)
+        };
+        let roots: Vec<Value> = crate::config::library().iter().filter(|r| shown(r)).map(|r| entry(r)).collect();
         return Ok(json!({ "path": "", "parent": Value::Null, "dirs": roots, "files": [] }));
     }
     let dir = allowed(path)?;

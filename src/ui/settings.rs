@@ -195,24 +195,7 @@ impl Devices {
     /// Add what a search found. Devices found before stay: one may only be switched off.
     fn add(self: &Rc<Self>, found: Vec<crate::dlna::Renderer>) -> String {
         let mut s = config::settings();
-        let mut new = 0;
-        // The one named as the output keeps that place under the name it has now (it may have
-        // been renamed, or named by its model), rather than being listed twice.
-        let chosen = s.dlna_devices.iter().find(|d| d.name == s.dlna_renderer).map(|d| d.id.clone());
-        let same = |r: &&crate::dlna::Renderer| chosen.as_ref().map_or_else(|| r.matches(&s.dlna_renderer), |id| *id == r.id);
-        if let Some(r) = found.iter().find(same).filter(|_| !s.dlna_renderer.is_empty()) {
-            s.dlna_renderer = r.name.clone();
-        }
-        for r in found {
-            let d = crate::dlna::Device { id: r.id, name: r.name };
-            match s.dlna_devices.iter_mut().find(|x| x.id == d.id) {
-                Some(x) => *x = d,
-                None => {
-                    s.dlna_devices.push(d);
-                    new += 1;
-                }
-            }
-        }
+        let new = crate::dlna::merge(&mut s, found);
         match (self.save(s), new) {
             (false, _) => String::new(),
             (_, 0) => "No new devices.".to_string(),

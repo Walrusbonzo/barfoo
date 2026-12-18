@@ -67,6 +67,19 @@ data class Entry(val name: String, val path: String)
 
 data class Folder(val path: String, val parent: String?, val dirs: List<Entry>, val files: List<Entry>)
 
+/**
+ * ISO Track Loading: which versions of a disc are added. [all] lists every version; otherwise
+ * the top format of [multi] the disc has, and with [both] the top one of [stereo] too.
+ */
+data class IsoPrefs(
+    val all: Boolean, val both: Boolean, val multi: List<String>, val stereo: List<String>,
+    /** Both lists as one (stereo after multi-channel unless rearranged), shown when [both] is set. */
+    val order: List<String> = multi + stereo,
+)
+
+/** A DLNA search: the names of the renderers that answered, and how many were new. */
+data class DlnaFound(val names: List<String>, val new: Int)
+
 private fun track(o: JSONObject) = Track(
     o.getLong("id"), o.getString("title"), o.getString("artist"), o.getString("album"),
     o.getString("track"), o.getString("year"), o.getDouble("duration"), o.getString("codec"),
@@ -198,4 +211,35 @@ class Api(private val player: Player) {
     fun clear(playlist: Long) = post("playlists/$playlist/clear")
     fun add(playlist: Long, paths: List<String>) = post("playlists/$playlist/add", "paths" to JSONArray(paths))
     fun remove(playlist: Long, ids: List<Long>) = post("playlists/$playlist/remove", "ids" to JSONArray(ids))
+
+    /** Search the network for DLNA renderers (a few seconds); they join the outputs. */
+    fun dlnaSearch(): DlnaFound {
+        val o = JSONObject(call("POST", "dlna/search"))
+        val names = o.getJSONArray("found")
+        return DlnaFound((0 until names.length()).map { names.getString(it) }, o.getInt("new"))
+    }
+
+    fun dlnaForget(device: Device) = post("dlna/forget", "id" to device.id)
+
+    private fun isoPrefs(o: JSONObject): IsoPrefs {
+        fun list(k: String) = o.getJSONArray(k).let { a -> (0 until a.length()).map { a.getString(it) } }
+        val (multi, stereo) = list("multi") to list("stereo")
+        // An older barfoo has no combined order.
+        val order = if (o.has("order")) list("order") else multi + stereo
+        return IsoPrefs(o.getBoolean("all"), o.getBoolean("both"), multi, stereo, order)
+    }
+
+    fun iso(): IsoPrefs = isoPrefs(JSONObject(call("GET", "iso")))
+
+    fun setIso(p: IsoPrefs): IsoPrefs = isoPrefs(
+        JSONObject(
+            call(
+                "POST", "iso",
+                JSONObject().put("all", p.all).put("both", p.both).apply {
+                    // The one list when both kinds are loaded; the multi-channel list on its own otherwise.
+                    if (p.both) put("order", JSONArray(p.order)) else put("multi", JSONArray(p.multi)).put("stereo", JSONArray(p.stereo))
+                },
+            ),
+        ),
+    )
 }

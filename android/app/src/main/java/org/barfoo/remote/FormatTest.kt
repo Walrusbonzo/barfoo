@@ -37,14 +37,16 @@ import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.delay
+import androidx.compose.ui.text.style.TextOverflow
 import kotlinx.coroutines.launch
 
 /**
  * The format test, answered from the room the music is in. barfoo runs it, on the renderer its
- * settings name, and waits at each question; its own window shows the same test.
+ * settings name, and waits at each question; its own window shows the same test. Opened for
+ * one renderer ([fixed]: Player mode's Settings), it tests that one and offers no other.
  */
 @Composable
-fun FormatTestScreen(remote: Remote, close: () -> Unit) {
+fun FormatTestScreen(remote: Remote, fixed: Device? = null, close: () -> Unit) {
     var test by remember { mutableStateOf<FormatTest?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
     var quick by remember { mutableStateOf(true) }
@@ -52,7 +54,7 @@ fun FormatTestScreen(remote: Remote, close: () -> Unit) {
     // The last question answered here: its buttons are off until the next one.
     var answered by remember { mutableStateOf(-1L) }
     val devices = remote.status?.devices ?: listOf()
-    var chosen by remember { mutableStateOf<Device?>(null) }
+    var chosen by remember { mutableStateOf(fixed) }
     // Until one is chosen here, the one in use.
     val device = chosen ?: remote.status?.device
     val scope = rememberCoroutineScope()
@@ -96,7 +98,13 @@ fun FormatTestScreen(remote: Remote, close: () -> Unit) {
     Column(Modifier.fillMaxSize()) {
         Row(Modifier.padding(4.dp), verticalAlignment = Alignment.CenterVertically) {
             TextButton(onClick = close) { Text("←", style = MaterialTheme.typography.titleLarge) }
-            Text("Test formats", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+            Text(
+                if (fixed != null) "Test formats on ${fixed.name}" else "Test formats",
+                style = MaterialTheme.typography.titleMedium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
             if (running) {
                 TextButton(enabled = t?.stage != "stopping", onClick = { send { it.stopTest() } }) { Text("Stop test") }
             }
@@ -113,7 +121,7 @@ fun FormatTestScreen(remote: Remote, close: () -> Unit) {
                         "What is found is kept as you go, so you can stop and carry on another time.",
                 )
                 Text("It plays at the current volume: check it before you start.", color = MaterialTheme.colorScheme.error)
-                if (devices.size > 1) {
+                if (fixed == null && devices.size > 1) {
                     devices.forEach { d ->
                         Row(
                             Modifier.fillMaxWidth().selectable(selected = d == device, role = Role.RadioButton) { chosen = d },

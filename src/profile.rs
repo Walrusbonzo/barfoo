@@ -16,7 +16,7 @@ use crate::track::Track;
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, RwLock};
@@ -580,7 +580,7 @@ impl Tester<'_> {
         order.sort_by_key(|t| t.duration < 20.0);
         // A DTS-CD rip says it is 16-bit PCM and is not: no test of that format.
         // Files that have gone (an unplugged disk, a moved folder) can't be tried.
-        let there = order.into_iter().take(LOOK).filter(|t| Path::new(&t.path).exists());
+        let there = order.into_iter().take(LOOK).filter(|t| crate::vfs::exists(&t.path));
         there.filter(|t| !crate::httpd::disguised_dts(t)).take(n).map(|t| Arc::new(t.clone())).collect()
     }
 

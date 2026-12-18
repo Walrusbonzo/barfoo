@@ -145,5 +145,27 @@ with `BARFOO_LISTEN=127.0.0.1` (no mDNS, nothing reachable from the network) and
 - FFmpeg finds libsoxr by `-I`/`-L` paths relative to its build folder: FFmpeg keeps its
   configure options in libavutil, so absolute ones would hold the home folder. (`LIBRARY_PATH`
   doesn't work: clang ignores it when cross-compiling to ARM.)
-- Not on Android yet: NFS, the helper programs
-  (conversion, tag writing), DLNA renderer discovery from the app.
+- NFS: paths `nfs://server/export/...`, read by libnfs ([src/nfs.rs](src/nfs.rs)), v4.2, 4.1, 4.0, then 3. The
+  export isn't in the path, so `nfs_export = //server/export` lines say where each ends. SMB and
+  NFS files are both `vfs::Source`s; `vfs::Remote` keeps the position and reads 1 MiB ahead.
+  The server must accept unprivileged ports (Linux exports: `insecure`): apps can't bind below 1024.
+- libnfs's timeout covers requests, not connecting: `nfs::Conn::reachable` checks port 2049
+  answers within 5 s first, or a mount waits for ever when packets are dropped (Android drops
+  a background app's, so test engines started by hand with the app in the foreground).
+- Share connections are pooled (`vfs::Pool`, a minute idle at most); a pooled one that fails is
+  retried on a new one. Listing a folder costs a round trip, not a mount.
+- The app changes the engine's settings file and then calls `POST /api/reload`, so adds and
+  playback carry on; it restarts the engine only if that call fails.
+- Player mode's ⋮ → Settings… holds DLNA devices (`POST /api/dlna/search`, `/api/dlna/forget`:
+  the same search and merge as the Linux Settings window, `dlna::merge`), Music sources, ISO
+  Track Loading (`GET`/`POST /api/iso`, saved with `isoformat::save` as the window does; with
+  Multi-channel and Stereo ticked the app shows one list, `isoformat::combined`, whose
+  arrangement is kept as `iso.order` and split back into the two lists). Each
+  DLNA device has its own Test formats button, which opens the test for that device only.
+  `EngineService` holds a multicast lock for the DLNA search. Player mode's outputs are "This
+  device" and the found renderers by name: no generic DLNA entry.
+- The app uses its own colours (`LightColors`/`DarkColors` in Ui.kt), not Android's wallpaper
+  colours, which can be too faint: keep white text on the primary blue at 4.5:1 or better.
+- Code that checks a track's file is there uses `vfs::exists`, not `Path::exists`, or every
+  file on a share looks missing (the format test once failed that way).
+- Not on Android yet: the helper programs (conversion, tag writing).

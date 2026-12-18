@@ -15,6 +15,8 @@ mod errlog;
 mod isoformat;
 mod metabase;
 mod mp3fix;
+#[cfg(target_os = "android")]
+mod nfs;
 #[cfg(feature = "gui")]
 mod musicbrainz;
 mod fileops;

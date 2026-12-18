@@ -1,6 +1,6 @@
 #!/bin/sh
-# Builds the C libraries Player mode needs (libbluray, libsoxr, FFmpeg, libsmb2) for one
-# Android ABI.
+# Builds the C libraries Player mode needs (libbluray, libsoxr, FFmpeg, libsmb2, libnfs) for
+# one Android ABI.
 #
 #   android/native/build-deps.sh arm64-v8a     (phones and tablets)
 #   android/native/build-deps.sh x86_64        (the emulator)
@@ -16,6 +16,7 @@ NDK=${NDK:-$(ls -d "$HOME"/Android/ndk/* | sort -V | tail -1)}
 API=26
 FFMPEG=ffmpeg-9.1
 SMB2=libsmb2-6.0.0
+NFS=libnfs-libnfs-8.1.0
 BLURAY=libbluray-1.5.0
 UDFREAD=libudfread-1.2.0
 SOXR=soxr-0.1.3-Source
@@ -118,5 +119,18 @@ cmake "$DEPS/src/$SMB2" -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolcha
     -DCMAKE_C_FLAGS="-include errno.h" -DBUILD_SHARED_LIBS=OFF -DENABLE_EXAMPLES=OFF -DCMAKE_INSTALL_PREFIX="$OUT" >/dev/null
 make -j"$JOBS"
 make install >/dev/null
+
+# libnfs (NFS v3 and v4 client): static, linked into barfoo. No RPC-with-TLS.
+if [ ! -e "$OUT/lib/libnfs.a" ]; then
+rm -rf "$BUILD/nfs"
+mkdir -p "$BUILD/nfs"
+cd "$BUILD/nfs"
+cmake "$DEPS/src/$NFS" -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
+    -DANDROID_ABI=$ABI -DANDROID_PLATFORM=android-$API -DCMAKE_BUILD_TYPE=Release \
+    -DBUILD_SHARED_LIBS=OFF -DENABLE_TLS=OFF -DENABLE_UTILS=OFF -DENABLE_EXAMPLES=OFF \
+    -DENABLE_TESTS=OFF -DENABLE_DOCUMENTATION=OFF -DCMAKE_INSTALL_PREFIX="$OUT" >/dev/null
+make -j"$JOBS"
+make install >/dev/null
+fi
 
 echo "Built into $OUT"

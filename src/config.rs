@@ -86,6 +86,8 @@ pub struct Settings {
     pub dlna_names: Vec<(String, String)>,
     /// Logins for SMB shares read by barfoo itself (Android): (`//server/share`, user, password).
     pub smb_logins: Vec<(String, String, String)>,
+    /// NFS exports read by barfoo itself (Android): `//server/export`.
+    pub nfs_exports: Vec<String>,
 }
 
 impl Settings {
@@ -96,6 +98,7 @@ impl Settings {
                 "library" if !v.is_empty() => s.library.push(v),
                 "device" => s.device = v,
                 "dlna_renderer" => s.dlna_renderer = v,
+                "nfs_export" if !v.is_empty() => s.nfs_exports.push(v),
                 "smb_login" => {
                     let mut f = v.splitn(3, " | ");
                     if let (Some(share), Some(user), Some(pw)) = (f.next(), f.next(), f.next()) {
@@ -140,6 +143,9 @@ impl Settings {
         for (share, user, pw) in &self.smb_logins {
             t += &format!("smb_login = {share} | {user} | {pw}\n");
         }
+        for e in &self.nfs_exports {
+            t += &format!("nfs_export = {e}\n");
+        }
         t
     }
 }
@@ -154,6 +160,12 @@ pub fn settings() -> Settings {
     let s = std::fs::read_to_string(path()).map(|t| Settings::from_text(&t)).unwrap_or_default();
     *SETTINGS.write().unwrap() = Some(s.clone());
     s
+}
+
+/// Read the settings file again the next time they are asked for (another program, the
+/// Android app, changed it).
+pub fn reload() {
+    *SETTINGS.write().unwrap() = None;
 }
 
 /// Save the settings to the file and use them from now on.
@@ -265,6 +277,18 @@ pub fn smb_login(server: &str, share: &str) -> Option<(String, String)> {
     settings().smb_logins.into_iter().find(|(s, _, _)| s.trim_end_matches('/').eq_ignore_ascii_case(&want)).map(|(_, u, p)| (u, p))
 }
 
+/// The NFS exports set for a server (`nfs_export = //server/export`), as `/export`.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub fn nfs_exports(server: &str) -> Vec<String> {
+    settings()
+        .nfs_exports
+        .iter()
+        .filter_map(|e| e.strip_prefix("//")?.split_once('/'))
+        .filter(|(s, _)| s.eq_ignore_ascii_case(server))
+        .map(|(_, e)| format!("/{e}"))
+        .collect()
+}
+
 /// XDG_MUSIC_DIR from `user-dirs.dirs`, else ~/Music.
 pub fn music_dir() -> PathBuf {
     std::fs::read_to_string(config_home().join("user-dirs.dirs"))
@@ -292,7 +316,7 @@ mod tests {
 
     #[test]
     fn settings_round_trip() {
-        let s = Settings { library: vec!["~/Music".into(), "/mnt/a b #2".into()], device: "hw:0,3".into(), dlna_renderer: "My Amp".into(), dlna_devices: vec![crate::dlna::Device { id: "uuid:1-2".into(), name: "My Amp = big | loud (X1)".into() }], dlna_names: vec![("uuid:1-2".into(), "Den | é = 1".into())], smb_logins: vec![("//nas/music".into(), "me".into(), "p | w = 2".into())] };
+        let s = Settings { library: vec!["~/Music".into(), "/mnt/a b #2".into()], device: "hw:0,3".into(), dlna_renderer: "My Amp".into(), dlna_devices: vec![crate::dlna::Device { id: "uuid:1-2".into(), name: "My Amp = big | loud (X1)".into() }], dlna_names: vec![("uuid:1-2".into(), "Den | é = 1".into())], smb_logins: vec![("//nas/music".into(), "me".into(), "p | w = 2".into())], nfs_exports: vec!["//nas/srv/music".into()] };
         assert_eq!(Settings::from_text(&s.to_text()), s);
         let odd = Settings { dlna_devices: vec![crate::dlna::Device { id: "a".into(), name: "b\ndevice = c".into() }], ..Default::default() };
         assert_eq!(Settings::from_text(&odd.to_text()).device, "");

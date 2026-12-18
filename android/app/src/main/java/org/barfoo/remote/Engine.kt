@@ -29,8 +29,12 @@ object Engine {
 
     private fun configFile(context: Context) = File(home(context), ".config/barfoo/config")
 
-    /** Where music comes from: library folders, local or `smb://server/share/folder`. */
-    data class Sources(val folders: List<String>, val logins: List<Login>)
+    /**
+     * Where music comes from: library folders, local, `smb://server/share/folder` or
+     * `nfs://server/export/folder`; logins for SMB shares; and the NFS exports (`//server/export`),
+     * which tell barfoo where an export ends in a path.
+     */
+    data class Sources(val folders: List<String>, val logins: List<Login>, val exports: List<String> = listOf())
 
     /** A share's login, as barfoo's settings keep it. */
     data class Login(val share: String, val user: String, val password: String)
@@ -45,19 +49,20 @@ object Engine {
             val f = v.split(" | ", limit = 3)
             if (f.size == 3) Login(f[0], f[1], f[2]) else null
         }
-        return Sources(values("library"), logins)
+        return Sources(values("library"), logins, values("nfs_export"))
     }
 
     /**
      * Save the sources into barfoo's settings file, keeping every other setting in it, and
-     * restart the engine so it reads them.
+     * have the engine read them again. It keeps running, so an add or playback carries on;
+     * only when it doesn't answer is it restarted.
      */
     fun saveSources(context: Context, s: Sources) {
         val f = configFile(context)
         f.parentFile?.mkdirs()
         val kept = (if (f.exists()) f.readLines() else listOf()).filter { l ->
             val k = l.substringBefore('=').trim().lowercase()
-            k != "library" && k != "smb_login"
+            k != "library" && k != "smb_login" && k != "nfs_export"
         }
         // Nothing typed may start a line of its own.
         fun clean(v: String) = v.replace(Regex("[\\r\\n]"), " ")
@@ -65,11 +70,28 @@ object Engine {
             kept.forEach { appendLine(it) }
             s.folders.forEach { appendLine("library = ${clean(it)}") }
             s.logins.forEach { appendLine("smb_login = ${clean(it.share)} | ${clean(it.user)} | ${clean(it.password)}") }
+            s.exports.forEach { appendLine("nfs_export = ${clean(it)}") }
         }
         val tmp = File(f.path + ".tmp")
         tmp.writeText(text)
         tmp.renameTo(f)
-        if (EngineService.running) restart(context)
+        if (EngineService.running) {
+            val app = context.applicationContext
+            Thread {
+                val reloaded = runCatching {
+                    val c = java.net.URL("${player.base}/reload").openConnection() as java.net.HttpURLConnection
+                    c.requestMethod = "POST"
+                    c.connectTimeout = 2000
+                    c.readTimeout = 5000
+                    c.doOutput = true
+                    c.outputStream.use { it.write("{}".toByteArray()) }
+                    val ok = c.responseCode == 200
+                    c.disconnect()
+                    ok
+                }.getOrDefault(false)
+                if (!reloaded) restart(app)
+            }.start()
+        }
     }
 
     fun start(context: Context) {
@@ -100,6 +122,8 @@ class EngineService : Service() {
     private var process: Process? = null
     private var wake: PowerManager.WakeLock? = null
     private var wifi: WifiManager.WifiLock? = null
+    /** DLNA renderers answer a search on the network's multicast address. */
+    private var multicast: WifiManager.MulticastLock? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -113,6 +137,8 @@ class EngineService : Service() {
         @Suppress("DEPRECATION")
         wifi = (applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager)
             .createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "barfoo:engine").apply { acquire() }
+        multicast = (applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager)
+            .createMulticastLock("barfoo:dlna").apply { setReferenceCounted(false); acquire() }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -130,6 +156,7 @@ class EngineService : Service() {
         kill()
         wake?.takeIf { it.isHeld }?.release()
         wifi?.takeIf { it.isHeld }?.release()
+        multicast?.takeIf { it.isHeld }?.release()
         super.onDestroy()
     }
 
