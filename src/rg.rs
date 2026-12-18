@@ -162,6 +162,51 @@ pub fn album_key(mode: Mode, t: &Track, f: &Fields) -> Option<String> {
     }
 }
 
+/// Where a held peak lands: -0.01 dB, so the peak tag's rounding and a converter's dither
+/// (±1 step) don't take it over full scale.
+const HOLD_TO: f64 = 0.998_849;
+
+/// The gain factor a track's ReplayGain tags give: album gain when `album` and it has one,
+/// else track gain; with `hold`, lowered so the peak doesn't clip. None without ReplayGain
+/// tags. The text says what was applied ("album gain -6.20 dB, held to -4.10 dB by the peak").
+pub fn factor(tags: &Fields, album: bool, hold: bool) -> Option<(f64, String)> {
+    let num = |k: &str| tags.get(k).and_then(|v| v.trim().trim_end_matches("dB").trim().parse::<f64>().ok());
+    let (g, p, which) = match (album, num("replaygain_album_gain")) {
+        (true, Some(g)) => (g, num("replaygain_album_peak"), "album"),
+        _ => (num("replaygain_track_gain")?, num("replaygain_track_peak"), "track"),
+    };
+    let mut factor = 10f64.powf(g / 20.0);
+    let mut note = format!("{which} gain {g:+.2} dB");
+    if let Some(p) = p.filter(|p| hold && *p > 0.0) {
+        if factor * p > HOLD_TO {
+            factor = HOLD_TO / p;
+            note.push_str(&format!(", held to {:+.2} dB by the peak", 20.0 * factor.log10()));
+        }
+    }
+    Some((factor, note))
+}
+
+/// Album gain and peak for each track: tracks with the same key are one album, its gain gated
+/// over all their blocks together. None for a track without a key (or a measurement).
+pub fn albums(keys: &[Option<String>], measures: &[Option<&Measure>]) -> Vec<Option<(Option<f64>, f64)>> {
+    let mut groups: std::collections::BTreeMap<&str, Vec<usize>> = std::collections::BTreeMap::new();
+    for (i, k) in keys.iter().enumerate() {
+        if let (Some(k), Some(Some(_))) = (k, measures.get(i)) {
+            groups.entry(k.as_str()).or_default().push(i);
+        }
+    }
+    let mut out = vec![None; keys.len()];
+    for members in groups.values() {
+        let blocks: Vec<f64> = members.iter().flat_map(|&i| measures[i].unwrap().blocks.iter().copied()).collect();
+        let peak = members.iter().map(|&i| measures[i].unwrap().peak).fold(0.0, f64::max);
+        let g = gain(&blocks);
+        for &i in members {
+            out[i] = Some((g, peak));
+        }
+    }
+    out
+}
+
 pub enum Progress {
     At(usize, f64),
     Done(usize, Result<Measure, String>),
@@ -198,6 +243,42 @@ pub fn spawn(tracks: Vec<Track>, cancel: Arc<AtomicBool>) -> Receiver<Progress> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gain_factor() {
+        let tags: Fields = [
+            ("replaygain_track_gain", "-6.00 dB"),
+            ("replaygain_track_peak", "0.5"),
+            ("replaygain_album_gain", "+12.00 dB"),
+            ("replaygain_album_peak", "0.5"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        let (f, note) = factor(&tags, false, true).unwrap();
+        assert!((20.0 * f.log10() + 6.0).abs() < 1e-9, "{note}");
+        // +12 dB on a peak of 0.5 would clip: held to +6.01 dB (just under 1 / 0.5), unless
+        // asked not to.
+        let (f, note) = factor(&tags, true, true).unwrap();
+        assert!((f - 2.0 * HOLD_TO).abs() < 1e-9 && note.contains("+6.01"), "{note}");
+        let (f, _) = factor(&tags, true, false).unwrap();
+        assert!((20.0 * f.log10() - 12.0).abs() < 1e-9);
+        // No album gain: the track gain; no tags at all: nothing.
+        let track_only: Fields = tags.iter().filter(|(k, _)| k.contains("track")).map(|(k, v)| (k.clone(), v.clone())).collect();
+        assert!(factor(&track_only, true, true).unwrap().1.starts_with("track"));
+        assert!(factor(&Fields::new(), false, true).is_none());
+    }
+
+    #[test]
+    fn album_groups() {
+        let m = |peak: f64| Measure { blocks: vec![1e-3; 40], peak };
+        let (a, b, c) = (m(0.5), m(0.9), m(0.2));
+        let keys = vec![Some("x".to_string()), Some("x".to_string()), None];
+        let out = albums(&keys, &[Some(&a), Some(&b), Some(&c)]);
+        assert_eq!(out[0].map(|x| x.1), Some(0.9));
+        assert_eq!(out[0], out[1]);
+        assert!(out[2].is_none());
+    }
 
     #[test]
     fn reference_tone() {

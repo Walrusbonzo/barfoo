@@ -10,7 +10,7 @@ use gtk::prelude::*;
 use gtk::{gio, glib};
 use gtk4 as gtk;
 use std::cell::Cell;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -468,30 +468,13 @@ pub fn replaygain(ui: &Rc<Ui>, mode: Mode) {
 
 fn show_results(ui: &Rc<Ui>, mode: Mode, tracks: &[Track], results: &[Option<Result<rg::Measure, String>>]) {
     // Album groups by the chosen rule; album gain gates all of an album's blocks together.
-    let mut albums: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-    if mode != Mode::Tracks {
-        for (i, t) in tracks.iter().enumerate() {
-            if let Some(Some(Ok(_))) = results.get(i) {
-                let key = rg::album_key(mode, t, &tags::fields(t)).unwrap_or_default();
-                albums.entry(key).or_default().push(i);
-            }
-        }
-    }
-    let mut album_of: HashMap<usize, (Option<f64>, f64)> = HashMap::new();
-    for members in albums.values() {
-        let mut blocks = Vec::new();
-        let mut peak = 0.0f64;
-        for &i in members {
-            if let Some(Some(Ok(m))) = results.get(i) {
-                blocks.extend_from_slice(&m.blocks);
-                peak = peak.max(m.peak);
-            }
-        }
-        let g = rg::gain(&blocks);
-        for &i in members {
-            album_of.insert(i, (g, peak));
-        }
-    }
+    let measures: Vec<Option<&rg::Measure>> = results.iter().map(|r| r.as_ref().and_then(|r| r.as_ref().ok())).collect();
+    let keys: Vec<Option<String>> = tracks
+        .iter()
+        .enumerate()
+        .map(|(i, t)| measures.get(i).copied().flatten().and_then(|_| rg::album_key(mode, t, &tags::fields(t))))
+        .collect();
+    let album_of = rg::albums(&keys, &measures);
 
     let win = window(ui, "ReplayGain scan results", 900, 480);
     let root = padded(8);
@@ -513,7 +496,7 @@ fn show_results(ui: &Rc<Ui>, mode: Mode, tracks: &[Track], results: &[Option<Res
         match results.get(i) {
             Some(Some(Ok(m))) => {
                 let tg = rg::gain(&m.blocks);
-                let album = album_of.get(&i);
+                let album = album_of.get(i).and_then(|a| a.as_ref());
                 let cells = [
                     tg.map(rg::fmt_gain).unwrap_or("-".into()),
                     rg::fmt_peak(m.peak),

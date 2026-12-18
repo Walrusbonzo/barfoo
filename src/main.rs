@@ -94,6 +94,18 @@ fn main() {
                 folder: Some(PathBuf::from(&args[6])),
                 pattern: convert::DEFAULT_PATTERN.into(),
                 overwrite: true,
+                // BARFOO_INPUT_GAIN=track|album, BARFOO_SCAN_OUTPUT=tracks|albums.
+                input_gain: match std::env::var("BARFOO_INPUT_GAIN").as_deref() {
+                    Ok("track") => convert::InputGain::Track,
+                    Ok("album") => convert::InputGain::Album,
+                    _ => convert::InputGain::Off,
+                },
+                prevent_clipping: std::env::var("BARFOO_GAIN_CLIP").is_err(),
+                scan_output: match std::env::var("BARFOO_SCAN_OUTPUT").as_deref() {
+                    Ok("tracks") => convert::OutputScan::Tracks,
+                    Ok("albums") => convert::OutputScan::Albums,
+                    _ => convert::OutputScan::Off,
+                },
             };
             let tracks: Vec<_> = scan::expand(&args[7..].iter().map(PathBuf::from).collect::<Vec<_>>())
                 .iter()
@@ -105,7 +117,8 @@ fn main() {
                 match p {
                     convert::Progress::Done(i, r) => println!("{} -> {r:?}", tracks[i].path),
                     convert::Progress::Finished => break,
-                    convert::Progress::At(..) => {}
+                    convert::Progress::Scanned(i, r) => println!("{} scan: {r:?}", tracks[i].path),
+                    convert::Progress::At(..) | convert::Progress::Scanning(_) => {}
                 }
             }
         }

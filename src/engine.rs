@@ -789,28 +789,12 @@ impl Engine {
             return (1.0, String::new());
         }
         let Ok(tags) = crate::tags::read_t(t) else { return (1.0, String::new()) };
-        let num = |k: &str| tags.get(k).and_then(|v| v.trim().trim_end_matches("dB").trim().parse::<f64>().ok());
         let album = match self.gain_mode {
             Gain::Album => true,
             Gain::Auto => !self.shuffle,
             _ => false,
         };
-        let (g, p, which) = match (album, num("replaygain_album_gain")) {
-            (true, Some(g)) => (g, num("replaygain_album_peak"), "album"),
-            _ => match num("replaygain_track_gain") {
-                Some(g) => (g, num("replaygain_track_peak"), "track"),
-                None => return (1.0, "no ReplayGain info".into()),
-            },
-        };
-        let mut factor = 10f64.powf(g / 20.0);
-        let mut note = format!("{which} gain {g:+.2} dB");
-        if let Some(p) = p.filter(|p| *p > 0.0) {
-            if factor * p > 1.0 {
-                factor = 1.0 / p;
-                note.push_str(&format!(", held to {:+.2} dB by the peak", 20.0 * factor.log10()));
-            }
-        }
-        (factor, note)
+        crate::rg::factor(&tags, album, true).unwrap_or_else(|| (1.0, "no ReplayGain info".into()))
     }
 
     fn emit(&self, e: Event) {

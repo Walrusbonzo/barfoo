@@ -78,6 +78,27 @@ pub const LAYOUTS: [(&str, &[i32]); 5] = [
 pub const RATES: [u32; 8] = [44100, 48000, 88200, 96000, 176400, 192000, 352800, 384000];
 pub const BITS: [u8; 3] = [16, 24, 32];
 
+/// ReplayGain applied to the audio before it reaches the encoder, from the source's tags.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum InputGain {
+    #[default]
+    Off,
+    Track,
+    /// Album gain, or track gain for a track without one.
+    Album,
+}
+
+/// A ReplayGain scan of the converted files, written into their tags.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum OutputScan {
+    #[default]
+    Off,
+    /// Track gain and peak.
+    Tracks,
+    /// Track gain, and album gain for the files of each album (by tags, as "Scan as albums").
+    Albums,
+}
+
 #[derive(Clone, Debug)]
 pub struct Settings {
     pub codec: Codec,
@@ -95,6 +116,10 @@ pub struct Settings {
     /// Title-formatting pattern for the file name; '/' makes folders.
     pub pattern: String,
     pub overwrite: bool,
+    pub input_gain: InputGain,
+    /// Lower the input gain so the source's peak doesn't clip.
+    pub prevent_clipping: bool,
+    pub scan_output: OutputScan,
 }
 
 pub const DEFAULT_PATTERN: &str = "%album artist%/[%date% - ]%album%/[%discnumber%.]%tracknumber%. %title%";
@@ -104,6 +129,10 @@ pub enum Progress {
     At(usize, f64),
     /// Job index and the output file, or why it failed. `Ok` may carry a note.
     Done(usize, Result<(PathBuf, String), String>),
+    /// The ReplayGain scan of the converted files, after the last one: how far (0 to 1).
+    Scanning(f64),
+    /// A converted file's scan: what was written to its tags, or why not.
+    Scanned(usize, Result<String, String>),
     Finished,
 }
 
@@ -124,8 +153,11 @@ pub fn spawn(tracks: Vec<Track>, settings: Settings, cancel: Arc<AtomicBool>) ->
     let tracks = Arc::new(tracks);
     let next = Arc::new(AtomicUsize::new(0));
     let running = Arc::new(AtomicUsize::new(threads));
+    // The converted files, for the scan after the last one.
+    let outputs: Arc<std::sync::Mutex<Vec<Option<PathBuf>>>> = Arc::new(std::sync::Mutex::new(vec![None; tracks.len()]));
     for _ in 0..threads {
-        let (tracks, next, running, tx, cancel, s) = (tracks.clone(), next.clone(), running.clone(), tx.clone(), cancel.clone(), settings.clone());
+        let (tracks, next, running, tx, cancel, s, outputs) =
+            (tracks.clone(), next.clone(), running.clone(), tx.clone(), cancel.clone(), settings.clone(), outputs.clone());
         std::thread::spawn(move || {
             loop {
                 let i = next.fetch_add(1, Ordering::SeqCst);
@@ -135,14 +167,106 @@ pub fn spawn(tracks: Vec<Track>, settings: Settings, cancel: Arc<AtomicBool>) ->
                 let r = convert(&tracks[i], &s, &cancel, &|f| {
                     let _ = tx.send(Progress::At(i, f));
                 });
+                if let Ok((path, _)) = &r {
+                    outputs.lock().unwrap()[i] = Some(path.clone());
+                }
                 let _ = tx.send(Progress::Done(i, r.map_err(|e| format!("{e:#}"))));
             }
             if running.fetch_sub(1, Ordering::SeqCst) == 1 {
+                if s.scan_output != OutputScan::Off && !cancel.load(Ordering::Relaxed) {
+                    let outputs = std::mem::take(&mut *outputs.lock().unwrap());
+                    scan_outputs(&outputs, s.scan_output, &cancel, &tx);
+                }
                 let _ = tx.send(Progress::Finished);
             }
         });
     }
     rx
+}
+
+/// Measure the converted files' loudness and write ReplayGain tags into them: track gain, and
+/// with `Albums` album gain for the files of each album (by tags). `outputs` is by job.
+fn scan_outputs(outputs: &[Option<PathBuf>], mode: OutputScan, cancel: &Arc<AtomicBool>, tx: &std::sync::mpsc::Sender<Progress>) {
+    // The converted files as tracks, and which job each is.
+    let mut jobs = Vec::new();
+    let mut tracks = Vec::new();
+    for (i, p) in outputs.iter().enumerate() {
+        let Some(p) = p else { continue };
+        let path = p.to_string_lossy();
+        match crate::decode::probe_file(&path).map(|t| t.into_iter().next()) {
+            Ok(Some(t)) => {
+                jobs.push(i);
+                tracks.push(t);
+            }
+            Ok(None) => {
+                let _ = tx.send(Progress::Scanned(i, Err("no audio found to scan".into())));
+            }
+            Err(e) => {
+                let _ = tx.send(Progress::Scanned(i, Err(format!("{e:#}"))));
+            }
+        }
+    }
+    if tracks.is_empty() {
+        return;
+    }
+    let n = tracks.len();
+    let rx = crate::rg::spawn(tracks.clone(), cancel.clone());
+    let mut at = vec![0.0f64; n];
+    let mut measured: Vec<Option<Result<crate::rg::Measure, String>>> = (0..n).map(|_| None).collect();
+    let mut last = 0.0;
+    while let Ok(p) = rx.recv() {
+        match p {
+            crate::rg::Progress::At(i, f) => at[i] = f,
+            crate::rg::Progress::Done(i, r) => {
+                at[i] = 1.0;
+                measured[i] = Some(r);
+            }
+            crate::rg::Progress::Finished => break,
+        }
+        let f = at.iter().sum::<f64>() / n as f64;
+        if f - last >= 0.01 {
+            let _ = tx.send(Progress::Scanning(f));
+            last = f;
+        }
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return;
+    }
+    let measures: Vec<Option<&crate::rg::Measure>> = measured.iter().map(|m| m.as_ref().and_then(|m| m.as_ref().ok())).collect();
+    let keys: Vec<Option<String>> = tracks
+        .iter()
+        .map(|t| (mode == OutputScan::Albums).then(|| crate::rg::album_key(crate::rg::Mode::ByTags, t, &tags::fields(t))).flatten())
+        .collect();
+    let albums = crate::rg::albums(&keys, &measures);
+    for (k, t) in tracks.iter().enumerate() {
+        let r = match &measured[k] {
+            Some(Ok(m)) => {
+                let mut f = Fields::new();
+                let mut said = Vec::new();
+                if let Some(g) = crate::rg::gain(&m.blocks) {
+                    f.insert("replaygain_track_gain".into(), crate::rg::fmt_gain(g));
+                    f.insert("replaygain_track_peak".into(), crate::rg::fmt_peak(m.peak));
+                    said.push(format!("track {}", crate::rg::fmt_gain(g)));
+                }
+                if let Some((Some(g), p)) = albums[k] {
+                    f.insert("replaygain_album_gain".into(), crate::rg::fmt_gain(g));
+                    f.insert("replaygain_album_peak".into(), crate::rg::fmt_peak(p));
+                    said.push(format!("album {}", crate::rg::fmt_gain(g)));
+                }
+                if f.is_empty() {
+                    Err("too quiet to measure".to_string())
+                } else {
+                    tags::read(&t.path)
+                        .and_then(|cur| tags::write(&t.path, &cur, &f))
+                        .map(|_| format!("ReplayGain {}", said.join(", ")))
+                        .map_err(|e| format!("ReplayGain tags not written: {e:#}"))
+                }
+            }
+            Some(Err(e)) => Err(format!("ReplayGain scan failed: {e}")),
+            None => Err("ReplayGain scan didn't finish".into()),
+        };
+        let _ = tx.send(Progress::Scanned(jobs[k], r));
+    }
 }
 
 /// What the encoder can take, adjusted from what was asked.
@@ -638,7 +762,8 @@ impl StreamKind {
         let rate = Self::rate(fmt.rate);
         Settings {
             codec, quality, bits: Some(16), rate, layout: Some(1), foobar_downmix: false, folder: None,
-            pattern: String::new(), overwrite: false,
+            pattern: String::new(), overwrite: false, input_gain: InputGain::Off, prevent_clipping: true,
+            scan_output: OutputScan::Off,
         }
     }
 
@@ -719,10 +844,25 @@ fn convert(t: &Track, s: &Settings, cancel: &AtomicBool, progress: &dyn Fn(f64))
     dec.set_range(t.start, t.end)?;
     let fmt = dec.fmt.clone();
     let p = plan(&fmt, s);
-    let mix = match s.foobar_downmix {
+    let mut mix = match s.foobar_downmix {
         // foobar2000's own table where it has one (stereo, mono), its manner elsewhere.
         true => foobar_matrix(&fmt.chmap, &p.layout).unwrap_or_else(|| fold(&fmt.chmap, &p.layout, true)),
         false => matrix(&fmt.chmap, &p.layout),
+    };
+    // ReplayGain from the source's tags, folded into the mix: any gain sends the audio through
+    // the float path (dithered, clipping counted), and drops the source's ReplayGain tags below,
+    // which no longer describe it.
+    let gain_note = match s.input_gain {
+        InputGain::Off => None,
+        g => Some(match crate::rg::factor(&fields, g == InputGain::Album, s.prevent_clipping) {
+            Some((factor, note)) => {
+                if factor != 1.0 {
+                    mix.iter_mut().flatten().for_each(|w| *w *= factor);
+                }
+                format!("applied {note}")
+            }
+            None => "no ReplayGain tags: level left as it is".to_string(),
+        }),
     };
     let perm = as_permutation(&mix);
     let swr = if p.rate != fmt.rate { Some(Swr::new(p.layout.len(), fmt.rate, p.rate)?) } else { None };
@@ -783,6 +923,7 @@ fn convert(t: &Track, s: &Settings, cancel: &AtomicBool, progress: &dyn Fn(f64))
     std::fs::rename(&tmp, &out).with_context(|| format!("move into place: {}", out.display()))?;
     progress(1.0);
     let mut notes = p.notes;
+    notes.extend(gain_note);
     if q.clipped > 0 {
         notes.push(format!("{} samples clipped", q.clipped));
     }

@@ -1,7 +1,7 @@
 //! The Converter, Properties and File Operations dialogs, laid out after foobar2000's.
 
 use super::Ui;
-use crate::convert::{self, Codec, Progress, Settings};
+use crate::convert::{self, Codec, InputGain, OutputScan, Progress, Settings};
 use crate::fileops::{self, Op};
 use crate::tags;
 use crate::titlefmt::Fields;
@@ -154,6 +154,19 @@ pub fn convert(ui: &Rc<Ui>) {
     let downmix = gtk::DropDown::from_strings(&["Normalised, no clipping (ITU coefficients)", "foobar2000 (unnormalised, LFE mixed in)"]);
     downmix.set_selected(mem.num("downmix", 0).min(1));
     downmix.set_tooltip_text(Some("How 5.1 and 7.1 fold down to stereo or mono. foobar2000's table can clip on loud material."));
+    let in_gain = gtk::DropDown::from_strings(&["Off", "Apply track gain", "Apply album gain"]);
+    in_gain.set_selected(mem.num("in_gain", 0).min(2));
+    in_gain.set_tooltip_text(Some(
+        "Sets the level of the audio going to the encoder from the source's ReplayGain tags (album gain falls back to \
+         track gain). The output then gets no ReplayGain tags from the source, as they no longer apply.",
+    ));
+    let clip = gtk::CheckButton::with_label("Prevent clipping (hold the gain down so the peak fits)");
+    clip.set_active(mem.num("clip", 1) == 1);
+    let scan = gtk::DropDown::from_strings(&["Off", "Track gain", "Track and album gain (albums by tags)"]);
+    scan.set_selected(mem.num("scan", 0).min(2));
+    scan.set_tooltip_text(Some(
+        "After converting, measure the new files and write ReplayGain tags into them, as the ReplayGain scan does.",
+    ));
     let dest_kind = gtk::DropDown::from_strings(&["Specify folder", "Source track folder"]);
     dest_kind.set_selected(mem.num("dest", 0));
     let folder = gtk::Entry::new();
@@ -175,23 +188,26 @@ pub fn convert(ui: &Rc<Ui>) {
     row(&g, 4, "Channels", &layout);
     row(&g, 5, "Downmix", &downmix);
     let downmix_label = g.child_at(0, 5);
-    g.attach(&gtk::Separator::new(gtk::Orientation::Horizontal), 0, 6, 3, 1);
-    row(&g, 7, "Output path", &dest_kind);
-    g.attach(&label("Folder"), 0, 8, 1, 1);
+    row(&g, 6, "ReplayGain on input", &in_gain);
+    g.attach(&clip, 1, 7, 2, 1);
+    row(&g, 8, "ReplayGain scan of output", &scan);
+    g.attach(&gtk::Separator::new(gtk::Orientation::Horizontal), 0, 9, 3, 1);
+    row(&g, 10, "Output path", &dest_kind);
+    g.attach(&label("Folder"), 0, 11, 1, 1);
     folder.set_hexpand(true);
-    g.attach(&folder, 1, 8, 1, 1);
-    g.attach(&choose, 2, 8, 1, 1);
-    row(&g, 9, "File name", &pattern);
-    g.attach(&label("Output files"), 0, 10, 1, 1);
-    g.attach(&preview_scroll, 1, 10, 2, 1);
-    row(&g, 11, "If a file exists", &exists);
+    g.attach(&folder, 1, 11, 1, 1);
+    g.attach(&choose, 2, 11, 1, 1);
+    row(&g, 12, "File name", &pattern);
+    g.attach(&label("Output files"), 0, 13, 1, 1);
+    g.attach(&preview_scroll, 1, 13, 2, 1);
+    row(&g, 14, "If a file exists", &exists);
     let note = label("Changed audio is worked on in 64-bit float and dithered (TPDF) when the bit depth goes down. \
                       MP3 and AAC take 24-bit input; MP3 is limited to stereo at 48 kHz, AAC to 96 kHz.");
     note.set_wrap(true);
     note.add_css_class("dim-label");
-    g.attach(&note, 0, 12, 3, 1);
+    g.attach(&note, 0, 15, 3, 1);
     let (bbox, cancel, go) = buttons("Convert");
-    g.attach(&bbox, 0, 13, 3, 1);
+    g.attach(&bbox, 0, 16, 3, 1);
     win.set_child(Some(&g));
 
     // Tags of every track, read in the background (they can be many, on the NAS).
@@ -199,6 +215,7 @@ pub fn convert(ui: &Rc<Ui>) {
     let settings = {
         let (codec, quality, bits, rate, layout, downmix, dest_kind, folder, pattern, exists) =
             (codec.clone(), quality.clone(), bits.clone(), rate.clone(), layout.clone(), downmix.clone(), dest_kind.clone(), folder.clone(), pattern.clone(), exists.clone());
+        let (in_gain, clip, scan) = (in_gain.clone(), clip.clone(), scan.clone());
         Rc::new(move || Settings {
             codec: convert::CODECS[codec.selected() as usize].0,
             quality: quality.selected() as usize,
@@ -209,6 +226,9 @@ pub fn convert(ui: &Rc<Ui>) {
             folder: (dest_kind.selected() == 0).then(|| PathBuf::from(folder.text().as_str())),
             pattern: pattern.text().to_string(),
             overwrite: exists.selected() == 1,
+            input_gain: [InputGain::Off, InputGain::Track, InputGain::Album][in_gain.selected().min(2) as usize],
+            prevent_clipping: clip.is_active(),
+            scan_output: [OutputScan::Off, OutputScan::Tracks, OutputScan::Albums][scan.selected().min(2) as usize],
         })
     };
     let refresh = {
@@ -266,6 +286,12 @@ pub fn convert(ui: &Rc<Ui>) {
         let r = refresh.clone();
         d.connect_selected_notify(move |_| r());
     }
+    // Clipping only matters when a gain is applied.
+    clip.set_sensitive(in_gain.selected() > 0);
+    {
+        let clip = clip.clone();
+        in_gain.connect_selected_notify(move |d| clip.set_sensitive(d.selected() > 0));
+    }
     for e in [&folder, &pattern] {
         let r = refresh.clone();
         e.connect_changed(move |_| r());
@@ -283,6 +309,7 @@ pub fn convert(ui: &Rc<Ui>) {
         let (ui, w) = (ui.clone(), win.clone());
         let (codec, quality, bits, rate, layout, downmix, dest_kind, folder, pattern, exists) =
             (codec.clone(), quality.clone(), bits.clone(), rate.clone(), layout.clone(), downmix.clone(), dest_kind.clone(), folder.clone(), pattern.clone(), exists.clone());
+        let (in_gain, clip, scan) = (in_gain.clone(), clip.clone(), scan.clone());
         go.connect_clicked(move |_| {
             let s = settings();
             if s.pattern.trim().is_empty() {
@@ -299,6 +326,9 @@ pub fn convert(ui: &Rc<Ui>) {
             mem.set("folder", folder.text());
             mem.set("pattern", pattern.text());
             mem.set("overwrite", exists.selected());
+            mem.set("in_gain", in_gain.selected());
+            mem.set("clip", clip.is_active() as u32);
+            mem.set("scan", scan.selected());
             w.close();
             run_conversion(&ui, tracks.clone(), s);
         });
@@ -379,6 +409,8 @@ fn run_conversion(ui: &Rc<Ui>, tracks: Vec<Track>, s: Settings) {
     }
     let mut at = vec![0.0f64; n];
     let (mut ok, mut failed) = (0, 0);
+    // The ReplayGain scan of the converted files, once it has started: how far.
+    let mut scanning: Option<f64> = None;
     let append = {
         let log = log.clone();
         move |text: &str| {
@@ -408,6 +440,18 @@ fn run_conversion(ui: &Rc<Ui>, tracks: Vec<Track>, s: Settings) {
                         }
                     }
                 }
+                Progress::Scanning(f) => scanning = Some(f),
+                Progress::Scanned(i, r) => {
+                    scanning.get_or_insert(0.0);
+                    let name = outputs.borrow()[i]
+                        .as_ref()
+                        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+                        .unwrap_or_else(|| tracks[i].display_title());
+                    match r {
+                        Ok(what) => append(&format!("  {name}: {what}")),
+                        Err(e) => append(&format!("✗ {name}: {e}")),
+                    }
+                }
                 Progress::Finished => {
                     finished.set(true);
                     let cancelled = cancel.load(Ordering::Relaxed);
@@ -424,9 +468,15 @@ fn run_conversion(ui: &Rc<Ui>, tracks: Vec<Track>, s: Settings) {
                 }
             }
         }
-        let total: f64 = at.iter().sum::<f64>() / n as f64;
-        bar.set_fraction(total);
-        bar.set_text(Some(&format!("{} of {n} done", ok + failed)));
+        if let Some(f) = scanning {
+            status.set_text("Scanning the converted files for ReplayGain…");
+            bar.set_fraction(f);
+            bar.set_text(Some(&format!("ReplayGain scan {:.0}%", f * 100.0)));
+        } else {
+            let total: f64 = at.iter().sum::<f64>() / n as f64;
+            bar.set_fraction(total);
+            bar.set_text(Some(&format!("{} of {n} done", ok + failed)));
+        }
         glib::ControlFlow::Continue
     });
 }
