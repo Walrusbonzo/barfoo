@@ -3,7 +3,7 @@
 
 use anyhow::{anyhow, bail, Result};
 use std::collections::VecDeque;
-use std::fs::File;
+use crate::vfs::File;
 use std::io::{Read, Seek, SeekFrom};
 
 const SECTOR: usize = 2048;

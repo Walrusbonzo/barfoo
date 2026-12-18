@@ -6,7 +6,7 @@
 //! tracks and DST-compressed DFF files, with DST unpacked back to the original DSD bits.
 
 use anyhow::{bail, Result};
-use std::fs::File;
+use crate::vfs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 
 const BLOCK: usize = 4096;
@@ -430,7 +430,7 @@ impl DsfStream {
 /// otherwise by walking the frame chunks.
 fn dff_dst_index(path: &str) -> Result<Option<(File, Vec<(u64, u32)>, usize)>> {
     let mut file = File::open(path)?;
-    let size = file.metadata()?.len();
+    let size = file.len()?;
     let mut head = [0u8; 12];
     let mut chunk = |file: &mut File, pos: u64| -> Option<([u8; 4], u64)> {
         file.seek(SeekFrom::Start(pos)).ok()?;

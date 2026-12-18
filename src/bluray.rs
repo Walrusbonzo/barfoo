@@ -1,6 +1,8 @@
 //! Blu-ray discs (ISO images, or a folder holding BDMV/), read with libbluray: which playlists
 //! hold the music, their chapters (the songs) and audio streams. The audio itself is demuxed
-//! by FFmpeg through its `bluray:` protocol, which uses libbluray too.
+//! by FFmpeg through its `bluray:` protocol, which uses libbluray too. An ISO on an SMB share
+//! (Android) is read block by block through `bd_open_stream`, and FFmpeg reads its playlist
+//! from barfoo (`BdStream`) instead.
 //!
 //! A barfoo track is one chapter of one audio stream of one playlist; its subtrack number is
 //! `playlist·4000 + stream·100 + chapter` (stream counted from 0 in the playlist's audio
@@ -135,30 +137,6 @@ struct Bluray {
     _private: [u8; 0],
 }
 
-#[cfg(target_os = "android")]
-use android_none::*;
-
-/// libbluray isn't built for Android yet: every disc fails to open, and nothing else is reached.
-#[cfg(target_os = "android")]
-#[allow(clippy::missing_safety_doc)]
-mod android_none {
-    use super::*;
-    pub unsafe fn bd_open(_: *const c_char, _: *const c_char) -> *mut Bluray { std::ptr::null_mut() }
-    pub unsafe fn bd_close(_: *mut Bluray) {}
-    pub unsafe fn bd_get_titles(_: *mut Bluray, _: u8, _: u32) -> u32 { 0 }
-    pub unsafe fn bd_get_title_info(_: *mut Bluray, _: u32, _: u32) -> *mut TitleInfo { std::ptr::null_mut() }
-    pub unsafe fn bd_get_playlist_info(_: *mut Bluray, _: u32, _: u32) -> *mut TitleInfo { std::ptr::null_mut() }
-    pub unsafe fn bd_free_title_info(_: *mut TitleInfo) {}
-    pub unsafe fn bd_select_playlist(_: *mut Bluray, _: u32) -> c_int { 0 }
-    pub unsafe fn bd_seek_time(_: *mut Bluray, _: u64) -> i64 { -1 }
-    pub unsafe fn bd_tell_time(_: *mut Bluray) -> u64 { 0 }
-    pub unsafe fn bd_get_disc_info(_: *mut Bluray) -> *const DiscInfo { std::ptr::null() }
-    pub unsafe fn bd_get_meta(_: *mut Bluray) -> *const MetaDl { std::ptr::null() }
-    pub unsafe fn bd_set_debug_mask(_: u32) {}
-    pub unsafe fn bd_read_file(_: *mut Bluray, _: *const c_char, _: *mut *mut c_void, _: *mut i64) -> c_int { 0 }
-}
-
-#[cfg(not(target_os = "android"))]
 #[link(name = "bluray")]
 extern "C" {
     fn bd_open(device_path: *const c_char, keyfile_path: *const c_char) -> *mut Bluray;
@@ -174,11 +152,42 @@ extern "C" {
     fn bd_get_meta(bd: *mut Bluray) -> *const MetaDl;
     fn bd_set_debug_mask(mask: u32);
     fn bd_read_file(bd: *mut Bluray, path: *const c_char, data: *mut *mut c_void, size: *mut i64) -> c_int;
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    fn bd_init() -> *mut Bluray;
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    fn bd_open_stream(bd: *mut Bluray, handle: *mut c_void, read_blocks: unsafe extern "C" fn(*mut c_void, *mut c_void, c_int, c_int) -> c_int) -> c_int;
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    fn bd_read(bd: *mut Bluray, buf: *mut u8, len: c_int) -> c_int;
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    fn bd_seek(bd: *mut Bluray, pos: u64) -> i64;
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    fn bd_tell(bd: *mut Bluray) -> u64;
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    fn bd_get_title_size(bd: *mut Bluray) -> u64;
 }
 
-/// An open disc; closed when dropped.
-struct Handle(*mut Bluray);
+/// An open disc; closed when dropped. An image on a share is read through the second field,
+/// which libbluray holds a pointer to: it is dropped after the disc is closed.
+struct Handle(*mut Bluray, #[allow(dead_code)] Option<Box<dyn std::any::Any + Send>>);
 unsafe impl Send for Handle {}
+
+/// libbluray's reader for an image on a share: `n` 2048-byte blocks from block `lba`.
+/// Returns the whole blocks read.
+#[cfg(target_os = "android")]
+unsafe extern "C" fn read_blocks(handle: *mut c_void, buf: *mut c_void, lba: c_int, n: c_int) -> c_int {
+    let f = unsafe { &mut *(handle as *mut crate::smb::File) };
+    let want = n.max(0) as usize * 2048;
+    let out = unsafe { std::slice::from_raw_parts_mut(buf as *mut u8, want) };
+    f.pos = lba.max(0) as u64 * 2048;
+    let mut got = 0;
+    while got < want {
+        match f.read(&mut out[got..]) {
+            Ok(0) | Err(_) => break,
+            Ok(k) => got += k,
+        }
+    }
+    (got / 2048) as c_int
+}
 
 impl Drop for Handle {
     fn drop(&mut self) {
@@ -188,16 +197,43 @@ impl Drop for Handle {
 
 impl Handle {
     fn open(path: &str) -> Result<Self> {
-        let root = CString::new(root(path))?;
         // libbluray reports on stderr what it can't read (menus, missing timestamps); barfoo
         // doesn't need any of it.
         static QUIET: std::sync::Once = std::sync::Once::new();
         QUIET.call_once(|| unsafe { bd_set_debug_mask(0) });
+        if crate::vfs::is_remote(path) {
+            return Self::open_remote(path);
+        }
+        let root = CString::new(root(path))?;
         let bd = unsafe { bd_open(root.as_ptr(), std::ptr::null()) };
         if bd.is_null() {
             bail!("{path} is not a Blu-ray disc");
         }
-        Ok(Handle(bd))
+        Ok(Handle(bd, None))
+    }
+
+    /// An ISO image on a share, read block by block. Blu-ray folders on shares aren't read.
+    fn open_remote(path: &str) -> Result<Self> {
+        if is_folder_disc(path) {
+            bail!("{path}: Blu-ray folders on a share can't be read yet (ISO images can)");
+        }
+        #[cfg(target_os = "android")]
+        {
+            let mut file = Box::new(crate::smb::File::open(path)?);
+            let image: *mut crate::smb::File = &mut *file;
+            let bd = unsafe { bd_init() };
+            if bd.is_null() {
+                bail!("out of memory");
+            }
+            // From here on the handle owns both, and closes the disc before the file goes.
+            let handle = Handle(bd, Some(file));
+            if unsafe { bd_open_stream(bd, image.cast(), read_blocks) } == 0 {
+                bail!("{path} is not a Blu-ray disc");
+            }
+            Ok(handle)
+        }
+        #[cfg(not(target_os = "android"))]
+        bail!("{path} is on a share barfoo can't read here")
     }
 
     fn title(&self, info: *mut TitleInfo) -> Option<Title> {
@@ -491,12 +527,58 @@ impl Seeker {
     }
 }
 
+/// One playlist of a disc on a share, read for FFmpeg as its `bluray:` protocol reads one:
+/// the playlist's transport stream, byte for byte, so `Seeker` positions hold for it too.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+struct BdStream(Handle);
+
+impl std::io::Read for BdStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = unsafe { bd_read(self.0 .0, buf.as_mut_ptr(), buf.len().min(c_int::MAX as usize) as c_int) };
+        if n < 0 {
+            return Err(std::io::Error::other("Blu-ray read failed"));
+        }
+        Ok(n as usize)
+    }
+}
+
+impl std::io::Seek for BdStream {
+    fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
+        let bd = self.0 .0;
+        let pos = match to {
+            std::io::SeekFrom::Start(p) => p as i64,
+            std::io::SeekFrom::Current(d) => unsafe { bd_tell(bd) as i64 + d },
+            std::io::SeekFrom::End(d) => unsafe { bd_get_title_size(bd) as i64 + d },
+        };
+        if pos < 0 {
+            return Err(std::io::Error::other("seek before the start"));
+        }
+        let at = unsafe { bd_seek(bd, pos as u64) };
+        if at < 0 { Err(std::io::Error::other("Blu-ray seek failed")) } else { Ok(at as u64) }
+    }
+}
+
+/// FFmpeg input on one playlist of a disc (all its streams).
+pub fn ffmpeg_input(path: &str, playlist: u32) -> Result<ffmpeg_next::format::context::Input> {
+    if crate::vfs::is_remote(path) {
+        let bd = Handle::open(path)?;
+        // libbluray wants the title list read before a playlist is picked.
+        unsafe { bd_get_titles(bd.0, 0, 0) };
+        if unsafe { bd_select_playlist(bd.0, playlist) } == 0 {
+            bail!("playlist {playlist:05} can't be selected");
+        }
+        let io = ffmpeg_next::format::context::StreamIo::from_read_seek(BdStream(bd)).map_err(|e| anyhow!("open {path}: {e}"))?;
+        return ffmpeg_next::format::input_from_stream(io, None, None).map_err(|e| anyhow!("open {path}: {e}"));
+    }
+    let mut opts = ffmpeg_next::Dictionary::new();
+    opts.set("playlist", &playlist.to_string());
+    ffmpeg_next::format::input_with_dictionary(&url(path), opts).map_err(|e| anyhow!("open {path}: {e}"))
+}
+
 /// FFmpeg input on one playlist, and the stream carrying one of its audio streams (by PID;
 /// a TrueHD stream's AC-3 core shares the PID and is passed over). Other streams are skipped.
 pub fn open_input(path: &str, playlist: u32, pid: u16) -> Result<(ffmpeg_next::format::context::Input, usize)> {
-    let mut opts = ffmpeg_next::Dictionary::new();
-    opts.set("playlist", &playlist.to_string());
-    let mut ictx = ffmpeg_next::format::input_with_dictionary(&url(path), opts).map_err(|e| anyhow!("open {path}: {e}"))?;
+    let mut ictx = ffmpeg_input(path, playlist)?;
     let idx = ictx
         .streams()
         .filter(|s| s.id() == pid as i32 && s.parameters().medium() == ffmpeg_next::media::Type::Audio)

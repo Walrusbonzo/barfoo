@@ -315,7 +315,7 @@ fn with_partners(current: &Fields, changes: &Fields) -> Fields {
 fn read_wavpack_ape(path: &str) -> Result<lofty::ape::ApeTag> {
     use lofty::config::ParseOptions;
     use lofty::file::AudioFile;
-    let wv = lofty::wavpack::WavPackFile::read_from(&mut std::fs::File::open(path)?, ParseOptions::new()).context("read WavPack tags")?;
+    let wv = lofty::wavpack::WavPackFile::read_from(&mut crate::vfs::File::open(path)?, ParseOptions::new()).context("read WavPack tags")?;
     Ok(wv.ape().cloned().unwrap_or_default())
 }
 

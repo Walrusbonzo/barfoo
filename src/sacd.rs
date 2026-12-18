@@ -3,7 +3,7 @@
 //! in README.md.
 
 use anyhow::{anyhow, bail, Result};
-use std::fs::File;
+use crate::vfs::File;
 use std::io::{Read, Seek, SeekFrom};
 
 const LSN: usize = 2048;

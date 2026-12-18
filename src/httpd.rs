@@ -10,7 +10,7 @@ use crate::track::Track;
 use anyhow::Result;
 use ffmpeg_next as ff;
 use std::collections::{HashMap, HashSet};
-use std::fs::File;
+use crate::vfs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -521,7 +521,7 @@ fn serve(mut conn: TcpStream, items: &Items, fetched: &Fetched) -> Result<()> {
         }
         Delivery::Original(mime) => {
             let mut file = File::open(&track.path)?;
-            let len = file.metadata()?.len();
+            let len = file.len()?;
             let (start, end) = span(range, len);
             respond(&mut conn, mime, range.is_some(), start, end, len)?;
             if !head && end > start {

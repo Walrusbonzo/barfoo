@@ -65,6 +65,12 @@ fn usage() {
 }
 
 fn main() {
+    // libbluray is built into both barfoo and FFmpeg here, and bluray.rs quiets only barfoo's
+    // copy; both read this before they first log.
+    #[cfg(target_os = "android")]
+    if std::env::var_os("BD_DEBUG_MASK").is_none() {
+        std::env::set_var("BD_DEBUG_MASK", "0");
+    }
     decode::init();
     isoformat::load();
     let args: Vec<String> = std::env::args().skip(1).collect();

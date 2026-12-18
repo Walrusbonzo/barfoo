@@ -128,8 +128,14 @@ pub struct File {
     pub pos: u64,
     /// A call failed: the connection is not used again, not even to close the file.
     broken: bool,
+    /// Read ahead of small reads (libbluray asks for 6 KiB at a time), and where it starts.
+    ahead: Vec<u8>,
+    ahead_at: u64,
 }
 unsafe impl Send for File {}
+
+/// How much a small read fetches: each read is a round trip to the server.
+const AHEAD: usize = 1 << 20;
 
 impl File {
     pub fn open(path: &str) -> Result<Self> {
@@ -142,27 +148,57 @@ impl File {
         }
         let mut st = Stat::default();
         let size = if unsafe { smb2_fstat(conn.0, fh, &mut st) } == 0 { st.size } else { 0 };
-        Ok(File { conn, fh, size, pos: 0, broken: false })
+        Ok(File { conn, fh, size, pos: 0, broken: false, ahead: Vec::new(), ahead_at: 0 })
     }
 
     /// Read at the current position; 0 at the end.
     pub fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
         // Reading at or past the end is an error over SMB, not a short read.
         let left = self.size.saturating_sub(self.pos);
-        if left == 0 {
+        if left == 0 || buf.is_empty() {
             return Ok(0);
         }
-        // libsmb2 splits large reads into the server's maximum itself.
-        let n = (buf.len() as u64).min(left).min(1 << 20) as u32;
+        if buf.len() >= AHEAD {
+            let n = self.pread(buf, self.pos)?;
+            self.pos += n as u64;
+            return Ok(n);
+        }
+        let held = self.pos >= self.ahead_at && self.pos < self.ahead_at + self.ahead.len() as u64;
+        if !held {
+            let mut ahead = std::mem::take(&mut self.ahead);
+            ahead.resize((AHEAD as u64).min(left) as usize, 0);
+            let r = self.pread(&mut ahead, self.pos);
+            let n = *r.as_ref().unwrap_or(&0);
+            ahead.truncate(n);
+            self.ahead = ahead;
+            self.ahead_at = self.pos;
+            r?;
+            if n == 0 {
+                return Ok(0);
+            }
+        }
+        let from = (self.pos - self.ahead_at) as usize;
+        let n = buf.len().min(self.ahead.len() - from);
+        buf[..n].copy_from_slice(&self.ahead[from..from + n]);
+        self.pos += n as u64;
+        Ok(n)
+    }
+
+    /// One read from the server at `at`, up to 1 MiB (libsmb2 splits it into the server's
+    /// maximum itself); 0 at the end.
+    fn pread(&mut self, buf: &mut [u8], at: u64) -> Result<usize> {
         if self.broken {
             bail!("read: the connection failed earlier");
         }
-        let r = unsafe { smb2_pread(self.conn.0, self.fh, buf.as_mut_ptr(), n, self.pos) };
+        let n = (buf.len() as u64).min(self.size.saturating_sub(at)).min(1 << 20) as u32;
+        if n == 0 {
+            return Ok(0);
+        }
+        let r = unsafe { smb2_pread(self.conn.0, self.fh, buf.as_mut_ptr(), n, at) };
         if r < 0 {
             self.broken = true;
             bail!("read: {}", self.conn.error());
         }
-        self.pos += r as u64;
         Ok(r as usize)
     }
 }
@@ -223,12 +259,17 @@ pub fn list(path: &str) -> Result<Vec<(String, bool)>> {
 }
 
 pub fn is_dir(path: &str) -> bool {
-    let Ok((server, share, inner)) = split(path) else { return false };
+    stat(path).is_some_and(|(dir, _)| dir)
+}
+
+/// Whether a path is a folder, and its size; None when it isn't there (or can't be reached).
+pub fn stat(path: &str) -> Option<(bool, u64)> {
+    let (server, share, inner) = split(path).ok()?;
+    let conn = Conn::open(server, share).ok()?;
     if inner.is_empty() {
-        return Conn::open(server, share).is_ok();
+        return Some((true, 0));
     }
-    let Ok(conn) = Conn::open(server, share) else { return false };
-    let Ok(p) = CString::new(inner) else { return false };
+    let p = CString::new(inner).ok()?;
     let mut st = Stat::default();
-    unsafe { smb2_stat(conn.0, p.as_ptr(), &mut st) == 0 && st.kind == TYPE_DIRECTORY }
+    (unsafe { smb2_stat(conn.0, p.as_ptr(), &mut st) } == 0).then_some((st.kind == TYPE_DIRECTORY, st.size))
 }

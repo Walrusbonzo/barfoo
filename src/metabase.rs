@@ -183,7 +183,7 @@ impl Metabase {
             areas,
             bd_links,
         };
-        let Ok(text) = std::fs::read_to_string(&xml) else { return Ok(mb) };
+        let Ok(text) = crate::vfs::read_to_string(&xml.to_string_lossy()) else { return Ok(mb) };
         let doc = roxmltree::Document::parse(&text).with_context(|| format!("read {}", xml.display()))?;
         let mut found = false;
         for node in doc.root_element().children().filter(|n| n.is_element()) {
@@ -538,7 +538,7 @@ pub fn write(t: &Track, changes: &Fields) -> Result<()> {
 
 /// The metabase of an image or file, when there is an XML for it.
 pub fn load(path: &str) -> Option<Metabase> {
-    if !xml_path(path).exists() {
+    if !crate::vfs::exists(&xml_path(path).to_string_lossy()) {
         return None;
     }
     Metabase::open(path).ok()

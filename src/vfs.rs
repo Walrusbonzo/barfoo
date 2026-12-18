@@ -40,6 +40,99 @@ pub fn list(path: &str) -> Result<Vec<(String, bool)>> {
     Ok(out)
 }
 
+/// A file opened for reading, here or on a share: what barfoo's own readers (SACD, DVD-Audio,
+/// DSF packaging, the DLNA server) use in place of `std::fs::File`.
+pub enum File {
+    Local(std::fs::File),
+    #[cfg(target_os = "android")]
+    Smb(Box<crate::smb::File>),
+}
+
+impl File {
+    pub fn open(path: impl AsRef<str>) -> std::io::Result<Self> {
+        let path = path.as_ref();
+        #[cfg(target_os = "android")]
+        if crate::smb::is_smb(path) {
+            return crate::smb::File::open(path).map(|f| File::Smb(Box::new(f))).map_err(std::io::Error::other);
+        }
+        std::fs::File::open(path).map(File::Local)
+    }
+
+    pub fn len(&self) -> std::io::Result<u64> {
+        match self {
+            File::Local(f) => Ok(f.metadata()?.len()),
+            #[cfg(target_os = "android")]
+            File::Smb(f) => Ok(f.size),
+        }
+    }
+}
+
+impl std::io::Read for File {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            File::Local(f) => f.read(buf),
+            #[cfg(target_os = "android")]
+            File::Smb(f) => std::io::Read::read(&mut **f, buf),
+        }
+    }
+}
+
+impl std::io::Seek for File {
+    fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
+        match self {
+            File::Local(f) => f.seek(to),
+            #[cfg(target_os = "android")]
+            File::Smb(f) => f.seek(to),
+        }
+    }
+}
+
+/// A whole file.
+pub fn read(path: &str) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let mut d = Vec::new();
+    File::open(path)?.read_to_end(&mut d)?;
+    Ok(d)
+}
+
+/// A file (not a folder) that is there.
+pub fn is_file(path: &str) -> bool {
+    #[cfg(target_os = "android")]
+    if crate::smb::is_smb(path) {
+        return crate::smb::stat(path).is_some_and(|(dir, _)| !dir);
+    }
+    std::path::Path::new(path).is_file()
+}
+
+/// A file's size; 0 when it can't be read.
+pub fn size(path: &str) -> u64 {
+    #[cfg(target_os = "android")]
+    if crate::smb::is_smb(path) {
+        return crate::smb::stat(path).map(|(_, n)| n).unwrap_or(0);
+    }
+    std::fs::metadata(path).map(|m| m.len()).unwrap_or(0)
+}
+
+/// A whole (small) file: barfoo's XML beside a disc image, say.
+pub fn read_to_string(path: &str) -> Result<String> {
+    #[cfg(target_os = "android")]
+    if crate::smb::is_smb(path) {
+        use std::io::Read;
+        let mut s = String::new();
+        crate::smb::File::open(path)?.read_to_string(&mut s)?;
+        return Ok(s);
+    }
+    Ok(std::fs::read_to_string(path)?)
+}
+
+pub fn exists(path: &str) -> bool {
+    #[cfg(target_os = "android")]
+    if crate::smb::is_smb(path) {
+        return crate::smb::stat(path).is_some();
+    }
+    std::path::Path::new(path).exists()
+}
+
 /// `dir/name`: `/` on a share, the system's separator elsewhere.
 pub fn join(dir: &str, name: &str) -> String {
     if is_remote(dir) {

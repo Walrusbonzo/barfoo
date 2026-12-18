@@ -35,7 +35,7 @@ fn arg(rest: &str) -> String {
 }
 
 fn read_text(path: &Path) -> Result<String> {
-    let raw = std::fs::read(path)?;
+    let raw = crate::vfs::read(&path.to_string_lossy())?;
     let raw = raw.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&raw);
     Ok(match std::str::from_utf8(raw) {
         Ok(s) => s.to_string(),
@@ -47,7 +47,7 @@ fn read_text(path: &Path) -> Result<String> {
 /// for a .wav often sits beside a .flac or .dts).
 fn resolve(dir: &Path, name: &str) -> Option<PathBuf> {
     let direct = dir.join(name);
-    if direct.is_file() {
+    if is_file(&direct) {
         return Some(direct);
     }
     let stem = Path::new(name).file_stem()?.to_string_lossy().into_owned();
@@ -55,7 +55,11 @@ fn resolve(dir: &Path, name: &str) -> Option<PathBuf> {
         .iter()
         .filter(|e| **e != "cue" && **e != "iso")
         .map(|e| dir.join(format!("{stem}.{e}")))
-        .find(|p| p.is_file())
+        .find(|p| is_file(p))
+}
+
+fn is_file(p: &Path) -> bool {
+    crate::vfs::is_file(&p.to_string_lossy())
 }
 
 fn parse(path: &str) -> Result<Sheet> {
@@ -105,14 +109,14 @@ fn parse(path: &str) -> Result<Sheet> {
 
 /// Audio files a cue sheet covers (so a folder scan does not also add them whole).
 pub fn referenced_files(path: &str) -> Vec<PathBuf> {
-    parse(path).map(|s| s.files.into_iter().map(|f| f.path).filter(|p| p.is_file()).collect()).unwrap_or_default()
+    parse(path).map(|s| s.files.into_iter().map(|f| f.path).filter(|p| is_file(p)).collect()).unwrap_or_default()
 }
 
 pub fn tracks(path: &str) -> Result<Vec<Track>> {
     let sheet = parse(path)?;
     let mut out = Vec::new();
     for file in &sheet.files {
-        if !file.path.is_file() {
+        if !is_file(&file.path) {
             continue;
         }
         let audio = file.path.to_string_lossy().into_owned();

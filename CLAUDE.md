@@ -131,5 +131,19 @@ with `BARFOO_LISTEN=127.0.0.1` (no mDNS, nothing reachable from the network) and
   Logins are `smb_login = //server/share | user | password` in the settings. Never call
   `smb2_disconnect_share` after a failed call: destroying the context is enough and is safe.
 - Device storage: folders by path, which needs All files access (ISOs and cue sheets aren't media).
-- Not on Android yet: libbluray (stubbed in bluray.rs), libsoxr, NFS, the helper programs
+- libbluray is built static (with libudfread) into libavformat and barfoo; no BD-J. A Blu-ray
+  ISO on a share is opened with `bd_open_stream` (blocks read over SMB) and FFmpeg reads its
+  playlist through `BdStream` in bluray.rs, as its own `bluray:` protocol would. `smb::File`
+  reads 1 MiB ahead of small reads: libbluray asks for 6 KiB at a time.
+- Code that reads files itself (SACD, DVD-Audio, cue sheets, DSF packaging, the DLNA server's
+  original-file delivery, WavPack tags, disc XML) goes through `vfs::File` / `vfs::read` /
+  `vfs::is_file`, never `std::fs`, so it works on shares. Not yet on shares: Blu-ray folders,
+  folder art, writing tags or disc XML.
+- libsoxr 0.1.3 (as on Linux) is built static into libswresample, so DSD→PCM and other
+  resampling match Linux: SACD output was bit-identical on the x86_64 emulator. Not checked
+  on ARM, where soxr's float code may round differently.
+- FFmpeg finds libsoxr by `-I`/`-L` paths relative to its build folder: FFmpeg keeps its
+  configure options in libavutil, so absolute ones would hold the home folder. (`LIBRARY_PATH`
+  doesn't work: clang ignores it when cross-compiling to ARM.)
+- Not on Android yet: NFS, the helper programs
   (conversion, tag writing), DLNA renderer discovery from the app.

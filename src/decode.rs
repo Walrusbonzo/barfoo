@@ -1015,7 +1015,7 @@ pub fn probe_file(path: &str) -> Result<Vec<Track>> {
         composer: tag(&["composer"]),
         comment: tag(&["comment", "description"]),
         bitrate: (ictx.bit_rate().max(0) / 1000) as u32,
-        size: std::fs::metadata(path).map(|m| m.len()).unwrap_or(0),
+        size: crate::vfs::size(path),
         track_gain: tag(&["replaygain_track_gain"]),
         track_peak: tag(&["replaygain_track_peak"]),
         album_gain: tag(&["replaygain_album_gain"]),
@@ -1074,9 +1074,7 @@ fn probe_bluray(path: &str) -> Result<Vec<Track>> {
     // Each playlist worth listing, with its songs and the versions of them in its streams.
     let mut programmes: Vec<(&crate::bluray::Title, Vec<(f64, f64)>, Vec<Version>)> = Vec::new();
     for title in &disc.titles {
-        let mut opts = ff::Dictionary::new();
-        opts.set("playlist", &title.playlist.to_string());
-        let Ok(ictx) = ff::format::input_with_dictionary(&crate::bluray::url(path), opts) else { continue };
+        let Ok(ictx) = crate::bluray::ffmpeg_input(path, title.playlist) else { continue };
         let lossless = title.audio.iter().any(|a| a.lossless());
         // The playlist's audio streams (the lossless ones, when there are any) as versions,
         // with what FFmpeg says about each.
