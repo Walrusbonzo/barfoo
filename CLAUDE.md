@@ -124,6 +124,10 @@ with `BARFOO_LISTEN=127.0.0.1` (no mDNS, nothing reachable from the network) and
 - Build: `android/native/build-deps.sh <abi>` once (FFmpeg and libsmb2 into `~/Android/barfoo-deps`),
   then `android/native/build-engine.sh <abi> [release]`, then Gradle. ABIs: `arm64-v8a` (devices),
   `x86_64` (emulator). Needs rustup's toolchain in `~/.cargo/bin`: the system Rust has no Android std.
+- Release APK: `gradle assembleRelease` in android/, then `android/native/sign-release.sh`, which
+  signs it with `~/.android/barfoo-release.p12` into `dist/barfoo-<version>.apk`. apksigner asks
+  for the key's password (the user types it; never ask for it). The Pixel runs release builds
+  now: a debug build won't install over them.
 - Output: [src/output_android.rs](src/output_android.rs), AAudio, same interface as output.rs. No passthrough yet,
   no USB bit-perfect mode yet (Android 14's mixer attributes are set from Java). More than two
   channels are downmixed to stereo there with `convert::matrix` (as the converter does), not
