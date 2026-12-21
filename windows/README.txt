@@ -13,8 +13,9 @@ somewhere and start barfoo.exe. Keep the other files beside it.
   device meanwhile.
 - For network amps and TVs: Settings > Outputs > Search network.
 
-Converting to FLAC, MP3 or WavPack, and playing hi-res music on the phone, also need the
-flac, metaflac, lame and wavpack programs on the PATH. They are not included.
+Converting to FLAC, MP3 or WavPack, and playing music on the phone that has to be converted
+for it, also need the flac, metaflac, lame and wavpack programs on the PATH. They are not
+included.
 
 Phone app
 ---------

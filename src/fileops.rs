@@ -69,8 +69,9 @@ pub fn plan(items: &[(Track, titlefmt::Fields)], op: Op, folder: Option<&Path>, 
     steps
 }
 
-/// Carry out one step. Moves across file systems copy and then delete.
-pub fn run(step: &Step, op: Op) -> Result<PathBuf, String> {
+/// Carry out one step. Moves across file systems copy and then delete. Returns where the
+/// file went, and what went wrong after it got there.
+pub fn run(step: &Step, op: Op) -> Result<(PathBuf, Option<String>), String> {
     let dst = step.dst.clone()?;
     if dst.exists() {
         return Err(format!("{} already exists", dst.display()));
@@ -98,7 +99,11 @@ pub fn run(step: &Step, op: Op) -> Result<PathBuf, String> {
             }
         }
     }
-    Ok(dst)
+    // Tags barfoo keeps for the file in its folder's barfoo.xml go with it.
+    let note = crate::metabase::follow(&step.src, &dst.to_string_lossy(), op == Op::Copy)
+        .err()
+        .map(|e| format!("its tags in barfoo.xml stayed where they were: {e:#}"));
+    Ok((dst, note))
 }
 
 /// Remove the folder a file was moved out of, and its parents, while they are empty. Stops
@@ -150,6 +155,36 @@ mod tests {
         let steps = super::plan(&moved, Op::Rename, None, "%title% - %artist%");
         run(&steps[0], Op::Rename).unwrap();
         assert!(dest.join("Band/Record/Two - Band.flac").exists());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn tags_in_barfoo_xml_go_along() {
+        let root = std::env::temp_dir().join(format!("barfoo-fileops-xml-{}", std::process::id()));
+        let (a, b) = (root.join("a"), root.join("b"));
+        std::fs::create_dir_all(&a).unwrap();
+        let path = |dir: &Path, name: &str| dir.join(name).to_string_lossy().into_owned();
+        let track = |p: &str| Track { path: p.into(), ..Default::default() };
+        for (name, title) in [("one.wav", "One"), ("two.wav", "Two")] {
+            std::fs::write(a.join(name), b"").unwrap();
+            let f = titlefmt::Fields::from([("title".to_string(), title.to_string())]);
+            crate::metabase::write(&track(&path(&a, name)), &f).unwrap();
+        }
+        let title = |p: String| crate::metabase::read(&track(&p)).unwrap().get("title").cloned();
+        let step = |src: String, dst: PathBuf| Step { src, dst: Ok(dst) };
+        // Renamed within its folder, then moved out of it.
+        let (_, note) = run(&step(path(&a, "one.wav"), a.join("uno.wav")), Op::Rename).unwrap();
+        assert_eq!(note, None);
+        assert_eq!((title(path(&a, "uno.wav")).as_deref(), title(path(&a, "one.wav"))), (Some("One"), None));
+        run(&step(path(&a, "uno.wav"), b.join("uno.wav")), Op::Move).unwrap();
+        assert_eq!((title(path(&b, "uno.wav")).as_deref(), title(path(&a, "uno.wav"))), (Some("One"), None));
+        // A copy takes a copy of them.
+        run(&step(path(&a, "two.wav"), b.join("dos.wav")), Op::Copy).unwrap();
+        assert_eq!((title(path(&b, "dos.wav")).as_deref(), title(path(&a, "two.wav")).as_deref()), (Some("Two"), Some("Two")));
+        // The last file moved out takes the folder's barfoo.xml with it.
+        run(&step(path(&a, "two.wav"), b.join("two.wav")), Op::Move).unwrap();
+        assert!(!a.join("barfoo.xml").exists());
+        assert_eq!(title(path(&b, "two.wav")).as_deref(), Some("Two"));
         std::fs::remove_dir_all(&root).unwrap();
     }
 }

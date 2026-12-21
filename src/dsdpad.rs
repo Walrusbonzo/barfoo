@@ -1,7 +1,7 @@
 //! Native DSD for the DLNA renderer, packaged as DSF on the fly. Nothing is converted to PCM.
 //!
-//! `Dsd51` presents a 5.0 DSD64 file (DSF or DFF) as 5.1 by inserting a silent LFE channel,
-//! because the renderer plays native multichannel DSD only as 5.1.
+//! `Dsd51` presents a 3.0, 4.0 or 5.0 DSD64 file (DSF or DFF) as 5.1 by inserting silent
+//! channels, because the renderer plays native multichannel DSD only as 5.1.
 //! `DsfStream` does the same packaging for sources that come as SACD-style frames: SACD ISO
 //! tracks and DST-compressed DFF files, with DST unpacked back to the original DSD bits.
 
@@ -250,7 +250,7 @@ pub fn span_offsets(path: &str, first: u32, last: u32) -> Result<Vec<(u32, f64)>
 
 pub struct DsfStream {
     src: Frames,
-    /// Channels in the source, and in the DSF we emit (5 becomes 6 with a silent LFE).
+    /// Channels in the source, and in the DSF we emit (3 to 5 become 6, the missing ones silent).
     in_ch: usize,
     out_ch: usize,
     /// Where this DSF's audio starts on the source's timeline, and how long it is, in bytes
@@ -288,7 +288,7 @@ impl Drop for DsfStream {
 
 impl DsfStream {
     /// Some when the track can be sent as native DSD: an SACD ISO track or a DST-compressed
-    /// DFF, at DSD64, in stereo, 5.0 or 5.1.
+    /// DFF, at DSD64, in stereo or with 3 to 6 channels.
     pub fn open(path: &str, subtrack: u32) -> Result<Option<Self>> {
         Self::open_span(path, subtrack, subtrack)
     }

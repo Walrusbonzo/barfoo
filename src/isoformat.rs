@@ -137,7 +137,7 @@ fn lines(v: Option<String>) -> Vec<String> {
     v.unwrap_or_default().lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect()
 }
 
-/// Read the choices from the database (at start; the window sets them with `set_prefs`).
+/// Read the choices from the database (at start; the window sets them with `save`).
 pub fn load() {
     let Some(c) = db() else { return };
     let p = Prefs {

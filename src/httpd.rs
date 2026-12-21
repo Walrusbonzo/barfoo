@@ -1,8 +1,10 @@
 //! Minimal HTTP server that feeds tracks to a DLNA renderer. Formats the renderer accepts are
-//! served as the original file (bit-identical by definition); everything else is decoded and
+//! served as the original file (bit-identical by definition); SACD and DST tracks go as native
+//! DSD in a DSF where it plays that; everything else is decoded and
 //! streamed as WAV, at the source's rate, depth and channel count where the renderer takes them.
 //! What it accepts comes from its tested profile (profile.rs); a renderer that has not been
-//! tested gets the fixed rules in `untested_mime`.
+//! tested gets the fixed rules in `untested_mime`. The companion app's phone output is served
+//! here too: the original file, or a stream encoded as it is sent.
 
 use crate::decode::{Decoder, PcmFormat};
 use crate::profile::{Format, WavSpec};
@@ -78,7 +80,7 @@ pub enum Form {
 enum Delivery {
     /// The file as it is, with this MIME type.
     Original(&'static str),
-    /// 5.0 DSD64 presented as 5.1 DSF with a silent LFE (still native DSD).
+    /// 3.0, 4.0 or 5.0 DSD64 presented as 5.1 DSF, the added channels silent (still native DSD).
     Dsd51,
     /// SACD ISO track or DST-compressed DFF, sent as native DSD in a DSF built on the fly;
     /// for an SACD, running on to track `last` of the same area.
@@ -152,37 +154,55 @@ pub fn disguised_dts(track: &Track) -> bool {
         && Decoder::open(&track.path, 0).is_ok_and(|d| d.codec == "dts" && track.codec != "dts")
 }
 
-/// Published tracks, with whether each is sent as its original file.
+/// Published tracks, with how each is sent.
 type Items = Arc<Mutex<HashMap<u64, (Arc<Track>, Delivery)>>>;
 
-/// Ids of the tracks that have been asked for.
-type Fetched = Arc<Mutex<HashSet<u64>>>;
+/// How many of the latest published tracks stay fetchable. DLNA playback, the phone and the
+/// format test all publish on the one server, so one's track mustn't go while the others publish.
+const KEEP_PUBLISHED: u64 = 256;
+
+/// Ids of published tracks: those asked for, or those that couldn't be read when they were.
+type Ids = Arc<Mutex<HashSet<u64>>>;
 
 pub struct Server {
     pub port: u16,
     items: Items,
-    fetched: Fetched,
+    fetched: Ids,
+    unreadable: Ids,
     /// Id of the renderer served, whose profile says what to send.
     device: Mutex<String>,
     next_id: AtomicU64,
 }
 
+/// The media server: one per process, which DLNA playback, the phone output and the format
+/// test all publish on. Started the first time it is needed, on `DLNA_PORT` when that is free.
+pub fn shared() -> Result<Arc<Server>> {
+    static SERVER: Mutex<Option<Arc<Server>>> = Mutex::new(None);
+    let mut s = SERVER.lock().unwrap();
+    if let Some(s) = s.as_ref() {
+        return Ok(s.clone());
+    }
+    let new = Arc::new(Server::start(crate::config::DLNA_PORT)?);
+    *s = Some(new.clone());
+    Ok(new)
+}
+
 impl Server {
-    pub fn start(port: u16) -> Result<Self> {
+    fn start(port: u16) -> Result<Self> {
         let listener = TcpListener::bind(("0.0.0.0", port)).or_else(|_| TcpListener::bind(("0.0.0.0", 0)))?;
         let port = listener.local_addr()?.port();
         let items: Items = Arc::default();
-        let fetched: Fetched = Arc::default();
-        let (shared, asked) = (items.clone(), fetched.clone());
+        let (fetched, unreadable): (Ids, Ids) = Default::default();
+        let (shared, asked, failed) = (items.clone(), fetched.clone(), unreadable.clone());
         std::thread::Builder::new().name("httpd".into()).spawn(move || {
             for conn in listener.incoming().flatten() {
-                let (items, asked) = (shared.clone(), asked.clone());
+                let (items, asked, failed) = (shared.clone(), asked.clone(), failed.clone());
                 std::thread::spawn(move || {
-                    let _ = serve(conn, &items, &asked);
+                    let _ = serve(conn, &items, &asked, &failed);
                 });
             }
         })?;
-        Ok(Server { port, items, fetched, device: Mutex::default(), next_id: AtomicU64::new(1) })
+        Ok(Server { port, items, fetched, unreadable, device: Mutex::default(), next_id: AtomicU64::new(1) })
     }
 
     /// Send what this renderer's profile says it plays.
@@ -193,6 +213,12 @@ impl Server {
     /// Has the track published at `path` been asked for?
     pub fn fetched(&self, path: &str) -> bool {
         item_id(path).is_some_and(|id| self.fetched.lock().unwrap().contains(&id))
+    }
+
+    /// Did barfoo fail to open the track published at `path` when it was asked for? What the
+    /// renderer did with it then says nothing about the format.
+    pub fn unreadable(&self, path: &str) -> bool {
+        item_id(path).is_some_and(|id| self.unreadable.lock().unwrap().contains(&id))
     }
 
     /// Make a track fetchable. Only published tracks can be requested; nothing else on disk.
@@ -239,7 +265,7 @@ impl Server {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let ext = track.path.rsplit('.').next().unwrap_or("bin").to_ascii_lowercase();
         let mut items = self.items.lock().unwrap();
-        items.retain(|k, _| *k + 32 > id);
+        items.retain(|k, _| *k + KEEP_PUBLISHED > id);
         items.insert(id, (track.clone(), delivery));
         let (path, mime, how) = match delivery {
             Delivery::Original(mime) => (format!("/t/{id}.{ext}"), mime, "original file"),
@@ -295,7 +321,7 @@ impl Server {
             (None, Quality::Low) => Delivery::Encoded(crate::convert::StreamKind::Mp3V4),
         };
         let mut items = self.items.lock().unwrap();
-        items.retain(|k, _| *k + 32 > id);
+        items.retain(|k, _| *k + KEEP_PUBLISHED > id);
         items.insert(id, (track.clone(), delivery));
         match delivery {
             Delivery::Encoded(kind) => {
@@ -310,7 +336,7 @@ impl Server {
     }
 }
 
-/// "2.0", "5.1", or "5.1 (from 5.0, silent LFE)" when channels were added for the renderer.
+/// "2.0", "5.1", or "5.1 (from 5.0, the rest silent)" when channels were added for the renderer.
 fn dsd_layout(source: usize, sent: usize) -> String {
     let name = |n: usize| match n {
         1 => "1.0".to_string(),
@@ -459,7 +485,7 @@ fn layout_name(fmt: &crate::decode::PcmFormat) -> String {
     format!("{ch} ch")
 }
 
-fn serve(mut conn: TcpStream, items: &Items, fetched: &Fetched) -> Result<()> {
+fn serve(mut conn: TcpStream, items: &Items, fetched: &Ids, unreadable: &Ids) -> Result<()> {
     let mut reader = BufReader::new(conn.try_clone()?);
     let mut line = String::new();
     reader.read_line(&mut line)?;
@@ -495,9 +521,17 @@ fn serve(mut conn: TcpStream, items: &Items, fetched: &Fetched) -> Result<()> {
     if let (Some(id), false) = (id, head) {
         fetched.lock().unwrap().insert(id);
     }
+    // A track that can't be opened is barfoo's failure, not the renderer's: noted, so that the
+    // format test doesn't take what the renderer does next for a verdict on the format.
+    let failed = |e: anyhow::Error| {
+        if let Some(id) = id {
+            unreadable.lock().unwrap().insert(id);
+        }
+        e
+    };
     match delivery {
         Delivery::Dsd51 => {
-            let mut dsd = crate::dsdpad::Dsd51::open(&track.path)?.ok_or_else(|| anyhow::anyhow!("not 5.0 DSD"))?;
+            let mut dsd = crate::dsdpad::Dsd51::open(&track.path).map_err(failed)?.ok_or_else(|| failed(anyhow::anyhow!("not 5.0 DSD")))?;
             let len = dsd.len();
             let (start, end) = span(range, len);
             respond(&mut conn, "audio/dsd", range.is_some(), start, end, len)?;
@@ -508,8 +542,9 @@ fn serve(mut conn: TcpStream, items: &Items, fetched: &Fetched) -> Result<()> {
             }
         }
         Delivery::Dsf { last } => {
-            let mut dsd = crate::dsdpad::DsfStream::open_span(&track.path, track.subtrack, last)?
-                .ok_or_else(|| anyhow::anyhow!("not a native DSD source"))?;
+            let mut dsd = crate::dsdpad::DsfStream::open_span(&track.path, track.subtrack, last)
+                .map_err(failed)?
+                .ok_or_else(|| failed(anyhow::anyhow!("not a native DSD source")))?;
             let len = dsd.len();
             let (start, end) = span(range, len);
             respond(&mut conn, "audio/dsd", range.is_some(), start, end, len)?;
@@ -520,8 +555,8 @@ fn serve(mut conn: TcpStream, items: &Items, fetched: &Fetched) -> Result<()> {
             }
         }
         Delivery::Original(mime) => {
-            let mut file = File::open(&track.path)?;
-            let len = file.len()?;
+            let mut file = File::open(&track.path).map_err(|e| failed(e.into()))?;
+            let len = file.len().map_err(|e| failed(e.into()))?;
             let (start, end) = span(range, len);
             respond(&mut conn, mime, range.is_some(), start, end, len)?;
             if !head && end > start {
@@ -540,7 +575,7 @@ fn serve(mut conn: TcpStream, items: &Items, fetched: &Fetched) -> Result<()> {
             }
         }
         Delivery::Wav(spec) => {
-            let mut dec = wav_decoder(&track, spec)?;
+            let mut dec = wav_decoder(&track, spec).map_err(failed)?;
             let fmt = dec.fmt.clone();
             let in_ch = fmt.channels as usize;
             let mix = WavMix::new(&fmt, spec);

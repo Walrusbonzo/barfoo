@@ -815,13 +815,20 @@ pub fn file_ops(ui: &Rc<Ui>, preset: Option<Op>) {
             let mut failed = false;
             glib::timeout_add_local(Duration::from_millis(50), move || loop {
                 match rx.try_recv() {
-                    Ok((src, Ok(dst))) => {
+                    Ok((src, Ok((dst, note)))) => {
                         let dst = dst.to_string_lossy().into_owned();
                         if matches!(o, Op::Move | Op::Rename) {
                             let _ = ui.db.borrow().move_path(&src, &dst);
                             ui.update_tracks(|t| (t.path == src).then(|| Track { path: dst.clone(), ..t.clone() }));
                         }
-                        log.push_str(&format!("✓ {dst}\n"));
+                        match note {
+                            // The file went, but not everything with it: left on screen to read.
+                            Some(n) => {
+                                failed = true;
+                                log.push_str(&format!("✓ {dst}, but {n}\n"));
+                            }
+                            None => log.push_str(&format!("✓ {dst}\n")),
+                        }
                     }
                     Ok((src, Err(e))) => {
                         failed = true;

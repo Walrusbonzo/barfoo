@@ -484,7 +484,7 @@ fn show_results(ui: &Rc<Ui>, mode: Mode, tracks: &[Track], results: &[Option<Res
         l.add_css_class("heading");
         grid.attach(&l, c as i32, 0, 1, 1);
     }
-    // path -> fields to write
+    // track -> fields to write
     let mut writes: Vec<(Track, Fields)> = Vec::new();
     let mut not_writable = 0;
     for (i, t) in tracks.iter().enumerate() {
@@ -870,7 +870,7 @@ pub fn sanitize(ui: &Rc<Ui>) {
     win.present();
 }
 
-/// Utilities > Copy name(s): "[artist - ]title" per selected track to the clipboard.
+/// Tagging > Copy name(s): "[artist - ]title" per selected track to the clipboard.
 pub fn copy_names(ui: &Rc<Ui>) {
     let lines: Vec<String> = selected(ui)
         .iter()

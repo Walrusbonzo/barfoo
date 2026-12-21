@@ -951,8 +951,8 @@ mod tests {
         bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ *b as u64).wrapping_mul(0x0000_0100_0000_01b3))
     }
 
-    /// Every way of running the bit loop that this CPU has gives the same bits, and they are
-    /// the bits it has always given.
+    /// Every way of running the bit loop that this CPU has gives the same bits, and they
+    /// match the fixed checksums in `GOLDEN`.
     #[test]
     fn tiers_agree() {
         let mut random = Random(0x9e37_79b9_7f4a_7c15);
@@ -979,8 +979,8 @@ mod tests {
         assert_eq!(sums, GOLDEN, "{sums:#018x?}");
     }
 
-    /// What `tiers_agree` decodes its frames to, for one to six channels. The decoder this
-    /// one replaced, with a lookup table for every eight coefficients, gave the same.
+    /// What `tiers_agree` decodes its frames to, for one to six channels. These must not
+    /// change when the decoder does.
     const GOLDEN: [u64; MAX_CHANNELS] =
         [0xe3bb3ca30a11c77a, 0x6e85039a24dea9ea, 0x79457116e4f4c059, 0xbe524990ce839520, 0x9d4accb6309a2394, 0x9d43769529b73f32];
 

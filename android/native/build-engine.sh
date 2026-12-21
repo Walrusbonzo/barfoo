@@ -32,7 +32,8 @@ export CARGO_NDK_SYSROOT_PATH="$NDK/toolchains/llvm/prebuilt/linux-x86_64/sysroo
 export BINDGEN_EXTRA_CLANG_ARGS="--sysroot=$CARGO_NDK_SYSROOT_PATH --target=$TARGET$API"
 export FFMPEG_DIR="$DEPS/$ABI"
 export PKG_CONFIG_ALLOW_CROSS=1
-# libsmb2, and no home-folder paths in panic messages (as build.sh does on Linux).
+# Where build-deps.sh's static libraries are (libsmb2, libnfs, libbluray), and no home-folder
+# paths in panic messages (as build.sh does on Linux).
 export RUSTFLAGS="-L native=$DEPS/$ABI/lib --remap-path-prefix=$HOME=~ --remap-path-prefix=$REPO=barfoo"
 
 FLAG=

@@ -39,7 +39,7 @@ pub fn is_dir(path: &str) -> bool {
     std::path::Path::new(path).is_dir()
 }
 
-/// A folder on a share: (name, is a folder) for each entry, hidden ones left out.
+/// A folder, here or on a share: (name, is a folder) for each entry, hidden ones left out.
 pub fn list(path: &str) -> Result<Vec<(String, bool)>> {
     #[cfg(target_os = "android")]
     if crate::smb::is_smb(path) {
@@ -60,8 +60,9 @@ pub fn list(path: &str) -> Result<Vec<(String, bool)>> {
 }
 
 /// Idle connections to shares, kept for reuse: opening one (and for NFS, mounting) is several
-/// round trips, and listing a large folder tree opens one per folder. Kept a minute at most,
-/// as servers drop idle sessions; a pooled connection that fails is retried on a new one.
+/// round trips, and listing a large folder tree opens one per folder. One idle for more than
+/// a minute is not used again, as servers drop idle sessions: it is closed the next time its
+/// share is asked for. A pooled connection that fails is retried on a new one.
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub struct Pool<C> {
     idle: std::sync::Mutex<Option<std::collections::HashMap<String, Vec<(std::time::Instant, C)>>>>,

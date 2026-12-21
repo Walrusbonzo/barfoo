@@ -24,6 +24,23 @@ struct Hit {
     track: Arc<Track>,
 }
 
+/// Where these hits of one playlist are now: rows move when the playlist is sorted or changed
+/// after the search, and a track taken out of it has none.
+fn rows_now<'a>(ui: &Ui, playlist: i64, hits: impl Iterator<Item = &'a Hit>) -> Vec<u32> {
+    let tabs = ui.tabs.borrow();
+    let Some(store) = tabs.iter().find(|t| t.id == playlist).map(|t| &t.store) else { return Vec::new() };
+    let id_at = |r: u32| store.item(r).map(|o| track_of(&o).id);
+    let mut index: Option<std::collections::HashMap<i64, u32>> = None;
+    hits.filter_map(|h| {
+        if id_at(h.row) == Some(h.track.id) {
+            return Some(h.row);
+        }
+        let index = index.get_or_insert_with(|| (0..store.n_items()).filter_map(|r| Some((id_at(r)?, r))).collect());
+        index.get(&h.track.id).copied()
+    })
+    .collect()
+}
+
 pub fn open(ui: &Rc<Ui>) {
     let win = gtk::Window::builder().title("Search").transient_for(&ui.win).default_width(760).default_height(520).build();
     let root = gtk::Box::new(gtk::Orientation::Vertical, 8);
@@ -137,7 +154,7 @@ pub fn open(ui: &Rc<Ui>) {
     let play_hit = {
         let (ui, hits) = (ui.clone(), hits.clone());
         Rc::new(move |i: usize| {
-            let target = hits.borrow().get(i).map(|h| (h.playlist, h.row));
+            let target = hits.borrow().get(i).and_then(|h| Some((h.playlist, *rows_now(&ui, h.playlist, std::iter::once(h)).first()?)));
             if let Some((playlist, row)) = target {
                 ui.reveal(playlist, &[row]);
                 ui.play_row(playlist, row);
@@ -172,7 +189,7 @@ pub fn open(ui: &Rc<Ui>) {
             let hits = hits.borrow();
             let at = list.selected_row().map(|r| r.index() as usize).unwrap_or(0);
             let Some(playlist) = hits.get(at).or(hits.first()).map(|h| h.playlist) else { return };
-            let rows: Vec<u32> = hits.iter().filter(|h| h.playlist == playlist).map(|h| h.row).collect();
+            let rows = rows_now(&ui, playlist, hits.iter().filter(|h| h.playlist == playlist));
             ui.reveal(playlist, &rows);
             ui.win.present();
         });

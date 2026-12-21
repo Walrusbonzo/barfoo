@@ -119,7 +119,7 @@ impl Format {
 pub struct WavSpec {
     /// The source's rate is divided by a whole number to fit under this.
     pub max_rate: u32,
-    /// 16 or 24.
+    /// 16 or 24, or 0 for the source's own (24 at most).
     pub bits: u8,
     /// Channels to send, or 0 for the source's own.
     pub channels: u16,
@@ -255,8 +255,8 @@ impl Profile {
                 bits: f["bits"].as_u64()? as u8,
                 channels: f["channels"].as_u64()? as u16,
             };
-            // No PCM is this fast: an earlier version put DSD from WavPack, sent as 176.4 kHz, down
-            // under the DSD's own rate.
+            // No PCM is this fast: a profile file can hold DSD from WavPack, sent as 176.4 kHz,
+            // under the DSD's own rate. Such an entry is left out.
             if format.container == "wav" && format.rate >= 1_411_200 {
                 continue;
             }
@@ -446,7 +446,8 @@ impl Answer {
 }
 
 pub struct Options {
-    /// The device to test. None: the one the settings name, or the first found.
+    /// The device to test. None: the one the settings name, or the first found when they
+    /// name none.
     pub device: Option<crate::dlna::Device>,
     /// Ask about each format that seems to play.
     pub ask: bool,
@@ -505,7 +506,7 @@ fn test_all(o: &Options, tx: &Sender<Step>, answers: &Receiver<Answer>) -> Resul
     let _ = tx.send(Step::Start(device.label(), groups.len()));
     let profile = load(&device.id).filter(|_| !o.fresh).map(|p| (*p).clone()).unwrap_or_default();
     let profile = Profile { id: device.id.clone(), name: device.name.clone(), ..profile };
-    let server = Server::start(crate::config::DLNA_PORT)?;
+    let server = crate::httpd::shared()?;
     let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(1) | 1;
     let mut t = Tester { o, tx, answers, device, server, profile, n: 0, seed, stopped: false, skipped: HashSet::new() };
     let outcome = t.all(&groups);
@@ -526,7 +527,7 @@ struct Tester<'a> {
     tx: &'a Sender<Step>,
     answers: &'a Receiver<Answer>,
     device: Renderer,
-    server: Server,
+    server: Arc<Server>,
     profile: Profile,
     n: usize,
     seed: u64,
@@ -597,16 +598,20 @@ impl Tester<'_> {
         if tracks.is_empty() {
             bail!("none of the music files tried could be found: is the disk or network share they are on connected?");
         }
+        let mut tried = false;
         for track in &tracks {
             let Ok(dec) = crate::decode::Decoder::open(&track.path, track.subtrack) else { continue };
             let (format, spec) = plain_wav(dec.fmt.rate, dec.fmt.channels);
             drop(dec);
             let known = self.profile.formats.get(&format).is_some_and(|f| f.verdict == Verdict::Plays && (f.heard || !self.o.ask));
             let words = Words { sending: "a plain WAV made by barfoo", note: "First check: any device should play this" };
-            let (plays, fetched) = self.play(track, Form::Wav(spec), words, &format)?;
+            let played = self.play(track, Form::Wav(spec), words, &format)?;
             if self.stopped {
                 return Ok(());
             }
+            // barfoo couldn't read this track: the next one.
+            let Some((plays, fetched)) = played else { continue };
+            tried = true;
             if !fetched {
                 bail!("{} never fetched the music from this computer: a firewall may be blocking barfoo (TCP port {})", self.device.label(), self.server.port);
             }
@@ -623,6 +628,9 @@ impl Tester<'_> {
                 }
             }
             return Ok(());
+        }
+        if !tried {
+            bail!("barfoo couldn't read the music files it picked, so nothing was tested: is the disk or network share they are on connected?");
         }
         bail!("{} did not play even plain 16-bit stereo WAV, so nothing else was tested", self.device.label())
     }
@@ -678,10 +686,12 @@ impl Tester<'_> {
                 None => "",
             };
             let words = Words { sending: &sending, note };
-            let (plays, _) = self.play(&track, form, words, f)?;
+            let played = self.play(&track, form, words, f)?;
             if self.stopped {
                 return Ok(true);
             }
+            // barfoo couldn't make or read this track: no verdict from it.
+            let Some((plays, _)) = played else { continue };
             let found = if plays {
                 match self.ask(&track, form, words, f)? {
                     Heard::Skipped => {
@@ -719,11 +729,18 @@ impl Tester<'_> {
         self.stopped
     }
 
-    /// Send a track and watch the device: (whether it plays, whether it fetched the data).
-    /// An error means contact was lost, which says nothing about the format.
-    fn play(&mut self, track: &Arc<Track>, form: Form, words: Words, f: &Format) -> Result<(bool, bool)> {
+    /// Send a track and watch the device: (whether it plays, whether it fetched the data). None
+    /// when barfoo couldn't make the track in this form or read it, which says nothing about
+    /// the device. An error means contact was lost, which says nothing about the format.
+    fn play(&mut self, track: &Arc<Track>, form: Form, words: Words, f: &Format) -> Result<Option<(bool, bool)>> {
         let _ = self.tx.send(Step::Testing { n: self.n, label: f.label(), sending: words.sending.into(), track: track.path.clone(), note: words.note.into() });
-        let Some(p) = self.server.publish_as(track, form) else { return Ok((false, true)) };
+        let Some(p) = self.server.publish_as(track, form) else { return Ok(None) };
+        let (plays, fetched) = self.watch(track, &p)?;
+        Ok((plays || !self.server.unreadable(&p.path)).then_some((plays, fetched)))
+    }
+
+    /// Have the device play a published track: (whether it plays, whether it fetched the data).
+    fn watch(&mut self, track: &Arc<Track>, p: &crate::httpd::Published) -> Result<(bool, bool)> {
         let _ = self.device.stop();
         let url = format!("http://{}:{}{}", self.device.local_ip, self.server.port, p.path);
         let sent = self
@@ -739,6 +756,10 @@ impl Tester<'_> {
         loop {
             std::thread::sleep(Duration::from_millis(400));
             if self.check_stop() {
+                return Ok((false, true));
+            }
+            // barfoo couldn't read the track: nothing more to wait for.
+            if playing.is_none() && self.server.unreadable(&p.path) {
                 return Ok((false, true));
             }
             let fetched = self.server.fetched(&p.path);
@@ -874,8 +895,8 @@ mod tests {
 
     #[test]
     fn impossible_wavs_are_dropped() {
-        // What the first version recorded on a TA-AN1000: 352.8 kHz must come down to 176.4, not
-        // go out as 16 bit because of the misnamed one.
+        // A profile file with a WAV at a DSD rate, from a TA-AN1000: 352.8 kHz must come down to
+        // 176.4, not go out as 16 bit because of the misnamed one.
         let p = profile(&[
             (Format::wav(1_411_200, 16, 2), Verdict::Plays),
             (Format::wav(352_800, 24, 2), Verdict::Silent),

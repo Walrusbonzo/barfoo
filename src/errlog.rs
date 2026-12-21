@@ -86,6 +86,11 @@ pub fn report(source: &str, what: &str) {
     }
 }
 
+/// What a caught panic said.
+pub fn panic_text(p: &(dyn std::any::Any + Send)) -> String {
+    p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_else(|| "a fault in barfoo".into())
+}
+
 /// Problems reported since the last call.
 pub fn take_new() -> Vec<Problem> {
     std::mem::take(&mut *NEW.lock().unwrap())

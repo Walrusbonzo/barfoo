@@ -1,7 +1,7 @@
 //! Reading and writing tags, with foobar2000's field names (`artist`, `album artist`,
 //! `tracknumber`, `totaltracks`, ...) as the common vocabulary. FLAC is edited in place with
-//! metaflac; MP3, MP4/M4A, WavPack and Ogg/Opus are rewritten by FFmpeg with the audio copied
-//! untouched.
+//! metaflac and WavPack's APEv2 tag with lofty; MP3, MP4/M4A and Ogg/Opus are rewritten by
+//! FFmpeg with the audio copied untouched.
 #![cfg_attr(not(feature = "gui"), allow(dead_code))]
 
 use crate::titlefmt::Fields;
@@ -48,13 +48,13 @@ fn field_name(key: &str) -> String {
     .to_string()
 }
 
-/// Can this track's tags be edited? Files of the formats below, and SACD / DVD-Audio image
-/// tracks (whose tags go into the XML beside the image).
+/// Can this track's tags be edited? Files of the formats below, and the tracks whose tags go
+/// into a metabase XML (disc-image tracks, and files barfoo can't write tags into).
 pub fn taggable(t: &Track) -> bool {
     writable(t) || crate::metabase::handles(t)
 }
 
-/// A track's tags: from the file, or for a disc-image track from its metabase XML.
+/// A track's tags: from the file, or for a metabase track from its XML.
 pub fn read_t(t: &Track) -> Result<Fields> {
     if crate::metabase::handles(t) {
         crate::metabase::read(t)
@@ -491,6 +491,61 @@ fn remux(path: &str, extra: &[&str], keep_tags: bool) -> Result<()> {
     Ok(())
 }
 
+/// A FLAC file's Vorbis comments ("NAME=value"), exactly as stored and in their order.
+fn flac_comments(path: &str) -> Result<Vec<String>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::io::BufReader::new(crate::vfs::File::open(path).with_context(|| format!("open {path}"))?);
+    let mut sync = [0u8; 4];
+    f.read_exact(&mut sync).context("not a FLAC file")?;
+    // An ID3v2 tag in front, which some programs add, is passed over as libFLAC does.
+    if &sync[..3] == b"ID3" {
+        let mut h = [0u8; 6];
+        f.read_exact(&mut h).context("not a FLAC file")?;
+        let size = h[2..6].iter().fold(0u64, |n, b| n << 7 | u64::from(b & 0x7f));
+        f.seek(SeekFrom::Start(10 + size))?;
+        f.read_exact(&mut sync).context("not a FLAC file")?;
+    }
+    if &sync != b"fLaC" {
+        bail!("not a FLAC file");
+    }
+    loop {
+        let mut h = [0u8; 4];
+        f.read_exact(&mut h).context("the FLAC file's metadata is cut short")?;
+        let len = u32::from_be_bytes([0, h[1], h[2], h[3]]);
+        if h[0] & 0x7f == 4 {
+            let mut block = vec![0u8; len as usize];
+            f.read_exact(&mut block).context("the FLAC file's metadata is cut short")?;
+            return vorbis_comments(&block);
+        }
+        if h[0] & 0x80 != 0 {
+            return Ok(Vec::new());
+        }
+        f.seek(SeekFrom::Current(i64::from(len)))?;
+    }
+}
+
+/// The comments in a Vorbis comment block: the vendor string, the count, then each comment,
+/// every length a little-endian u32 before what it counts.
+fn vorbis_comments(block: &[u8]) -> Result<Vec<String>> {
+    let damaged = || anyhow::anyhow!("the FLAC file's Vorbis comment block is damaged");
+    let u32_at = |at: usize| block.get(at..at + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize);
+    // What the length at `at` counts, and where it ends.
+    let counted = |at: usize| {
+        let end = (at + 4).checked_add(u32_at(at)?)?;
+        Some((block.get(at + 4..end)?, end))
+    };
+    let (_vendor, mut at) = counted(0).ok_or_else(damaged)?;
+    let count = u32_at(at).ok_or_else(damaged)?;
+    at += 4;
+    let mut out = Vec::new();
+    for _ in 0..count {
+        let (c, end) = counted(at).ok_or_else(damaged)?;
+        out.push(String::from_utf8(c.to_vec()).map_err(|_| anyhow::anyhow!("a tag in the file isn't UTF-8 text"))?);
+        at = end;
+    }
+    Ok(out)
+}
+
 fn metaflac(path: &str, args: &[&str]) -> Result<()> {
     let out = crate::config::tool("metaflac").arg("--preserve-modtime").args(args).arg(path).output().context("run metaflac")?;
     if !out.status.success() {
@@ -527,13 +582,17 @@ pub fn optimize(path: &str, minimize: bool) -> Result<()> {
 /// Utilities > Rewrite file tags: write the file's tags back out (FLAC Vorbis comments
 /// re-serialised; MP3 as ID3v2.4 without ID3v1; other formats rewritten whole).
 pub fn rewrite(path: &str) -> Result<()> {
-    let current = read(path)?;
     match ext(path).as_str() {
+        // Every comment as stored, in its order, in one metaflac run: FFmpeg's view of them
+        // (`read`) leaves some out (the channel mask, ENCODER...) and joins repeated ones.
         "flac" => {
-            metaflac(path, &["--remove-all-tags"])?;
-            write_flac(path, &current)
+            let comments = flac_comments(path)?;
+            let mut args = vec!["--no-utf8-convert".to_string(), "--remove-all-tags".to_string()];
+            args.extend(comments.iter().map(|c| format!("--set-tag={c}")));
+            metaflac(path, &args.iter().map(String::as_str).collect::<Vec<_>>())
         }
         "m4a" | "mp4" => {
+            let current = read(path)?;
             remux(path, &[], true)?;
             let free: Fields = current.into_iter().filter(|(k, _)| !MP4_NATIVE.contains(&k.as_str())).collect();
             write_mp4_freeform(path, &free)
@@ -684,6 +743,76 @@ pub fn sanitize(path: &str, s: &Sanitize) -> Result<()> {
             extract_cover(path)?;
             clear_pictures(path)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// A FLAC file with these comments and no audio (STREAMINFO: 44.1 kHz, stereo, 16 bit).
+    fn flac_with(comments: &[&str]) -> Vec<u8> {
+        let mut info = vec![0x10, 0x00, 0x10, 0x00, 0, 0, 0, 0, 0, 0, 0x0a, 0xc4, 0x42, 0xf0];
+        info.resize(34, 0);
+        let vendor = "reference libFLAC";
+        let mut vc = (vendor.len() as u32).to_le_bytes().to_vec();
+        vc.extend(vendor.as_bytes());
+        vc.extend((comments.len() as u32).to_le_bytes());
+        for c in comments {
+            vc.extend((c.len() as u32).to_le_bytes());
+            vc.extend(c.as_bytes());
+        }
+        let mut f = b"fLaC".to_vec();
+        f.push(0);
+        f.extend(&(info.len() as u32).to_be_bytes()[1..]);
+        f.extend(info);
+        f.push(0x84);
+        f.extend(&(vc.len() as u32).to_be_bytes()[1..]);
+        f.extend(vc);
+        f
+    }
+
+    /// Comments that FFmpeg's view of the file (`read`) leaves out or changes: ones it doesn't
+    /// report, repeated ones, a value over several lines, spaces at a value's ends.
+    const KEEP: &[&str] = &[
+        "TITLE=Song",
+        "WAVEFORMATEXTENSIBLE_CHANNEL_MASK=0x0033",
+        "MUSICBRAINZ_ARTISTID=aaa",
+        "MUSICBRAINZ_ARTISTID=bbb",
+        "ENCODER=dBpoweramp",
+        "LYRICS=line one\nline two",
+        "Album Artist=  spaced  ",
+    ];
+
+    #[test]
+    fn flac_comments_as_stored() {
+        let dir = std::env::temp_dir().join(format!("barfoo-tags-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("a.flac");
+        std::fs::write(&p, flac_with(KEEP)).unwrap();
+        assert_eq!(super::flac_comments(&p.to_string_lossy()).unwrap(), KEEP);
+        // Behind an ID3v2 tag.
+        std::fs::write(&p, [b"ID3\x03\x00\x00\x00\x00\x00\x03abc".to_vec(), flac_with(KEEP)].concat()).unwrap();
+        assert_eq!(super::flac_comments(&p.to_string_lossy()).unwrap(), KEEP);
+        // Cut short, or a count beyond the block: an error, not a panic.
+        let whole = flac_with(KEEP);
+        std::fs::write(&p, &whole[..whole.len() - 5]).unwrap();
+        assert!(super::flac_comments(&p.to_string_lossy()).is_err());
+        assert!(super::vorbis_comments(&[0, 0, 0, 0, 9, 0, 0, 0]).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn flac_rewrite_keeps_every_comment() {
+        if crate::config::tool("metaflac").arg("--version").output().is_err() {
+            eprintln!("metaflac isn't installed: FLAC rewrite not tested");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("barfoo-rewrite-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("a.flac").to_string_lossy().into_owned();
+        std::fs::write(&p, flac_with(KEEP)).unwrap();
+        super::rewrite(&p).unwrap();
+        assert_eq!(super::flac_comments(&p).unwrap(), KEEP);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
 

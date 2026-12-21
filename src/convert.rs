@@ -13,6 +13,7 @@ use crate::tags;
 use crate::titlefmt::{self, Fields};
 use crate::track::Track;
 use anyhow::{anyhow, bail, Context, Result};
+use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -155,16 +156,19 @@ pub fn spawn(tracks: Vec<Track>, settings: Settings, cancel: Arc<AtomicBool>) ->
     let running = Arc::new(AtomicUsize::new(threads));
     // The converted files, for the scan after the last one.
     let outputs: Arc<std::sync::Mutex<Vec<Option<PathBuf>>>> = Arc::new(std::sync::Mutex::new(vec![None; tracks.len()]));
+    // The output files taken by this conversion's tracks so far: two tracks whose names come
+    // out the same must not write one file.
+    let taken: Arc<std::sync::Mutex<HashSet<PathBuf>>> = Arc::default();
     for _ in 0..threads {
-        let (tracks, next, running, tx, cancel, s, outputs) =
-            (tracks.clone(), next.clone(), running.clone(), tx.clone(), cancel.clone(), settings.clone(), outputs.clone());
+        let (tracks, next, running, tx, cancel, s, outputs, taken) =
+            (tracks.clone(), next.clone(), running.clone(), tx.clone(), cancel.clone(), settings.clone(), outputs.clone(), taken.clone());
         std::thread::spawn(move || {
             loop {
                 let i = next.fetch_add(1, Ordering::SeqCst);
                 if i >= tracks.len() || cancel.load(Ordering::Relaxed) {
                     break;
                 }
-                let r = convert(&tracks[i], &s, &cancel, &|f| {
+                let r = convert(&tracks[i], &s, &taken, &cancel, &|f| {
                     let _ = tx.send(Progress::At(i, f));
                 });
                 if let Ok((path, _)) = &r {
@@ -826,19 +830,26 @@ pub fn stream(t: &Track, start: f64, kind: StreamKind, out: &mut dyn Write) -> R
     fed
 }
 
-/// Convert one track. Returns the output file and any notes.
-fn convert(t: &Track, s: &Settings, cancel: &AtomicBool, progress: &dyn Fn(f64)) -> Result<(PathBuf, String)> {
+/// Convert one track. Returns the output file and any notes. `taken` holds the output files
+/// of the conversion's other tracks: one already there is not written again.
+fn convert(t: &Track, s: &Settings, taken: &std::sync::Mutex<HashSet<PathBuf>>, cancel: &AtomicBool, progress: &dyn Fn(f64)) -> Result<(PathBuf, String)> {
     let fields = tags::fields(t);
     let out = output_path(t, &fields, s);
     if Path::new(&t.path).canonicalize().ok() == out.canonicalize().ok() {
         bail!("the output would replace the source file");
+    }
+    if !taken.lock().unwrap().insert(out.clone()) {
+        bail!("{} is another track's output in this conversion too (skipped)", out.display());
     }
     if out.exists() && !s.overwrite {
         bail!("{} already exists (skipped)", out.display());
     }
     let dir = out.parent().context("no output folder")?;
     std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
-    let tmp = dir.join(format!(".{}.barfoo-part.{}", out.file_stem().unwrap_or_default().to_string_lossy(), s.codec.ext()));
+    // Numbered, so that no two conversions running at once ever write the same one.
+    static PART: AtomicUsize = AtomicUsize::new(0);
+    let part = PART.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!(".{}.barfoo-part{part}.{}", out.file_stem().unwrap_or_default().to_string_lossy(), s.codec.ext()));
 
     let mut dec = Decoder::open(&t.path, t.subtrack)?;
     dec.set_range(t.start, t.end)?;

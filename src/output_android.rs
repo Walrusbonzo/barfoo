@@ -3,7 +3,7 @@
 //! The System output (`config::PIPEWIRE_DEVICE`) is a shared stream: Android mixes it with
 //! other apps and resamples as it likes. Any other device name asks for an exclusive stream
 //! first and falls back to a shared one. Android 14 and later can be told to keep a USB DAC
-//! bit-perfect; that is set from the app, not here.
+//! bit-perfect, but only from Java, and the app doesn't ask for it.
 //!
 //! No bitstream passthrough yet (AAudio has IEC 61937 only from Android 14), so compressed
 //! formats are decoded.
@@ -29,8 +29,8 @@ const FORMAT_I32: i32 = 4;
 const SHARING_EXCLUSIVE: i32 = 0;
 const SHARING_SHARED: i32 = 1;
 const PERFORMANCE_POWER_SAVING: i32 = 11;
-const STATE_PAUSED: i32 = 7;
-const STATE_FLUSHED: i32 = 9;
+const STATE_PAUSED: i32 = 6;
+const STATE_FLUSHED: i32 = 8;
 
 #[link(name = "aaudio")]
 extern "C" {
@@ -50,6 +50,7 @@ extern "C" {
     fn AAudioStream_requestFlush(s: *mut Stream) -> i32;
     fn AAudioStream_requestStop(s: *mut Stream) -> i32;
     fn AAudioStream_waitForStateChange(s: *mut Stream, input: i32, next: *mut i32, timeout_ns: i64) -> i32;
+    fn AAudioStream_getState(s: *mut Stream) -> i32;
     fn AAudioStream_write(s: *mut Stream, buf: *const c_void, frames: i32, timeout_ns: i64) -> i32;
     fn AAudioStream_getSampleRate(s: *mut Stream) -> i32;
     fn AAudioStream_getChannelCount(s: *mut Stream) -> i32;
@@ -268,19 +269,29 @@ impl DeviceOut {
         }
     }
 
-    fn wait(&self, from: i32) {
-        let mut next = 0;
-        unsafe { AAudioStream_waitForStateChange(self.stream, from, &mut next, 500_000_000) };
+    /// Wait until the stream is in state `target`, which it reaches a little after it is asked
+    /// to: half a second at most.
+    fn wait_for(&self, target: i32) {
+        let until = Instant::now() + Duration::from_millis(500);
+        let mut state = unsafe { AAudioStream_getState(self.stream) };
+        while state != target {
+            let left = until.saturating_duration_since(Instant::now()).as_nanos() as i64;
+            let from = state;
+            if left == 0 || unsafe { AAudioStream_waitForStateChange(self.stream, from, &mut state, left) } != OK {
+                break;
+            }
+        }
     }
 
-    /// Discard queued audio (seek, stop, manual track change).
+    /// Discard queued audio (seek, stop, manual track change). AAudio flushes only a paused
+    /// stream (or one stopped or not yet started), so the pause has to have happened first.
     pub fn flush(&mut self) {
-        unsafe {
-            AAudioStream_requestPause(self.stream);
+        if unsafe { AAudioStream_requestPause(self.stream) } == OK {
+            self.wait_for(STATE_PAUSED);
         }
-        self.wait(STATE_PAUSED - 1);
-        unsafe { AAudioStream_requestFlush(self.stream) };
-        self.wait(STATE_FLUSHED - 1);
+        if unsafe { AAudioStream_requestFlush(self.stream) } == OK {
+            self.wait_for(STATE_FLUSHED);
+        }
         self.running = false;
         self.paused = false;
     }

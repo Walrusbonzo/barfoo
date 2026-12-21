@@ -3,8 +3,8 @@
 ## FFmpeg: dynamically linked, not bundled
 
 `ffmpeg-next` is built without its `static` feature, so barfoo links against the system's
-FFmpeg shared libraries (`libavcodec`, `libavformat`, `libavutil`, `libswresample`), plus
-`libbluray`. Check with `ldd target/release/barfoo`.
+FFmpeg shared libraries (`libavcodec`, `libavformat`, `libavutil`, `libswresample`,
+`libavdevice`), plus `libbluray`. Check with `ldd target/release/barfoo`.
 
 - Decoding is done by the distro's FFmpeg. A minor FFmpeg update is picked up without a
   rebuild. A major version change (new `.so` number) needs one.
@@ -82,8 +82,8 @@ Any x86-only fast path needs a portable path beside it that stays correct and re
   memory and prints an MD5 of the output. The MD5 must not change when the decoder does.
 - `cargo test dst::` checks that every build decodes the same bits, against fixed checksums.
 - Measured on a Zen 4 desktop, stereo / 5.1, as multiples of real time: AVX2 about 41 / 15 to 17,
-  portable about 27 / 9 to 11. The table-lookup decoder this replaced did 24 / 7 to 9.
-- Tried and dropped: an AVX-512 (VNNI) build of the sums was slower than AVX2 on Zen 4.
+  portable about 27 / 9 to 11. A table-lookup decoder does 24 / 7 to 9.
+- An AVX-512 (VNNI) build of the sums is slower than AVX2 on Zen 4: don't add one.
 - The loop is limited by instructions per bit and by the arithmetic decoder's serial chain.
   Calls or panics inside the loop push its state onto the stack and cost a lot.
 - Not checked on ARM: the portable path is plain Rust and has only been compiled and run
@@ -115,19 +115,20 @@ seek is a new stream with `?start=`. Test on the emulator: the host is `10.0.2.2
 
 ## Android Player mode (proof of concept)
 
-The companion app opens on a mode choice: Remote Control (the app as before) or Player, where
-barfoo itself runs on the device. The engine is `barfoo daemon` built for Android, shipped as
+The companion app opens on a mode choice: Remote Control (the app controls a barfoo elsewhere)
+or Player, where barfoo itself runs on the device. The engine is `barfoo daemon` built for Android, shipped as
 `jniLibs/<abi>/libbarfoo.so` and started by `EngineService` ([android/app/src/main/java/org/barfoo/remote/Engine.kt](android/app/src/main/java/org/barfoo/remote/Engine.kt))
-with `BARFOO_LISTEN=127.0.0.1` (no mDNS, nothing reachable from the network) and
+with `BARFOO_LISTEN=127.0.0.1` (no mDNS, and the API can't be reached from the network; the media server for DLNA listens on every interface) and
 `BARFOO_OUTPUT=pipewire`; the app's usual screens drive it over the same API.
 
-- Build: `android/native/build-deps.sh <abi>` once (FFmpeg and libsmb2 into `~/Android/barfoo-deps`),
-  then `android/native/build-engine.sh <abi> [release]`, then Gradle. ABIs: `arm64-v8a` (devices),
-  `x86_64` (emulator). Needs rustup's toolchain in `~/.cargo/bin`: the system Rust has no Android std.
+- Build: `android/native/build-deps.sh <abi>` once (FFmpeg, libbluray, libsoxr, libsmb2 and
+  libnfs into `~/Android/barfoo-deps`), then `android/native/build-engine.sh <abi> [release]`,
+  then Gradle. ABIs: `arm64-v8a` (devices), `x86_64` (emulator). Needs rustup's toolchain in
+  `~/.cargo/bin`: the system Rust has no Android std.
 - Release APK: `gradle assembleRelease` in android/, then `android/native/sign-release.sh`, which
   signs it with `~/.android/barfoo-release.p12` into `dist/barfoo-<version>.apk`. apksigner asks
-  for the key's password (the user types it; never ask for it). The Pixel runs release builds
-  now: a debug build won't install over them.
+  for the key's password (the user types it; never ask for it). The Pixel runs release
+  builds: a debug build won't install over them.
 - Output: [src/output_android.rs](src/output_android.rs), AAudio, same interface as output.rs. No passthrough yet,
   no USB bit-perfect mode yet (Android 14's mixer attributes are set from Java). More than two
   channels are downmixed to stereo there with `convert::matrix` (as the converter does), not
@@ -138,15 +139,15 @@ with `BARFOO_LISTEN=127.0.0.1` (no mDNS, nothing reachable from the network) and
   `smb2_disconnect_share` after a failed call: destroying the context is enough and is safe.
 - Device storage: folders by path, which needs All files access (ISOs and cue sheets aren't media).
 - libbluray is built static (with libudfread) into libavformat and barfoo; no BD-J. A Blu-ray
-  ISO on a share is opened with `bd_open_stream` (blocks read over SMB) and FFmpeg reads its
-  playlist through `BdStream` in bluray.rs, as its own `bluray:` protocol would. `smb::File`
+  ISO on a share is opened with `bd_open_stream` (blocks read from the share) and FFmpeg reads its
+  playlist through `BdStream` in bluray.rs, as its own `bluray:` protocol would. `vfs::Remote`
   reads 1 MiB ahead of small reads: libbluray asks for 6 KiB at a time.
 - Code that reads files itself (SACD, DVD-Audio, cue sheets, DSF packaging, the DLNA server's
   original-file delivery, WavPack tags, disc XML) goes through `vfs::File` / `vfs::read` /
   `vfs::is_file`, never `std::fs`, so it works on shares. Not yet on shares: Blu-ray folders,
   folder art, writing tags or disc XML.
 - libsoxr 0.1.3 (as on Linux) is built static into libswresample, so DSD→PCM and other
-  resampling match Linux: SACD output was bit-identical on the x86_64 emulator. Not checked
+  resampling match Linux: SACD output is bit-identical on the x86_64 emulator. Not checked
   on ARM, where soxr's float code may round differently.
 - FFmpeg finds libsoxr by `-I`/`-L` paths relative to its build folder: FFmpeg keeps its
   configure options in libavutil, so absolute ones would hold the home folder. (`LIBRARY_PATH`
@@ -162,6 +163,9 @@ with `BARFOO_LISTEN=127.0.0.1` (no mDNS, nothing reachable from the network) and
   retried on a new one. Listing a folder costs a round trip, not a mount.
 - The app changes the engine's settings file and then calls `POST /api/reload`, so adds and
   playback carry on; it restarts the engine only if that call fails.
+- `EngineService` starts the engine again when it stops by itself (a crash, or Android ending
+  it): after 1 s, then 2, 4, 8 and 16 s while it keeps stopping within a minute of starting.
+  After five such stops it gives up and logs "engine keeps stopping: giving up".
 - Player mode's ⋮ → Settings… holds DLNA devices (`POST /api/dlna/search`, `/api/dlna/forget`:
   the same search and merge as the Linux Settings window, `dlna::merge`), Music sources, ISO
   Track Loading (`GET`/`POST /api/iso`, saved with `isoformat::save` as the window does; with
@@ -173,5 +177,5 @@ with `BARFOO_LISTEN=127.0.0.1` (no mDNS, nothing reachable from the network) and
 - The app uses its own colours (`LightColors`/`DarkColors` in Ui.kt), not Android's wallpaper
   colours, which can be too faint: keep white text on the primary blue at 4.5:1 or better.
 - Code that checks a track's file is there uses `vfs::exists`, not `Path::exists`, or every
-  file on a share looks missing (the format test once failed that way).
+  file on a share looks missing.
 - Not on Android yet: the helper programs (conversion, tag writing).

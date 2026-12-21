@@ -375,7 +375,7 @@ fn main() {
         },
         // serve <paths...>: publish tracks on the media server and print their URLs (testing)
         Some("serve") => {
-            let server = httpd::Server::start(config::DLNA_PORT).expect("start server");
+            let server = httpd::shared().expect("start server");
             for f in scan::expand(&paths()).iter().filter_map(|f| decode::probe(f).ok()).flatten() {
                 let p = server.publish(&Arc::new(f));
                 println!("http://127.0.0.1:{}{} {} | {}", server.port, p.path, p.mime, p.how);

@@ -41,9 +41,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import kotlinx.coroutines.launch
 
 /**
- * The format test, answered from the room the music is in. barfoo runs it, on the renderer its
- * settings name, and waits at each question; its own window shows the same test. Opened for
- * one renderer ([fixed]: Player mode's Settings), it tests that one and offers no other.
+ * The format test, answered from the room the music is in. barfoo runs it, on the renderer
+ * chosen here (at first the one in use), and waits at each question; its own window shows the
+ * same test. Opened for one renderer ([fixed]: Player mode's Settings), it tests that one and
+ * offers no other.
  */
 @Composable
 fun FormatTestScreen(remote: Remote, fixed: Device? = null, close: () -> Unit) {

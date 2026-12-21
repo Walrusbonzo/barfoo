@@ -93,25 +93,28 @@ pub struct Settings {
 impl Settings {
     fn from_text(text: &str) -> Self {
         let mut s = Settings::default();
-        for (k, v) in parse(text) {
+        for (k, raw) in parse(text) {
+            let v = raw.trim_end().to_string();
             match k.as_str() {
                 "library" if !v.is_empty() => s.library.push(v),
                 "device" => s.device = v,
                 "dlna_renderer" => s.dlna_renderer = v,
                 "nfs_export" if !v.is_empty() => s.nfs_exports.push(v),
+                // These end in a field that may be empty or end in a space (a password, a
+                // name): split as written, before anything is trimmed from the end.
                 "smb_login" => {
-                    let mut f = v.splitn(3, " | ");
+                    let mut f = raw.splitn(3, " | ");
                     if let (Some(share), Some(user), Some(pw)) = (f.next(), f.next(), f.next()) {
                         s.smb_logins.push((share.into(), user.into(), pw.into()));
                     }
                 }
                 "dlna_device" => {
-                    if let Some((id, name)) = v.split_once(" | ") {
+                    if let Some((id, name)) = raw.split_once(" | ") {
                         s.dlna_devices.push(crate::dlna::Device { id: id.into(), name: name.into() });
                     }
                 }
                 "dlna_name" => {
-                    if let Some((id, name)) = v.split_once(" | ") {
+                    if let Some((id, name)) = raw.split_once(" | ") {
                         s.dlna_names.push((id.into(), name.into()));
                     }
                 }
@@ -187,11 +190,13 @@ pub fn overridden(env: &str) -> Option<String> {
     std::env::var(env).ok()
 }
 
+/// The `key = value` lines: keys in lower case, each value from its first character after
+/// the `=` to the end of the line as written.
 fn parse(text: &str) -> Vec<(String, String)> {
     text.lines()
         .filter(|l| !l.trim_start().starts_with('#'))
         .filter_map(|l| l.split_once('='))
-        .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string()))
+        .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim_start().to_string()))
         .filter(|(k, _)| !k.is_empty())
         .collect()
 }
@@ -321,6 +326,15 @@ mod tests {
         let odd = Settings { dlna_devices: vec![crate::dlna::Device { id: "a".into(), name: "b\ndevice = c".into() }], ..Default::default() };
         assert_eq!(Settings::from_text(&odd.to_text()).device, "");
         assert_eq!(Settings::from_text(&Settings::default().to_text()), Settings::default());
+        // A last field that is empty or ends in a space comes back as it went.
+        let ends = Settings {
+            dlna_devices: vec![crate::dlna::Device { id: "uuid:3".into(), name: "".into() }],
+            dlna_names: vec![("uuid:3".into(), "Den ".into())],
+            smb_logins: vec![("//nas/a".into(), "me".into(), "".into()), ("//nas/b".into(), "".into(), " pw ".into())],
+            ..Default::default()
+        };
+        assert_eq!(Settings::from_text(&ends.to_text()), ends);
+        assert_eq!(Settings::from_text("library = /mnt/a  \n").library, ["/mnt/a"]);
     }
     #[test]
     fn expands_home() {

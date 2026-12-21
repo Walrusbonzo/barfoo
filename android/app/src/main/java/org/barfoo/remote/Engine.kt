@@ -10,8 +10,11 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.net.wifi.WifiManager
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.os.PowerManager
+import android.os.SystemClock
 import android.util.Log
 import java.io.File
 
@@ -41,15 +44,18 @@ object Engine {
 
     fun sources(context: Context): Sources {
         val lines = configFile(context).takeIf { it.exists() }?.readLines() ?: listOf()
+        // Each value from its first character after the '=' to the end of the line as written.
         fun values(key: String) = lines.mapNotNull { l ->
             val (k, v) = l.split('=', limit = 2).takeIf { it.size == 2 } ?: return@mapNotNull null
-            if (k.trim().equals(key, ignoreCase = true) && !l.trimStart().startsWith("#")) v.trim() else null
+            if (k.trim().equals(key, ignoreCase = true) && !l.trimStart().startsWith("#")) v.trimStart() else null
         }
+        // A login ends in its password, which may be empty or end in a space: split as written,
+        // before anything is trimmed from the end.
         val logins = values("smb_login").mapNotNull { v ->
             val f = v.split(" | ", limit = 3)
             if (f.size == 3) Login(f[0], f[1], f[2]) else null
         }
-        return Sources(values("library"), logins, values("nfs_export"))
+        return Sources(values("library").map { it.trimEnd() }, logins, values("nfs_export").map { it.trimEnd() })
     }
 
     /**
@@ -124,6 +130,11 @@ class EngineService : Service() {
     private var wifi: WifiManager.WifiLock? = null
     /** DLNA renderers answer a search on the network's multicast address. */
     private var multicast: WifiManager.MulticastLock? = null
+    private val main = Handler(Looper.getMainLooper())
+    private val relaunch = Runnable { launch() }
+    /** When the engine last started, and how many times in a row it has stopped within a minute of starting. */
+    private var started = 0L
+    private var quick = 0
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -161,6 +172,7 @@ class EngineService : Service() {
     }
 
     private fun launch() {
+        main.removeCallbacks(relaunch)
         val lib = applicationInfo.nativeLibraryDir
         val home = Engine.home(this)
         val pb = ProcessBuilder("$lib/libbarfoo.so", "daemon").directory(home).redirectErrorStream(true)
@@ -180,13 +192,38 @@ class EngineService : Service() {
             return
         }
         process = p
+        started = SystemClock.elapsedRealtime()
         // The engine's messages go to the system log (adb logcat -s barfoo).
         Thread {
             runCatching { p.inputStream.bufferedReader().forEachLine { Log.i("barfoo", it) } }
         }.apply { isDaemon = true }.start()
+        // An engine that stops by itself (a crash, or Android ending it) is started again. One
+        // this service stops is no longer [process] when this runs, so it stays stopped.
+        Thread {
+            val code = runCatching { p.waitFor() }.getOrNull() ?: return@Thread
+            main.post { if (process === p) stopped(code) }
+        }.apply { isDaemon = true }.start()
+    }
+
+    /**
+     * The engine stopped by itself: start it again, after a pause that doubles each time it
+     * stops within a minute of starting. After five such stops in a row the service gives up.
+     */
+    private fun stopped(code: Int) {
+        process = null
+        val ran = SystemClock.elapsedRealtime() - started
+        quick = if (ran < 60_000) quick + 1 else 0
+        Log.w("barfoo", "engine stopped (exit $code) after ${ran / 1000} s")
+        if (quick >= 5) {
+            Log.e("barfoo", "engine keeps stopping: giving up")
+            stopSelf()
+        } else {
+            main.postDelayed(relaunch, 1000L shl quick)
+        }
     }
 
     private fun kill() {
+        main.removeCallbacks(relaunch)
         process?.let { p ->
             p.destroy()
             runCatching { p.waitFor(2, java.util.concurrent.TimeUnit.SECONDS) }

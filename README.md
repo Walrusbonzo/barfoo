@@ -144,9 +144,16 @@ needs `lame` and `flac` installed where barfoo runs.
 barfoo can also run as a **headless daemon** (`barfoo daemon`), with no window, controlled
 entirely from the app.
 
+### Player mode
+
+The app opens on a choice of **Remote Control** or **Player**. In Player mode barfoo itself
+runs on the phone or tablet: it plays music from SMB and NFS shares and from the device's own
+storage, on the device or on a DLNA renderer. **⋮ > Settings…** holds the music sources, the
+DLNA devices and ISO Track Loading. Converting and tag writing aren't available there.
+
 ## Building
 
-barfoo needs Rust and the development packages for FFmpeg, ALSA, GTK 4 and libbluray.
+barfoo needs Rust and the development packages for FFmpeg, ALSA, GTK 4, libbluray and SQLite.
 
 ```bash
 cargo build --release
@@ -177,7 +184,7 @@ windows\build.ps1        # target\release\barfoo.exe, with everything it needs b
 windows\package.ps1      # packs it all into dist\barfoo-windows-x64.7z (-Apk adds the Android app)
 ```
 
-Add `-DaemonOnly` to both for the build without a window. The command-line tools other than
+Add `-DaemonOnly` to the first two for the build without a window. The command-line tools other than
 `ffmpeg` and `curl` aren't included: put them beside `barfoo.exe` or on the `PATH`.
 
 Two outputs play on the PC itself:

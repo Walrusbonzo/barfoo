@@ -42,8 +42,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 
 /**
- * Player mode's music sources: the library folders barfoo may add from, on SMB shares or on
- * this device. Saving restarts the engine with them.
+ * Player mode's music sources: the library folders barfoo may add from, on SMB or NFS shares
+ * or on this device. Saving has the engine read them again.
  */
 @Composable
 fun SourcesScreen(close: () -> Unit) {

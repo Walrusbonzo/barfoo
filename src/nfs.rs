@@ -224,7 +224,7 @@ impl crate::vfs::Source for File {
         self.size
     }
 
-    /// One read, up to 1 MiB (libnfs splits it into the server's maximum itself).
+    /// One read, up to 1 MiB (libnfs cuts it to the server's maximum, so fewer bytes may come).
     fn pread(&mut self, buf: &mut [u8], at: u64) -> Result<usize> {
         if self.broken {
             bail!("read: the connection failed earlier");

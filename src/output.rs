@@ -1,4 +1,6 @@
 //! Exclusive ALSA output. No resampling, no mixing, no volume: samples reach the device unchanged.
+//! The System output goes through here too, to ALSA's `pipewire` device, where PipeWire converts
+//! the samples as the sink needs.
 
 use crate::decode::PcmFormat;
 use alsa::pcm::{Access, Chmap, ChmapPosition, Format, HwParams, PCM};

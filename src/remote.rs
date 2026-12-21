@@ -1,6 +1,8 @@
 //! Remote control for the companion app: a small JSON-over-HTTP API, advertised on the local
-//! network over mDNS as `_barfoo._tcp`. The HTTP threads only parse and forward; every call is
-//! answered by whoever owns the player (the window, or `Headless` when there is none).
+//! network over mDNS as `_barfoo._tcp`. Calls on the player and the playlists are only parsed
+//! and forwarded by the HTTP threads, and answered by whoever owns the player (the window, or
+//! `Headless` when there is none). The rest (the format test, browsing, the DLNA search, ISO
+//! Track Loading, reloading the settings) are answered on the HTTP thread itself.
 
 use crate::db::Db;
 use crate::dlna::Device;
@@ -97,7 +99,8 @@ pub fn track_json(t: &Track) -> Value {
 
 /// What the app shows on its now-playing screen.
 pub struct Snapshot<'a> {
-    pub playing: Option<(i64, usize)>,
+    /// The playlist playing, and the track's place in it (None once taken out of it).
+    pub playing: Option<(i64, Option<usize>)>,
     pub track: Option<&'a Track>,
     pub position: f64,
     pub paused: bool,
@@ -125,7 +128,7 @@ pub fn state_json(s: &Snapshot) -> Value {
     };
     json!({
         "name": host_name(), "version": env!("CARGO_PKG_VERSION"), "state": state,
-        "playlist": s.playing.map(|p| p.0), "index": s.playing.map(|p| p.1),
+        "playlist": s.playing.map(|p| p.0), "index": s.playing.and_then(|p| p.1),
         "track": s.track.map(track_json), "position": s.position,
         "duration": s.track.map(|t| t.duration).unwrap_or(0.0), "info": s.info,
         "output": s.output.key(), "device": s.device,
@@ -246,7 +249,7 @@ fn route(method: &str, path: &str, body: &Value, tx: &Sender<Request>) -> Reply 
         ("POST", ["api", "next"]) => Call::Next,
         ("POST", ["api", "prev"]) => Call::Prev,
         ("POST", ["api", "seek"]) => Call::Seek(body["position"].as_f64().ok_or("position is required")?),
-        // {"output": "hdmi" | "pipewire" | "dlna"}, for DLNA with "device": id; the older {"dlna": bool} still works.
+        // {"output": "hdmi" | "pipewire" | "dlna"}, for DLNA with "device": id; {"dlna": bool} is taken too.
         // {"output": "phone", "client": id, "quality": "low" | "high"}: play on that app.
         ("POST", ["api", "output"]) => {
             let out = match (body["output"].as_str(), body["dlna"].as_bool()) {
@@ -454,6 +457,9 @@ struct Headless {
     player: Player,
     /// Playlist whose tracks are in the engine's queue.
     loaded: i64,
+    /// The track playing, as it was when it started, and its place in the queue (None once
+    /// it was taken out of it).
+    now: Option<Arc<Track>>,
     index: Option<usize>,
     position: f64,
     paused: bool,
@@ -480,7 +486,7 @@ pub fn run_headless() -> anyhow::Result<()> {
     let player = Player::new(crate::config::device(), crate::config::BUFFER_MS);
     player.send(Cmd::Output(output));
     let mut h = Headless {
-        db, player, loaded: 0, index: None, position: 0.0, paused: false, info: String::new(), output, device: crate::config::dlna_device(), volume: None,
+        db, player, loaded: 0, now: None, index: None, position: 0.0, paused: false, info: String::new(), output, device: crate::config::dlna_device(), volume: None,
         shuffle: false, rev: 1, error: String::new(), phone: None, scan_tx,
     };
     let calls = start();
@@ -504,12 +510,13 @@ pub fn run_headless() -> anyhow::Result<()> {
         while let Ok(ev) = h.player.events.try_recv() {
             match ev {
                 Event::TrackStarted(idx, info) => {
+                    h.now = h.player.queue.lock().unwrap().get(idx).cloned();
                     (h.index, h.info, h.position, h.paused) = (Some(idx), info, 0.0, false);
                     h.error.clear();
                 }
                 Event::Position(p) => h.position = p,
                 Event::Paused(p) => h.paused = p,
-                Event::Stopped => (h.index, h.position, h.paused) = (None, 0.0, false),
+                Event::Stopped => (h.now, h.index, h.position, h.paused) = (None, None, 0.0, false),
                 Event::Output(_) => {}
                 Event::Volume(v, m) => h.volume = Some((v, m)),
                 Event::Phone(p) => h.phone = p,
@@ -534,9 +541,15 @@ impl Headless {
         listed.iter().map(|d| (d.id.clone(), d.label())).collect()
     }
 
+    fn tracks(&self) -> Result<Vec<Arc<Track>>, String> {
+        Ok(self.db.tracks(self.loaded).map_err(|e| e.to_string())?.into_iter().map(Arc::new).collect())
+    }
+
+    /// Read the loaded playlist into the queue again after it changed; the track playing
+    /// carries on (`Player::requeue`).
     fn reload_queue(&mut self) -> Result<(), String> {
-        let tracks = self.db.tracks(self.loaded).map_err(|e| e.to_string())?;
-        *self.player.queue.lock().unwrap() = tracks.into_iter().map(Arc::new).collect();
+        let playing = self.now.as_ref().map_or(0, |t| t.id);
+        self.index = self.player.requeue(self.tracks()?, playing);
         Ok(())
     }
 
@@ -545,9 +558,9 @@ impl Headless {
         let ok = Ok(json!({}));
         match call {
             Call::State => {
-                let track = self.index.and_then(|i| self.player.queue.lock().unwrap().get(i).cloned());
+                let track = self.now.clone().or_else(|| self.index.and_then(|i| self.player.queue.lock().unwrap().get(i).cloned()));
                 return Ok(state_json(&Snapshot {
-                    playing: self.index.map(|i| (self.loaded, i)),
+                    playing: track.as_ref().map(|_| (self.loaded, self.index)),
                     track: track.as_deref(),
                     position: self.position,
                     paused: self.paused,
@@ -601,7 +614,7 @@ impl Headless {
             }
             Call::Play(id, index) => {
                 self.loaded = id;
-                self.reload_queue()?;
+                *self.player.queue.lock().unwrap() = self.tracks()?;
                 self.error.clear();
                 self.player.send(Cmd::Play(index));
                 return ok;

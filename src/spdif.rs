@@ -23,7 +23,8 @@ struct Mux {
 }
 
 impl Mux {
-    unsafe fn new(par: *const ff::ffi::AVCodecParameters, dts_hd: bool) -> Result<Self> {
+    /// `dtshd_rate`: DTS goes out as DTS-HD bursts at this IEC 60958 rate (Hz).
+    unsafe fn new(par: *const ff::ffi::AVCodecParameters, dtshd_rate: Option<u32>) -> Result<Self> {
         let mut octx = std::ptr::null_mut();
         let name = CString::new("spdif").unwrap();
         if ff::ffi::avformat_alloc_output_context2(&mut octx, std::ptr::null_mut(), name.as_ptr(), std::ptr::null()) < 0 {
@@ -41,8 +42,8 @@ impl Mux {
             return Err(anyhow!("spdif stream setup failed"));
         }
         let mut opts = std::ptr::null_mut();
-        if dts_hd {
-            let (k, v) = (CString::new("dtshd_rate").unwrap(), CString::new("768000").unwrap());
+        if let Some(rate) = dtshd_rate {
+            let (k, v) = (CString::new("dtshd_rate").unwrap(), CString::new(rate.to_string()).unwrap());
             ff::ffi::av_dict_set(&mut opts, k.as_ptr(), v.as_ptr(), 0);
         }
         let r = ff::ffi::avformat_write_header(octx, &mut opts);
@@ -53,14 +54,19 @@ impl Mux {
         Ok(mux)
     }
 
-    /// Wrap one compressed packet; returns whatever bursts are complete.
-    unsafe fn write(&mut self, pkt: *mut ff::ffi::AVPacket) -> Vec<u8> {
+    /// Wrap one compressed packet; returns whatever bursts are complete, or why the muxer
+    /// refused the packet.
+    unsafe fn write(&mut self, pkt: *mut ff::ffi::AVPacket) -> Result<Vec<u8>, ff::Error> {
         (*pkt).stream_index = 0;
         (*pkt).pts = ff::ffi::AV_NOPTS_VALUE;
         (*pkt).dts = ff::ffi::AV_NOPTS_VALUE;
-        ff::ffi::av_write_frame(self.octx, pkt);
+        let r = ff::ffi::av_write_frame(self.octx, pkt);
         ff::ffi::avio_flush(self.avio);
-        std::mem::take(&mut *self.sink)
+        let bytes = std::mem::take(&mut *self.sink);
+        if r < 0 {
+            return Err(ff::Error::from(r));
+        }
+        Ok(bytes)
     }
 }
 
@@ -81,7 +87,10 @@ pub struct Spdif {
     tb: f64,
     start: f64,
     mux: Mux,
-    dts_hd: bool,
+    /// DTS-HD's IEC 60958 rate, for the muxer.
+    dtshd_rate: Option<u32>,
+    /// Packets the muxer refused in a row.
+    refused: u32,
     pos: f64,
     /// Blu-ray: the playlist's seeker, and the chapter's (start, length) on its timeline.
     bd: Option<(Box<crate::bluray::Seeker>, f64, f64)>,
@@ -154,7 +163,11 @@ impl Spdif {
         if rate == 0 || !sink.iter().any(|c| c == key) {
             return Ok(None);
         }
-        let Ok(mux) = (unsafe { Mux::new(par.as_ptr(), dts_hd) }) else { return Ok(None) };
+        // DTS-HD's bursts go at four times the carrier rate (eight channels): 768 kHz, or 705.6
+        // for the 44.1 kHz family. The muxer works out the burst period from it, and refuses a
+        // rate that gives the stream no valid one.
+        let dtshd_rate = dts_hd.then_some(carrier * 4);
+        let Ok(mux) = (unsafe { Mux::new(par.as_ptr(), dtshd_rate) }) else { return Ok(None) };
         let tb = f64::from(st.time_base());
         let start = if st.start_time() == ff::ffi::AV_NOPTS_VALUE { 0.0 } else { st.start_time() as f64 * tb };
         Ok(Some(Spdif {
@@ -163,7 +176,8 @@ impl Spdif {
             tb,
             start,
             mux,
-            dts_hd,
+            dtshd_rate,
+            refused: 0,
             pos: 0.0,
             bd: None,
             skip_to: 0.0,
@@ -207,9 +221,23 @@ impl Spdif {
                     }
                 }
             }
-            let bytes = unsafe { self.mux.write(pkt.as_mut_ptr()) };
-            if !bytes.is_empty() {
-                return Ok(Some(bytes));
+            match unsafe { self.mux.write(pkt.as_mut_ptr()) } {
+                Ok(bytes) => {
+                    self.refused = 0;
+                    if !bytes.is_empty() {
+                        return Ok(Some(bytes));
+                    }
+                }
+                // A damaged packet is passed over; one refused after another means the muxer
+                // won't take the stream, which would otherwise play as nothing at all.
+                Err(e) => {
+                    self.refused += 1;
+                    if self.refused >= 32 {
+                        let at = crate::track::fmt_time(self.track_pos());
+                        crate::errlog::report(&self.label, &format!("passthrough stopped at {at}: {e}"));
+                        return Err(anyhow!("passthrough: {e}"));
+                    }
+                }
             }
         }
     }
@@ -253,8 +281,46 @@ impl Spdif {
         }
         // A fresh muxer drops any half-assembled burst.
         let par = self.ictx.stream(self.stream).unwrap().parameters();
-        self.mux = unsafe { Mux::new(par.as_ptr(), self.dts_hd)? };
+        self.mux = unsafe { Mux::new(par.as_ptr(), self.dtshd_rate)? };
         self.pos = self.bd.as_ref().map(|b| b.1).unwrap_or(0.0) + secs;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// DTS-HD bursts at 705.6 kHz for a 44.1 kHz stream: 768 kHz gives it no valid burst
+    /// period, and the muxer refuses every packet. A DTS core stream made by FFmpeg's encoder
+    /// stands in for DTS-HD, which HD mode wraps the same way.
+    #[test]
+    fn dts_hd_rate_at_44k1() {
+        let dir = std::env::temp_dir().join(format!("barfoo-spdif-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("a.dts");
+        let made = crate::config::tool("ffmpeg")
+            .args(["-v", "error", "-f", "lavfi", "-i", "sine=frequency=440:duration=1:sample_rate=44100"])
+            .args(["-ac", "2", "-c:a", "dca", "-strict", "-2", "-y"])
+            .arg(&p)
+            .status();
+        if !made.is_ok_and(|s| s.success()) {
+            eprintln!("ffmpeg can't make a DTS file here: not tested");
+            return;
+        }
+        let bursts = |rate: u32| -> Result<usize, ff::Error> {
+            let (mut ictx, stream) = open_input(&p.to_string_lossy()).unwrap();
+            let par = ictx.stream(stream).unwrap().parameters();
+            let mut mux = unsafe { Mux::new(par.as_ptr(), Some(rate)) }.unwrap();
+            let (mut n, mut pkt) = (0, ff::Packet::empty());
+            while pkt.read(&mut ictx).is_ok() {
+                n += unsafe { mux.write(pkt.as_mut_ptr()) }?.len();
+            }
+            Ok(n)
+        };
+        let (fits, too_fast) = (bursts(705_600), bursts(768_000));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(fits.unwrap() > 0);
+        assert!(too_fast.is_err());
     }
 }

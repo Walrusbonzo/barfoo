@@ -148,7 +148,7 @@ class PhonePlayback : Service() {
                 withContext(Dispatchers.IO) { a.status() }.also { lost = 0 }
             } catch (e: Exception) {
                 if (lost == 0) Log.w("barfoo", "no answer from ${player?.host}: $e")
-                // A minute without an answer: barfoo has gone, so stop.
+                // 120 tries without an answer (a minute or more): barfoo has gone, so stop.
                 if (++lost >= 120) return quit()
                 delay(500)
                 continue

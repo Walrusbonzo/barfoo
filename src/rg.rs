@@ -282,8 +282,8 @@ mod tests {
 
     #[test]
     fn reference_tone() {
-        // BS.1770: a 997 Hz sine at -3.01 dBFS (amplitude 0.7071) in one front channel reads
-        // -3.01 LKFS... within the K-filter's gain at 997 Hz, i.e. about -3.0 LUFS.
+        // BS.1770: a full-scale 997 Hz sine in one front channel reads -3.01 LKFS; this one, at
+        // half the amplitude, reads 6.02 dB lower.
         let rate = 48000.0;
         let mut f = k_weighting(rate);
         let step = 4800;

@@ -72,6 +72,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import kotlinx.coroutines.delay
 
 fun time(seconds: Double): String {
@@ -133,7 +135,13 @@ fun App(discovery: Discovery, foreground: () -> Boolean) {
                 var screen by remember { mutableStateOf(0) }
                 // The renderer a test from Player mode's Settings is for.
                 var testing by remember { mutableStateOf<Device?>(null) }
+                // The engine's notification, with its Quit, needs permission on Android 13 and later.
+                // One posted before the answer stays hidden, so the engine's service posts it again.
+                val notify = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+                    if (granted && mode == "player") Engine.start(context)
+                }
                 fun choose(m: String?) {
+                    if (m == "player" && Build.VERSION.SDK_INT >= 33) notify.launch(Manifest.permission.POST_NOTIFICATIONS)
                     prefs.edit().putString("mode", m).apply()
                     remote.disconnect()
                     if (m != "player") Engine.stop(context)
@@ -146,6 +154,10 @@ fun App(discovery: Discovery, foreground: () -> Boolean) {
                         Engine.start(context)
                         remote.connect(Engine.player)
                     }
+                }
+                // Back on screen after the engine was quit from its notification: start it again.
+                LifecycleEventEffect(Lifecycle.Event.ON_START) {
+                    if (local && !EngineService.running) Engine.start(context)
                 }
                 when {
                     mode == null -> ModeChoice { choose(it) }

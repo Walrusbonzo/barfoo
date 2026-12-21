@@ -236,7 +236,7 @@ class Api(private val player: Player) {
             call(
                 "POST", "iso",
                 JSONObject().put("all", p.all).put("both", p.both).apply {
-                    // The one list when both kinds are loaded; the multi-channel list on its own otherwise.
+                    // The one list when both kinds are loaded; the two lists otherwise.
                     if (p.both) put("order", JSONArray(p.order)) else put("multi", JSONArray(p.multi)).put("stereo", JSONArray(p.stereo))
                 },
             ),

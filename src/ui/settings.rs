@@ -28,7 +28,7 @@ fn note(text: &str) -> gtk::Label {
     l
 }
 
-/// "Set by VAR: ..." when an environment variable overrides the setting.
+/// A warning that an environment variable overrides the setting, when one does.
 fn override_note(env: &str) -> Option<gtk::Label> {
     config::overridden(env).map(|v| {
         let l = note(&format!("{env} is set ({v}): it is used instead of this setting while it is set."));

@@ -76,7 +76,7 @@ enum Item {
     Raw(String),
 }
 
-/// One disc image's XML, loaded.
+/// The metabase of one disc image or file, loaded.
 pub struct Metabase {
     path: PathBuf,
     kind: Kind,
@@ -153,8 +153,8 @@ fn escape(v: &str) -> String {
 }
 
 impl Metabase {
-    /// Load (or start) the metabase of an image or file. Fails when an image is neither an
-    /// SACD nor a DVD-Audio disc, or when the XML beside it belongs to another disc.
+    /// Load (or start) the metabase of an image or file. Fails when an image is not an SACD,
+    /// a DVD-Audio or a Blu-ray disc, or when the XML beside it belongs to another disc.
     pub fn open(path: &str) -> Result<Self> {
         let mut bd_links = Vec::new();
         let (kind, store_id, areas) = if !is_iso(path) {
@@ -241,6 +241,7 @@ impl Metabase {
 
     /// The same track in the other area, when both areas hold the same tracks (the plugin's
     /// "linked tags": titles typed for the stereo track show on the multichannel one too).
+    /// For a Blu-ray, the same chapter of the other streams and playlists holding the same songs.
     fn linked_ids(&self, id: u32) -> Vec<u32> {
         if self.kind == Kind::Bluray {
             let (base, chapter) = (id - id % 100, id % 100);
@@ -534,6 +535,30 @@ pub fn write(t: &Track, changes: &Fields) -> Result<()> {
     all.extend(changes.iter().map(|(k, v)| (k.clone(), v.clone())));
     mb.set(t.subtrack, &all);
     mb.save()
+}
+
+/// A file whose tags are kept in barfoo.xml was moved, renamed or (`copied`) copied from `from`
+/// to `to`: its store goes along, under its new name in its new folder's barfoo.xml, and
+/// unless it was copied leaves the old one.
+pub fn follow(from: &str, to: &str, copied: bool) -> Result<()> {
+    if !sidecar(from) || !sidecar(to) {
+        return Ok(());
+    }
+    let old = Metabase::open(from)?;
+    if old.items.is_empty() {
+        return Ok(());
+    }
+    let mut new = Metabase::open(to)?;
+    new.version = old.version;
+    new.items = old.items;
+    new.save()?;
+    if !copied {
+        // Read again: within one folder the file now holds the new store as well.
+        let mut old = Metabase::open(from)?;
+        old.items.clear();
+        old.save()?;
+    }
+    Ok(())
 }
 
 /// The metabase of an image or file, when there is an XML for it.

@@ -1,8 +1,8 @@
 //! Blu-ray discs (ISO images, or a folder holding BDMV/), read with libbluray: which playlists
 //! hold the music, their chapters (the songs) and audio streams. The audio itself is demuxed
-//! by FFmpeg through its `bluray:` protocol, which uses libbluray too. An ISO on an SMB share
-//! (Android) is read block by block through `bd_open_stream`, and FFmpeg reads its playlist
-//! from barfoo (`BdStream`) instead.
+//! by FFmpeg through its `bluray:` protocol, which uses libbluray too. An ISO on an SMB or NFS
+//! share (Android) is read block by block through `bd_open_stream`, and FFmpeg reads its
+//! playlist from barfoo (`BdStream`) instead.
 //!
 //! A barfoo track is one chapter of one audio stream of one playlist; its subtrack number is
 //! `playlist·4000 + stream·100 + chapter` (stream counted from 0 in the playlist's audio

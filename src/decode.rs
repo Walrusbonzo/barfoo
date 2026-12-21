@@ -52,6 +52,9 @@ pub fn tpdf24(v: i32, state: &mut u64) -> i32 {
     (((v as i64 + noise + 128) >> 8).clamp(-0x80_0000, 0x7f_ffff) << 8) as i32
 }
 
+/// The TPDF dither's first state.
+const DITHER_SEED: u64 = 0x2545_f491_4f6c_dd1d;
+
 /// Sample-rate reducer (SoX engine via libswresample) producing 24-bit samples in i32.
 struct Resampler {
     swr: *mut ff::ffi::SwrContext,
@@ -73,9 +76,22 @@ impl Resampler {
             Err(_) => Self::build(f, out_rate, gain, false)?,
         };
         if dither {
-            r.dither = Some(0x2545_f491_4f6c_dd1d);
+            r.dither = Some(DITHER_SEED);
         }
         Ok(r)
+    }
+
+    /// Start afresh (after a seek): an empty filter, and the dither from its first state. The
+    /// rates and formats stay, so no frame is needed to set them up again.
+    unsafe fn reset(&mut self) -> Result<()> {
+        ff::ffi::swr_close(self.swr);
+        if ff::ffi::swr_init(self.swr) < 0 {
+            return Err(anyhow!("cannot set up sample rate conversion"));
+        }
+        if self.dither.is_some() {
+            self.dither = Some(DITHER_SEED);
+        }
+        Ok(())
     }
 
     unsafe fn build(f: *const ff::ffi::AVFrame, out_rate: u32, gain: f64, soxr: bool) -> Result<Self> {
@@ -138,7 +154,7 @@ enum Source {
     /// search doesn't work across its clips); `start` then follows the clip being read.
     File { ictx: ff::format::context::Input, stream: usize, tb: f64, start: f64, bd: Option<Box<crate::bluray::Seeker>> },
     /// `own_dst`: unpack DST with barfoo's decoder and hand FFmpeg plain DSD. This is the
-    /// default; BARFOO_FFMPEG_DST=1 lets FFmpeg decode DST itself, for comparison.
+    /// default; setting BARFOO_FFMPEG_DST lets FFmpeg decode DST itself, for comparison.
     Sacd { reader: FrameReader, held: Option<Frame>, track: sacd::SacdTrack, first_lsn: u32, own_dst: Option<crate::dst::DstDecoder> },
     Dvda { reader: dvda::Reader, first_pts: u32, duration: f64 },
     /// A DTS stream stored as 16-bit PCM (DTS-CD rips): `inner` yields the PCM, whose bytes
@@ -789,7 +805,7 @@ impl Decoder {
         ((to * rate).round() - (from * rate).round()).max(0.0) as u64
     }
 
-    /// Confine playback to [start, end) seconds of the file (cue-sheet tracks).
+    /// Confine playback to [start, end) seconds of the file (cue-sheet tracks, Blu-ray chapters).
     pub fn set_range(&mut self, start: f64, end: f64) -> Result<()> {
         if end <= start {
             return Ok(());
@@ -854,13 +870,13 @@ impl Decoder {
         }
         self.dec.flush();
         self.diag.settling = true;
-        if let Some((gain, hq)) = self.resampler.as_ref().map(|r| (r.gain, r.dither.is_some())) {
-            // Fresh filter state; SACD pre-roll (or a few ms for files) settles it.
-            self.resampler = Some(unsafe { Resampler::new(self.frame.as_ptr(), self.fmt.rate, gain, hq)? });
-        }
         self.pending = None;
         self.eof_sent = false;
         self.flushed = false;
+        if let Some(r) = self.resampler.as_mut() {
+            // Fresh filter state; SACD pre-roll (or a few ms for files) settles it.
+            unsafe { r.reset()? };
+        }
         Ok(())
     }
 }
@@ -1388,5 +1404,41 @@ mod bd_titles {
             let (pl, si, _) = crate::bluray::locate(tr.subtrack);
             println!("  version: playlist {pl:05} stream {si}: {} {}bit {}Hz {}ch", tr.codec, tr.bits, tr.rate, tr.channels);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Read to the end of a track that is resampled (96 kHz read at 48 kHz at most), then seek
+    /// back into it: the resampler starts afresh with nothing left of the last frame.
+    #[test]
+    fn seek_after_the_end_of_a_resampled_track() {
+        let dir = std::env::temp_dir().join(format!("barfoo-decode-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("hi.wav");
+        let (rate, frames) = (96_000u32, 2 * 96_000u32);
+        let mut w = b"RIFF".to_vec();
+        w.extend((36 + frames * 4).to_le_bytes());
+        w.extend(b"WAVEfmt ");
+        for v in [16u32, 1 | 2 << 16, rate, rate * 4, 4 | 16 << 16] {
+            w.extend(v.to_le_bytes());
+        }
+        w.extend(b"data");
+        w.extend((frames * 4).to_le_bytes());
+        for i in 0..frames {
+            let v = ((i % 200) as i16 - 100) * 100;
+            w.extend(v.to_le_bytes());
+            w.extend(v.to_le_bytes());
+        }
+        std::fs::write(&p, w).unwrap();
+        let mut d = Decoder::open_limited(&p.to_string_lossy(), 0, Some(48_000)).unwrap();
+        assert_eq!(d.fmt.rate, 48_000);
+        while d.next().unwrap().is_some() {}
+        d.seek(1.0).unwrap();
+        let c = d.next().unwrap().expect("audio after the seek");
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!((c.pos - 1.0).abs() < 0.1, "position after the seek: {}", c.pos);
     }
 }

@@ -8,6 +8,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 /** The connection to one player and everything the screens show about it. */
@@ -31,6 +33,11 @@ class Remote(private val scope: CoroutineScope, private val foreground: () -> Bo
 
     private var api: Api? = null
     private var poll: Job? = null
+    /**
+     * Refreshes run one at a time, each connection with its own lock, so a refresh still
+     * waiting on a player that was left doesn't hold up the next one.
+     */
+    private var refreshing = Mutex()
     private var rev = -1L
     /** The playing playlist and track last followed. */
     private var followed: Pair<Long, Long>? = null
@@ -39,6 +46,7 @@ class Remote(private val scope: CoroutineScope, private val foreground: () -> Bo
         disconnect()
         val a = Api(p)
         api = a
+        refreshing = Mutex()
         player = p
         message = null
         poll = scope.launch {
@@ -51,7 +59,7 @@ class Remote(private val scope: CoroutineScope, private val foreground: () -> Bo
                         failures = 0
                     } catch (e: Exception) {
                         failures++
-                        if (failures >= 3) message = "No answer from ${p.name}: ${e.message}"
+                        if (failures >= 3 && api === a) message = "No answer from ${p.name}: ${e.message}"
                     }
                 }
                 delay(1000)
@@ -72,8 +80,15 @@ class Remote(private val scope: CoroutineScope, private val foreground: () -> Bo
         followed = null
     }
 
-    private suspend fun refresh(a: Api) {
+    /**
+     * Read the player's state, and its playlists and the selected one's tracks when they have
+     * changed. Nothing read is kept once [api] is another player's or none, and the tracks
+     * only while their playlist is still the one selected.
+     */
+    private suspend fun refresh(a: Api): Unit = refreshing.withLock {
+        if (api !== a) return
         val s = withContext(Dispatchers.IO) { a.status() }
+        if (api !== a) return
         status = s
         // Follow playback: a new track brings its playlist up and the list to it.
         val playing = if (s.playlist != null && s.track != null) s.playlist to s.track.id else null
@@ -85,11 +100,17 @@ class Remote(private val scope: CoroutineScope, private val foreground: () -> Bo
         }
         if (s.rev != rev) {
             val lists = withContext(Dispatchers.IO) { a.playlists() }
+            if (api !== a) return
             playlists = lists
             val sel = selected?.takeIf { id -> lists.any { it.id == id } } ?: s.playlist ?: lists.firstOrNull()?.id
             selected = sel
-            tracks = if (sel == null) listOf() else withContext(Dispatchers.IO) { a.tracks(sel) }
-            rev = s.rev
+            val rows = if (sel == null) listOf() else withContext(Dispatchers.IO) { a.tracks(sel) }
+            if (api !== a) return
+            // Another tab chosen meanwhile: select() has set rev to -1, and its refresh loads that one.
+            if (selected == sel) {
+                tracks = rows
+                rev = s.rev
+            }
         }
         if (moved) follow++
     }
@@ -107,9 +128,9 @@ class Remote(private val scope: CoroutineScope, private val foreground: () -> Bo
             try {
                 withContext(Dispatchers.IO) { block(a) }
                 refresh(a)
-                message = null
+                if (api === a) message = null
             } catch (e: Exception) {
-                message = e.message ?: "Request failed"
+                if (api === a) message = e.message ?: "Request failed"
             }
         }
     }

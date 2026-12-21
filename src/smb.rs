@@ -169,8 +169,8 @@ impl crate::vfs::Source for File {
         self.size
     }
 
-    /// One read from the server, up to 1 MiB (libsmb2 splits it into the server's maximum
-    /// itself). Reading past the end is an error over SMB, so `vfs::Remote` never asks to.
+    /// One read from the server, up to 1 MiB (libsmb2 cuts it to the server's maximum, so
+    /// fewer bytes may come). Reading past the end is an error over SMB, so `vfs::Remote` never asks to.
     fn pread(&mut self, buf: &mut [u8], at: u64) -> Result<usize> {
         if self.broken {
             bail!("read: the connection failed earlier");

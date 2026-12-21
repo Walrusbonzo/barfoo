@@ -17,7 +17,7 @@ pub fn is_audio(p: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// All audio files under the given paths, in natural (sorted) order.
+/// All audio files under the given paths, each folder's in file-name order.
 pub fn expand(paths: &[PathBuf]) -> Vec<String> {
     expand_counted(paths, &AtomicUsize::new(0))
 }
@@ -79,6 +79,16 @@ const MAX_READERS: usize = 24;
 
 /// Probe in parallel but deliver tracks in file order. `tag` is passed back with every batch.
 pub fn spawn<T: Copy + Send + 'static>(paths: Vec<PathBuf>, tag: T, tx: Sender<(T, Vec<Track>)>) -> Arc<Progress> {
+    spawn_with(paths, tag, tx, crate::decode::probe)
+}
+
+/// `spawn`, reading each file with `probe`.
+fn spawn_with<T: Copy + Send + 'static>(
+    paths: Vec<PathBuf>,
+    tag: T,
+    tx: Sender<(T, Vec<Track>)>,
+    probe: fn(&str) -> anyhow::Result<Vec<Track>>,
+) -> Arc<Progress> {
     let progress = Arc::new(Progress::default());
     let p = progress.clone();
     std::thread::spawn(move || {
@@ -117,15 +127,21 @@ pub fn spawn<T: Copy + Send + 'static>(paths: Vec<PathBuf>, tag: T, tx: Sender<(
                     if i >= n {
                         return;
                     }
-                    let tracks = match crate::decode::probe(&files[i]) {
-                        Ok(t) => t,
-                        Err(e) => {
+                    let f = &files[i];
+                    let tracks = match std::panic::catch_unwind(|| probe(f)) {
+                        Ok(Ok(t)) => t,
+                        Ok(Err(e)) => {
                             // A disc image that can't be read (copy protection, damage) is
                             // reported rather than left out without a word.
-                            let f = &files[i];
                             if f.to_ascii_lowercase().ends_with(".iso") || crate::bluray::is_folder_disc(f) {
                                 crate::errlog::report(f, &format!("not added: {e:#}"));
                             }
+                            Vec::new()
+                        }
+                        // A file that trips a fault in barfoo's own reading is reported and
+                        // left out; the add waits for every file, so it must still count.
+                        Err(p) => {
+                            crate::errlog::report(f, &format!("not added: barfoo failed reading it ({})", crate::errlog::panic_text(&*p)));
                             Vec::new()
                         }
                     };
@@ -174,4 +190,34 @@ pub fn spawn<T: Copy + Send + 'static>(paths: Vec<PathBuf>, tag: T, tx: Sender<(
         });
     });
     progress
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_file_that_panics_is_left_out_and_the_add_ends() {
+        let dir = std::env::temp_dir().join(format!("barfoo-scan-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for n in ["1.flac", "2.flac", "3.flac"] {
+            std::fs::write(dir.join(n), b"").unwrap();
+        }
+        let probe: fn(&str) -> anyhow::Result<Vec<Track>> = |p| {
+            if p.ends_with("2.flac") {
+                panic!("a damaged file");
+            }
+            Ok(vec![Track { path: p.into(), ..Default::default() }])
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let progress = spawn_with(vec![dir.clone()], (), tx, probe);
+        let mut got = Vec::new();
+        // The sender goes when the add is over.
+        while let Ok((_, tracks)) = rx.recv_timeout(std::time::Duration::from_secs(10)) {
+            got.extend(tracks.into_iter().map(|t| t.path));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(progress.finished.load(Ordering::Relaxed), "the add never ended");
+        assert_eq!(got, [dir.join("1.flac"), dir.join("3.flac")].map(|p| p.to_string_lossy().into_owned()));
+    }
 }

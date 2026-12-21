@@ -182,7 +182,6 @@ fn parse_pack(s: &[u8]) -> Option<Packet<'_>> {
     None
 }
 
-/// All titles that have audio in AOB files.
 /// The contents of AUDIO_TS/AUDIO_TS.IFO: identifies the disc for its metabase file.
 pub fn audio_ts_ifo(path: &str) -> Result<Vec<u8>> {
     let mut f = File::open(path)?;
@@ -202,6 +201,7 @@ pub fn audio_ts_ifo(path: &str) -> Result<Vec<u8>> {
     Ok(d)
 }
 
+/// All titles that have audio in AOB files.
 pub fn open_disc(path: &str) -> Result<Vec<Title>> {
     let mut f = File::open(path)?;
     let pvd = read_at(&mut f, 16, 1)?;

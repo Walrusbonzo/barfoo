@@ -108,9 +108,10 @@ pub fn audio_region(d: &[u8]) -> (usize, usize) {
     }
     loop {
         if end >= start + 32 && &d[end - 32..end - 24] == b"APETAGEX" {
+            // The size counts the 32-byte footer, so a smaller one is damage, not a tag.
             let size = le32(&d[end - 20..end - 16]) as usize;
             let header = if le32(&d[end - 12..end - 8]) & 0x8000_0000 != 0 { 32 } else { 0 };
-            if size + header <= end - start {
+            if size >= 32 && size + header <= end - start {
                 end -= size + header;
                 continue;
             }
@@ -420,7 +421,7 @@ pub fn repair(path: &str) -> Result<Report> {
 mod tests {
     use super::*;
 
-    /// A Layer III frame header: MPEG-1, 44.1 kHz, stereo, no CRC.
+    /// A Layer III frame: MPEG-1, 44.1 kHz, stereo, no CRC.
     fn frame(kbps_index: u8, fill: u8) -> Vec<u8> {
         let hb = [0xff, 0xfb, kbps_index << 4, 0x00];
         let h = Header::parse(&hb).unwrap();
@@ -561,6 +562,20 @@ mod tests {
         d.extend(b"TAG");
         d.extend(vec![0u8; 125]);
         assert_eq!(audio_region(&d), (0, ape_start));
+    }
+
+    #[test]
+    fn damaged_ape_footer_is_audio() {
+        // A footer whose size is too small to count itself (0 here): not a tag, and no loop.
+        let mut d = frame(9, 0x55);
+        let mut footer = b"APETAGEX".to_vec();
+        footer.extend(2000u32.to_le_bytes());
+        footer.extend(0u32.to_le_bytes());
+        footer.extend(0u32.to_le_bytes());
+        footer.extend(0u32.to_le_bytes());
+        footer.extend([0u8; 8]);
+        d.extend(&footer);
+        assert_eq!(audio_region(&d), (0, d.len()));
     }
 }
 
