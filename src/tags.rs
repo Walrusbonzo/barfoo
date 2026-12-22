@@ -1,9 +1,11 @@
 //! Reading and writing tags, with foobar2000's field names (`artist`, `album artist`,
-//! `tracknumber`, `totaltracks`, ...) as the common vocabulary. FLAC is edited in place with
-//! metaflac and WavPack's APEv2 tag with lofty; MP3, MP4/M4A and Ogg/Opus are rewritten by
-//! FFmpeg with the audio copied untouched.
+//! `tracknumber`, `totaltracks`, ...) as the common vocabulary. FLAC is edited by barfoo itself
+//! (`flac::metadata_edit`) and WavPack's APEv2 tag with lofty; MP3, MP4/M4A and Ogg/Opus are
+//! rewritten by FFmpeg with the audio copied untouched.
 #![cfg_attr(not(feature = "gui"), allow(dead_code))]
 
+use crate::flac::format::BLOCK_PICTURE;
+use crate::flac::metadata_edit::{fits_in_place, write_copy, write_in_place, Metadata, Padding};
 use crate::titlefmt::Fields;
 use crate::track::Track;
 use anyhow::{bail, Context, Result};
@@ -92,13 +94,24 @@ pub fn read(path: &str) -> Result<Fields> {
     read_with_pictures(path).map(|(f, _)| f)
 }
 
+/// A FLAC file's details and tags, read by barfoo itself; None for any other file.
+fn flac_info(path: &str) -> Result<Option<crate::flacsrc::Info>> {
+    if crate::flacsrc::is_flac(path) { crate::flacsrc::info(path) } else { Ok(None) }
+}
+
 /// A file's tags and how many pictures are embedded in it, from one opening of the file.
 pub fn read_with_pictures(path: &str) -> Result<(Fields, usize)> {
-    let (ictx, idx) = crate::decode::open_input(path)?;
-    let pictures = ictx.streams().filter(|s| s.disposition().contains(ffmpeg_next::format::stream::Disposition::ATTACHED_PIC)).count();
+    let (pairs, pictures) = match flac_info(path)? {
+        Some(i) => (i.tags, i.pictures.len()),
+        None => {
+            let (ictx, idx) = crate::decode::open_input(path)?;
+            let pictures = ictx.streams().filter(|s| s.disposition().contains(ffmpeg_next::format::stream::Disposition::ATTACHED_PIC)).count();
+            let st = ictx.stream(idx).unwrap();
+            (ictx.metadata().iter().chain(st.metadata().iter()).map(|(k, v)| (k.to_string(), v.to_string())).collect::<Vec<_>>(), pictures)
+        }
+    };
     let mut f = Fields::new();
-    let st = ictx.stream(idx).unwrap();
-    for (k, v) in ictx.metadata().iter().chain(st.metadata().iter()) {
+    for (k, v) in &pairs {
         let name = field_name(k);
         if NOT_TAGS.contains(&name.as_str()) || v.trim().is_empty() {
             continue;
@@ -247,8 +260,7 @@ pub fn write(path: &str, current: &Fields, changes: &Fields) -> Result<()> {
 }
 
 fn write_flac(path: &str, changes: &Fields) -> Result<()> {
-    let mut cmd = crate::config::tool("metaflac");
-    cmd.arg("--preserve-modtime").arg("--no-utf8-convert");
+    let (mut remove, mut add) = (Vec::new(), Vec::new());
     for (field, value) in changes {
         let key = vorbis_key(field);
         // Other spellings of the same field that would otherwise survive the edit.
@@ -257,24 +269,54 @@ fn write_flac(path: &str, changes: &Fields) -> Result<()> {
             "totaltracks" => &["TRACKTOTAL"],
             "totaldiscs" => &["DISCTOTAL"],
             "date" => &["YEAR"],
-            // FFmpeg writes a comment as DESCRIPTION, and reads either back as the comment.
+            // FFmpeg writes a comment as DESCRIPTION, and either is read back as the comment.
             "comment" => &["DESCRIPTION"],
             _ => &[],
         };
-        cmd.arg(format!("--remove-tag={key}"));
-        for a in aliases {
-            cmd.arg(format!("--remove-tag={a}"));
-        }
-        for v in split_values(field, value) {
-            cmd.arg(format!("--set-tag={key}={v}"));
-        }
+        remove.extend(aliases.iter().map(|a| a.to_string()));
+        add.extend(split_values(field, value).into_iter().map(|v| (key.clone(), v)));
+        remove.push(key);
     }
-    cmd.arg(path);
-    let out = cmd.output().context("run metaflac")?;
-    if !out.status.success() {
-        bail!("metaflac: {}", String::from_utf8_lossy(&out.stderr).trim());
+    let remove: Vec<&str> = remove.iter().map(String::as_str).collect();
+    let add: Vec<(&str, &str)> = add.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+    edit_flac(path, Padding::Use, |m| Ok(m.replace_tags(&remove, &add)?))
+}
+
+/// Change a FLAC file's metadata, keeping its time of change. The audio stays where it is when
+/// the padding can take up the difference in size; otherwise a new copy replaces the file.
+fn edit_flac(path: &str, padding: Padding, edit: impl FnOnce(&mut Metadata) -> Result<()>) -> Result<()> {
+    // The file itself: replacing a link would leave the music behind it as it was.
+    let real = std::fs::canonicalize(path).with_context(|| format!("open {path}"))?;
+    let mut file = std::fs::OpenOptions::new().read(true).write(true).open(&real).with_context(|| format!("open {path} for writing"))?;
+    let before = file.metadata()?;
+    let keep_time = |f: &std::fs::File| {
+        if let Ok(t) = before.modified() {
+            let _ = f.set_modified(t);
+        }
+    };
+    let mut meta = Metadata::read(&mut file).with_context(|| format!("read the metadata of {path}"))?;
+    edit(&mut meta)?;
+    if fits_in_place(&meta, padding) {
+        write_in_place(&mut file, &meta, padding).with_context(|| format!("write the metadata of {path}"))?;
+        keep_time(&file);
+        return Ok(());
     }
-    Ok(())
+    let name = real.file_name().unwrap_or_default().to_string_lossy();
+    let tmp = real.with_file_name(format!(".{name}.barfoo-tmp"));
+    let copy = || -> Result<()> {
+        let mut out = std::io::BufWriter::with_capacity(1 << 20, std::fs::File::create(&tmp)?);
+        write_copy(&mut file, &meta, padding, &mut out)?;
+        let out = out.into_inner().map_err(|e| e.into_error())?;
+        let _ = out.set_permissions(before.permissions());
+        keep_time(&out);
+        // On the disk before it takes the original's place.
+        out.sync_all()?;
+        drop(out);
+        // Windows won't replace a file that is still open.
+        drop(file);
+        Ok(std::fs::rename(&tmp, &real)?)
+    };
+    copy().inspect_err(|_| drop(std::fs::remove_file(&tmp))).with_context(|| format!("replace {path}"))
 }
 
 /// Fields that hold several values, typed as "a; b" (foobar2000's default list).
@@ -491,80 +533,13 @@ fn remux(path: &str, extra: &[&str], keep_tags: bool) -> Result<()> {
     Ok(())
 }
 
-/// A FLAC file's Vorbis comments ("NAME=value"), exactly as stored and in their order.
-fn flac_comments(path: &str) -> Result<Vec<String>> {
-    use std::io::{Read, Seek, SeekFrom};
-    let mut f = std::io::BufReader::new(crate::vfs::File::open(path).with_context(|| format!("open {path}"))?);
-    let mut sync = [0u8; 4];
-    f.read_exact(&mut sync).context("not a FLAC file")?;
-    // An ID3v2 tag in front, which some programs add, is passed over as libFLAC does.
-    if &sync[..3] == b"ID3" {
-        let mut h = [0u8; 6];
-        f.read_exact(&mut h).context("not a FLAC file")?;
-        let size = h[2..6].iter().fold(0u64, |n, b| n << 7 | u64::from(b & 0x7f));
-        f.seek(SeekFrom::Start(10 + size))?;
-        f.read_exact(&mut sync).context("not a FLAC file")?;
-    }
-    if &sync != b"fLaC" {
-        bail!("not a FLAC file");
-    }
-    loop {
-        let mut h = [0u8; 4];
-        f.read_exact(&mut h).context("the FLAC file's metadata is cut short")?;
-        let len = u32::from_be_bytes([0, h[1], h[2], h[3]]);
-        if h[0] & 0x7f == 4 {
-            let mut block = vec![0u8; len as usize];
-            f.read_exact(&mut block).context("the FLAC file's metadata is cut short")?;
-            return vorbis_comments(&block);
-        }
-        if h[0] & 0x80 != 0 {
-            return Ok(Vec::new());
-        }
-        f.seek(SeekFrom::Current(i64::from(len)))?;
-    }
-}
-
-/// The comments in a Vorbis comment block: the vendor string, the count, then each comment,
-/// every length a little-endian u32 before what it counts.
-fn vorbis_comments(block: &[u8]) -> Result<Vec<String>> {
-    let damaged = || anyhow::anyhow!("the FLAC file's Vorbis comment block is damaged");
-    let u32_at = |at: usize| block.get(at..at + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize);
-    // What the length at `at` counts, and where it ends.
-    let counted = |at: usize| {
-        let end = (at + 4).checked_add(u32_at(at)?)?;
-        Some((block.get(at + 4..end)?, end))
-    };
-    let (_vendor, mut at) = counted(0).ok_or_else(damaged)?;
-    let count = u32_at(at).ok_or_else(damaged)?;
-    at += 4;
-    let mut out = Vec::new();
-    for _ in 0..count {
-        let (c, end) = counted(at).ok_or_else(damaged)?;
-        out.push(String::from_utf8(c.to_vec()).map_err(|_| anyhow::anyhow!("a tag in the file isn't UTF-8 text"))?);
-        at = end;
-    }
-    Ok(out)
-}
-
-fn metaflac(path: &str, args: &[&str]) -> Result<()> {
-    let out = crate::config::tool("metaflac").arg("--preserve-modtime").args(args).arg(path).output().context("run metaflac")?;
-    if !out.status.success() {
-        bail!("metaflac: {}", String::from_utf8_lossy(&out.stderr).trim());
-    }
-    Ok(())
-}
-
 /// Utilities > Optimize file layout: tags ahead of the audio with modest padding (FLAC 4 KiB),
 /// or with `minimize` no padding at all. MP4 gets its index moved to the front (faststart).
 /// MP3, Ogg and WavPack are rewritten without padding either way.
 pub fn optimize(path: &str, minimize: bool) -> Result<()> {
     match ext(path).as_str() {
         "flac" => {
-            metaflac(path, &["--remove", "--block-type=PADDING", "--dont-use-padding"])?;
-            if !minimize {
-                metaflac(path, &["--add-padding=4096"])?;
-            }
-            Ok(())
+            edit_flac(path, Padding::Exact(if minimize { 0 } else { 4096 }), |_| Ok(()))
         }
         "m4a" | "mp4" => {
             let current = read(path)?;
@@ -583,14 +558,12 @@ pub fn optimize(path: &str, minimize: bool) -> Result<()> {
 /// re-serialised; MP3 as ID3v2.4 without ID3v1; other formats rewritten whole).
 pub fn rewrite(path: &str) -> Result<()> {
     match ext(path).as_str() {
-        // Every comment as stored, in its order, in one metaflac run: FFmpeg's view of them
-        // (`read`) leaves some out (the channel mask, ENCODER...) and joins repeated ones.
-        "flac" => {
-            let comments = flac_comments(path)?;
-            let mut args = vec!["--no-utf8-convert".to_string(), "--remove-all-tags".to_string()];
-            args.extend(comments.iter().map(|c| format!("--set-tag={c}")));
-            metaflac(path, &args.iter().map(String::as_str).collect::<Vec<_>>())
-        }
+        // Every comment as stored, in its order: `read` leaves some out (the channel mask,
+        // ENCODER...) and joins repeated ones.
+        "flac" => edit_flac(path, Padding::Use, |m| {
+            let comments = m.comments()?;
+            Ok(m.set_comments(&comments)?)
+        }),
         "m4a" | "mp4" => {
             let current = read(path)?;
             remux(path, &[], true)?;
@@ -606,10 +579,10 @@ pub fn rewrite(path: &str) -> Result<()> {
 /// Utilities > Remove tags: every tag and embedded picture goes; the audio stays as it is.
 pub fn remove_all(path: &str) -> Result<()> {
     match ext(path).as_str() {
-        "flac" => {
-            metaflac(path, &["--remove-all-tags"])?;
-            metaflac(path, &["--remove", "--block-type=PICTURE"])
-        }
+        "flac" => edit_flac(path, Padding::Use, |m| {
+            m.remove_type(BLOCK_PICTURE);
+            Ok(m.clear_comments()?)
+        }),
         "wv" => {
             use lofty::tag::TagExt;
             lofty::ape::ApeTag::new().remove_from_path(path, lofty::config::WriteOptions::default()).context("remove WavPack tags")?;
@@ -624,6 +597,9 @@ pub fn remove_all(path: &str) -> Result<()> {
 
 /// Does the file carry an embedded picture?
 pub fn has_picture(path: &str) -> bool {
+    if let Ok(Some(i)) = flac_info(path) {
+        return !i.pictures.is_empty();
+    }
     ff_input(path).is_some_and(|ictx| ictx.streams().any(|s| s.disposition().contains(ffmpeg_next::format::stream::Disposition::ATTACHED_PIC)))
 }
 
@@ -637,7 +613,10 @@ pub fn clear_pictures(path: &str) -> Result<()> {
         return Ok(());
     }
     match ext(path).as_str() {
-        "flac" => metaflac(path, &["--remove", "--block-type=PICTURE"]),
+        "flac" => edit_flac(path, Padding::Use, |m| {
+            m.remove_type(BLOCK_PICTURE);
+            Ok(())
+        }),
         "wv" => {
             let mut ape = read_wavpack_ape(path)?;
             for k in lofty::picture::APE_PICTURE_TYPES {
@@ -663,6 +642,24 @@ pub fn extract_cover(path: &str) -> Result<Option<std::path::PathBuf>> {
     let Some(dir) = Path::new(path).parent() else { return Ok(None) };
     if crate::art::default_image(&crate::art::images(&dir.to_string_lossy())).is_some() {
         return Ok(None);
+    }
+    if let Some(i) = flac_info(path)? {
+        let Some(pic) = i.pictures.first() else { return Ok(None) };
+        // Named for what it is, which isn't always what the file calls it.
+        let ext = match pic.data.as_slice() {
+            [0xff, 0xd8, 0xff, ..] => "jpg",
+            [0x89, b'P', b'N', b'G', ..] => "png",
+            [b'B', b'M', ..] => "bmp",
+            _ => bail!("the embedded picture is {}, which barfoo doesn't use as album art", if pic.mime_type.is_empty() { "of an unknown kind" } else { &pic.mime_type }),
+        };
+        let dest = dir.join(format!("folder.{ext}"));
+        use std::io::Write;
+        let mut out = std::fs::File::create_new(&dest).with_context(|| format!("create {}", dest.display()))?;
+        if let Err(e) = out.write_all(&pic.data) {
+            let _ = std::fs::remove_file(&dest);
+            return Err(e).with_context(|| format!("write {}", dest.display()));
+        }
+        return Ok(Some(dest));
     }
     let Some(ictx) = ff_input(path) else { return Ok(None) };
     let pic = ictx.streams().find(|s| s.disposition().contains(ffmpeg_next::format::stream::Disposition::ATTACHED_PIC));
@@ -782,36 +779,106 @@ mod tests {
         "Album Artist=  spaced  ",
     ];
 
+    fn stored(p: &std::path::Path) -> Vec<String> {
+        let m = super::Metadata::read(&mut std::fs::File::open(p).unwrap()).unwrap();
+        m.comments().unwrap().into_iter().map(|c| String::from_utf8(c).unwrap()).collect()
+    }
+
+    /// The operations on FLAC files, each on a file with real audio: the audio's bytes and the
+    /// comments nobody touched stay, and the time of change too.
     #[test]
-    fn flac_comments_as_stored() {
+    fn flac_edits_keep_the_rest() {
+        use crate::flac::encoder::{Config, Encoder};
         let dir = std::env::temp_dir().join(format!("barfoo-tags-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("a.flac");
-        std::fs::write(&p, flac_with(KEEP)).unwrap();
-        assert_eq!(super::flac_comments(&p.to_string_lossy()).unwrap(), KEEP);
-        // Behind an ID3v2 tag.
-        std::fs::write(&p, [b"ID3\x03\x00\x00\x00\x00\x00\x03abc".to_vec(), flac_with(KEEP)].concat()).unwrap();
-        assert_eq!(super::flac_comments(&p.to_string_lossy()).unwrap(), KEEP);
-        // Cut short, or a count beyond the block: an error, not a panic.
-        let whole = flac_with(KEEP);
-        std::fs::write(&p, &whole[..whole.len() - 5]).unwrap();
-        assert!(super::flac_comments(&p.to_string_lossy()).is_err());
-        assert!(super::vorbis_comments(&[0, 0, 0, 0, 9, 0, 0, 0]).is_err());
+        let path = p.to_string_lossy().into_owned();
+        // With room for the edits in the padding, and without.
+        for padding in [None, Some(8192)] {
+            let mut config = Config::new(44_100, 2, 16);
+            config.tags = KEEP.iter().map(|s| s.to_string()).collect();
+            config.pictures = vec![crate::flac::Picture { picture_type: 3, mime_type: "image/png".into(), data: vec![7; 5000], ..Default::default() }];
+            config.padding = padding;
+            let mut e = Encoder::new_seekable(std::fs::File::create(&p).unwrap(), config).unwrap();
+            e.write_interleaved(&(0..20_000).map(|i| i % 777).collect::<Vec<i32>>()).unwrap();
+            e.finish().unwrap();
+            let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+            std::fs::File::options().write(true).open(&p).unwrap().set_modified(time).unwrap();
+            let audio = |p: &std::path::Path| {
+                let d = std::fs::read(p).unwrap();
+                let at = super::Metadata::read(&mut std::io::Cursor::new(&d)).unwrap().audio_offset();
+                (d[8..42].to_vec(), d[at as usize..].to_vec())
+            };
+            let before = audio(&p);
+            let size = std::fs::metadata(&p).unwrap().len();
+            let check = |what: &str| {
+                assert!(audio(&p) == before, "{what}: the audio or stream info changed");
+                assert_eq!(std::fs::metadata(&p).unwrap().modified().unwrap(), time, "{what}");
+                assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "{what}: nothing left behind");
+            };
+
+            super::rewrite(&path).unwrap();
+            assert_eq!(stored(&p), KEEP);
+            check("rewrite");
+
+            let f = |v: &[(&str, &str)]| v.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect::<super::Fields>();
+            super::write(&path, &super::read(&path).unwrap(), &f(&[("title", "Næste"), ("artist", "A; B"), ("album artist", "")])).unwrap();
+            let kept: Vec<&str> = KEEP.iter().copied().filter(|c| !c.starts_with("TITLE") && !c.starts_with("Album Artist")).collect();
+            assert_eq!(stored(&p), [kept, vec!["ARTIST=A", "ARTIST=B", "TITLE=Næste"]].concat());
+            assert_eq!(super::read(&path).unwrap().get("artist").map(String::as_str), Some("A; B"));
+            assert!(super::has_picture(&path));
+            check("tag edit");
+            if padding.is_some() {
+                assert_eq!(std::fs::metadata(&p).unwrap().len(), size, "it fits the padding");
+            }
+
+            super::clear_pictures(&path).unwrap();
+            assert!(!super::has_picture(&path));
+            check("remove pictures");
+            for (minimize, left) in [(false, 4096), (true, 0)] {
+                super::optimize(&path, minimize).unwrap();
+                assert_eq!(super::Metadata::read(&mut std::fs::File::open(&p).unwrap()).unwrap().padding(), left);
+                check("optimize");
+            }
+            super::remove_all(&path).unwrap();
+            assert!(stored(&p).is_empty());
+            check("remove tags");
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// A file whose metadata doesn't read is refused and stays as it was.
     #[test]
-    fn flac_rewrite_keeps_every_comment() {
-        if crate::config::tool("metaflac").arg("--version").output().is_err() {
-            eprintln!("metaflac isn't installed: FLAC rewrite not tested");
-            return;
-        }
-        let dir = std::env::temp_dir().join(format!("barfoo-rewrite-{}", std::process::id()));
+    fn a_damaged_flac_is_left_alone() {
+        let dir = std::env::temp_dir().join(format!("barfoo-tags-damaged-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let p = dir.join("a.flac").to_string_lossy().into_owned();
+        let p = dir.join("a.flac");
+        let whole = flac_with(KEEP);
+        std::fs::write(&p, &whole).unwrap();
+        assert_eq!(stored(&p), KEEP);
+        for bad in [&whole[..whole.len() - 5], &b"OggS and so on"[..]] {
+            std::fs::write(&p, bad).unwrap();
+            let path = p.to_string_lossy();
+            for r in [super::rewrite(&path), super::remove_all(&path), super::optimize(&path, false), super::write_flac(&path, &[("title".to_string(), "x".to_string())].into())] {
+                assert!(r.is_err());
+            }
+            assert_eq!(std::fs::read(&p).unwrap(), bad);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Editing through a link changes the file it points to, and leaves the link a link.
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_flac_is_edited_where_it_is() {
+        let dir = std::env::temp_dir().join(format!("barfoo-tags-link-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (p, link) = (dir.join("a.flac"), dir.join("b.flac"));
         std::fs::write(&p, flac_with(KEEP)).unwrap();
-        super::rewrite(&p).unwrap();
-        assert_eq!(super::flac_comments(&p).unwrap(), KEEP);
+        std::os::unix::fs::symlink(&p, &link).unwrap();
+        super::remove_all(&link.to_string_lossy()).unwrap();
+        assert!(stored(&p).is_empty());
+        assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

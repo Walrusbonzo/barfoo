@@ -139,7 +139,7 @@ The app can also make **the phone itself** the output: tap the output button, ch
 Choosing it mid-track carries on from the same place. Playback continues with the screen off,
 and the notification has Pause, Next and Stop. barfoo still runs the playlist: the phone
 plays what it's given and reports back, and the window and app show its progress. Encoding
-needs `lame` and `flac` installed where barfoo runs.
+needs `lame` (for Low quality) installed where barfoo runs.
 
 barfoo can also run as a **headless daemon** (`barfoo daemon`), with no window, controlled
 entirely from the app.
@@ -170,8 +170,8 @@ To build a daemon-only binary that doesn't need GTK:
 cargo build --release --no-default-features
 ```
 
-The converter and some utilities call command-line tools when they're used: `flac`, `wavpack`,
-`lame`, `ffmpeg`, `metaflac` and `curl`.
+The converter and some utilities call command-line tools when they're used: `wavpack`, `lame`,
+`ffmpeg` and `curl`.
 
 ### Windows
 

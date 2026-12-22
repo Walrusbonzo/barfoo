@@ -12,6 +12,10 @@ mod dst;
 mod dvda;
 mod engine;
 mod errlog;
+// Copied from the FLAC port's own repository: what barfoo doesn't call stays as it is there.
+#[allow(dead_code, unused_imports)]
+mod flac;
+mod flacsrc;
 mod isoformat;
 mod metabase;
 mod mp3fix;

@@ -1,6 +1,7 @@
-//! The converter: decode, remix channels, resample, dither and quantise, then hand a WAV
-//! stream to a reference encoder (flac, wavpack, lame) or to FFmpeg's AAC encoder, the way
-//! foobar2000's converter drives command-line encoders.
+//! The converter: decode, remix channels, resample, dither and quantise, then encode: FLAC with
+//! barfoo's own encoder (`flac`), the others by handing a WAV stream to a reference encoder
+//! (wavpack, lame) or to FFmpeg's AAC encoder, the way foobar2000's converter drives
+//! command-line encoders.
 //!
 //! Untouched audio stays bit-exact: when no remix, resample or bit-depth reduction is
 //! asked for, samples go to the encoder as decoded. Otherwise the work is done in 64-bit
@@ -8,6 +9,7 @@
 #![cfg_attr(not(feature = "gui"), allow(dead_code))]
 
 use crate::decode::{Decoder, PcmFormat};
+use crate::flac::encoder::{Config as FlacConfig, Encoder as FlacEncoder};
 use ffmpeg_next as ff;
 use crate::tags;
 use crate::titlefmt::{self, Fields};
@@ -563,21 +565,23 @@ impl Quantiser {
     }
 }
 
+/// What barfoo's FLAC encoder is to make of a pump's audio: compression level `quality`, the
+/// tags, and the channel mask as the `flac` program stores it.
+fn flac_config(pump: &Pump, quality: usize, fields: &Fields) -> FlacConfig {
+    let mut c = FlacConfig::new(pump.rate, pump.out_ch as u32, pump.bits as u32);
+    c.level = quality as u32;
+    c.tags = tags::writable_fields(fields).map(|(k, v)| format!("{}={v}", tags::vorbis_key(k))).collect();
+    c.channel_mask = Some(channel_mask(&pump.layout)).filter(|m| *m != 0);
+    // An unusual sample rate is no reason to refuse a file.
+    c.streamable_subset = false;
+    c
+}
+
 /// The encoder command, reading WAV on stdin and writing `out`, or stdout when `out` is None.
 fn encoder(codec: Codec, quality: usize, channels: usize, fields: &Fields, out: Option<&Path>) -> Command {
     let mut c;
     match codec {
-        Codec::Flac => {
-            c = crate::config::tool("flac");
-            c.args(["-s", "-f", "--ignore-chunk-sizes", &format!("-{quality}")]);
-            for (k, v) in tags::writable_fields(fields) {
-                c.arg("-T").arg(format!("{}={v}", tags::vorbis_key(k)));
-            }
-            match out {
-                Some(out) => c.arg("-").arg("-o").arg(out),
-                None => c.args(["-c", "-"]),
-            };
-        }
+        Codec::Flac => unreachable!("barfoo encodes FLAC itself"),
         Codec::WavPack => {
             c = crate::config::tool("wavpack");
             // foobar2000's line is "-i -q [mode] -m"; -y lets the temporary file be replaced.
@@ -653,8 +657,7 @@ fn encoder(codec: Codec, quality: usize, channels: usize, fields: &Fields, out: 
     c
 }
 
-/// Decoded audio on its way to an encoder: remixed, resampled and quantised as planned, and
-/// written as one WAV stream.
+/// Decoded audio on its way to an encoder: remixed, resampled and quantised as planned.
 struct Pump {
     mix: Vec<Vec<f64>>,
     /// The mix when it only moves channels: then samples go through untouched.
@@ -671,21 +674,21 @@ struct Pump {
 }
 
 impl Pump {
-    /// Feed all of `dec` into `pipe` as WAV. `progress` gets the source frames done so far.
-    fn run(&mut self, dec: &mut Decoder, pipe: impl Write, cancel: &AtomicBool, progress: &dyn Fn(u64)) -> Result<()> {
-        let mut pipe = std::io::BufWriter::with_capacity(1 << 20, pipe);
-        pipe.write_all(&wav_header(self.out_ch as u16, self.rate, self.bits, channel_mask(&self.layout)))?;
-        let (bits, bytes, in_ch, out_ch) = (self.bits, self.bits as usize / 8, self.in_ch, self.out_ch);
-        let mut buf: Vec<u8> = Vec::new();
-        let put = |buf: &mut Vec<u8>, v: i32| buf.extend_from_slice(&v.to_le_bytes()[4 - bytes..]);
-        let put_float = |buf: &mut Vec<u8>, q: &mut Quantiser, data: &[f64]| {
-            for &x in data {
-                let v = q.run(x);
-                // Left-justify so `put` keeps the top bytes.
-                let shifted = if bits == 32 { v } else { v << (32 - bits) };
-                put(buf, shifted);
-            }
-        };
+    fn new(fmt: &PcmFormat, p: &Plan, mix: Vec<Vec<f64>>) -> Result<Self> {
+        let perm = as_permutation(&mix);
+        let swr = if p.rate != fmt.rate { Some(Swr::new(p.layout.len(), fmt.rate, p.rate)?) } else { None };
+        let float = perm.is_none() || swr.is_some() || p.bits < fmt.bits;
+        let q = Quantiser { bits: p.bits, state: 0x2545_f491_4f6c_dd1d, clipped: 0 };
+        Ok(Pump { mix, perm, swr, q, float, in_ch: fmt.channels as usize, out_ch: p.layout.len(), bits: p.bits, rate: p.rate, layout: p.layout.clone() })
+    }
+
+    /// Give all of `dec` to `put`, as interleaved samples left-justified in i32. `progress` gets
+    /// the source frames done so far.
+    fn run(&mut self, dec: &mut Decoder, put: &mut dyn FnMut(&[i32]) -> Result<()>, cancel: &AtomicBool, progress: &dyn Fn(u64)) -> Result<()> {
+        let (in_ch, out_ch) = (self.in_ch, self.out_ch);
+        let shift = 32 - self.bits as u32;
+        let mut buf: Vec<i32> = Vec::new();
+        let quantise = |buf: &mut Vec<i32>, q: &mut Quantiser, data: &[f64]| buf.extend(data.iter().map(|&x| q.run(x) << shift));
         let mut done = 0u64;
         while let Some(chunk) = dec.next()? {
             if cancel.load(Ordering::Relaxed) {
@@ -705,26 +708,49 @@ impl Pump {
                     Some(r) => r.run(&mixed),
                     None => mixed,
                 };
-                put_float(&mut buf, &mut self.q, &data);
+                quantise(&mut buf, &mut self.q, &data);
             } else {
                 let perm = self.perm.as_ref().unwrap();
-                for f in 0..frames {
-                    for src in perm {
-                        put(&mut buf, src.map(|i| chunk.data[f * in_ch + i]).unwrap_or(0));
-                    }
+                for src in chunk.data.chunks_exact(in_ch) {
+                    buf.extend(perm.iter().map(|p| p.map_or(0, |i| src[i])));
                 }
             }
-            pipe.write_all(&buf)?;
+            put(&buf)?;
             done += frames as u64;
             progress(done);
         }
         if let Some(r) = self.swr.as_mut() {
             buf.clear();
             let tail = r.run(&[]);
-            put_float(&mut buf, &mut self.q, &tail);
-            pipe.write_all(&buf)?;
+            quantise(&mut buf, &mut self.q, &tail);
+            put(&buf)?;
         }
+        Ok(())
+    }
+
+    /// `run` into `pipe` as one WAV stream, for the encoders that are programs.
+    fn run_wav(&mut self, dec: &mut Decoder, pipe: impl Write, cancel: &AtomicBool, progress: &dyn Fn(u64)) -> Result<()> {
+        let mut pipe = std::io::BufWriter::with_capacity(1 << 20, pipe);
+        pipe.write_all(&wav_header(self.out_ch as u16, self.rate, self.bits, channel_mask(&self.layout)))?;
+        let skip = 4 - self.bits as usize / 8;
+        let mut bytes: Vec<u8> = Vec::new();
+        let mut put = |samples: &[i32]| {
+            bytes.clear();
+            for v in samples {
+                // The top bytes: the samples are left-justified.
+                bytes.extend_from_slice(&v.to_le_bytes()[skip..]);
+            }
+            Ok(pipe.write_all(&bytes)?)
+        };
+        self.run(dec, &mut put, cancel, progress)?;
         pipe.flush()?;
+        Ok(())
+    }
+
+    /// `run` into barfoo's FLAC encoder, to its end.
+    fn run_flac<W: Write>(&mut self, dec: &mut Decoder, mut enc: FlacEncoder<W>, cancel: &AtomicBool, progress: &dyn Fn(u64)) -> Result<()> {
+        self.run(dec, &mut |samples| Ok(enc.write_interleaved_left_justified(samples)?), cancel, progress)?;
+        enc.finish()?;
         Ok(())
     }
 }
@@ -781,13 +807,30 @@ impl StreamKind {
     }
 }
 
+/// A track's decoder, `start` seconds in, and the pump that makes of it what `kind` streams.
+fn stream_source(t: &Track, start: f64, kind: StreamKind) -> Result<(Decoder, Pump)> {
+    let mut dec = Decoder::open(&t.path, t.subtrack)?;
+    dec.set_range(t.start, t.end)?;
+    if start > 0.0 {
+        dec.seek(start)?;
+    }
+    let fmt = dec.fmt.clone();
+    let p = plan(&fmt, &kind.settings(&fmt));
+    let pump = Pump::new(&fmt, &p, matrix(&fmt.chmap, &p.layout))?;
+    Ok((dec, pump))
+}
+
 /// Encode a track from `start` seconds on into `out`, as it is made: for streaming to the
 /// companion app. Ends when the track does, or with an error once `out` stops taking data.
 pub fn stream(t: &Track, start: f64, kind: StreamKind, out: &mut dyn Write) -> Result<()> {
-    let codec = match kind {
-        StreamKind::Mp3V4 => Codec::Mp3,
-        StreamKind::Flac16 => Codec::Flac,
-    };
+    if kind == StreamKind::Flac16 {
+        // Encoded here, each block sent as it is made. When the listener goes away, writing
+        // fails and that ends it.
+        let (mut dec, mut pump) = stream_source(t, start, kind)?;
+        let enc = FlacEncoder::new(out, flac_config(&pump, 5, &Fields::new()))?;
+        return pump.run_flac(&mut dec, enc, &AtomicBool::new(false), &|_| {});
+    }
+    let codec = Codec::Mp3;
     // Always stereo (layout 1).
     let mut child = encoder(codec, 5, 2, &Fields::new(), None)
         .stdin(Stdio::piped())
@@ -803,20 +846,8 @@ pub fn stream(t: &Track, start: f64, kind: StreamKind, out: &mut dyn Write) -> R
     let stop = cancel.clone();
     let t = t.clone();
     let feeder = std::thread::Builder::new().name("stream-feed".into()).spawn(move || -> Result<()> {
-        let mut dec = Decoder::open(&t.path, t.subtrack)?;
-        dec.set_range(t.start, t.end)?;
-        if start > 0.0 {
-            dec.seek(start)?;
-        }
-        let fmt = dec.fmt.clone();
-        let p = plan(&fmt, &kind.settings(&fmt));
-        let mix = matrix(&fmt.chmap, &p.layout);
-        let perm = as_permutation(&mix);
-        let swr = if p.rate != fmt.rate { Some(Swr::new(p.layout.len(), fmt.rate, p.rate)?) } else { None };
-        let float = perm.is_none() || swr.is_some() || p.bits < fmt.bits;
-        let q = Quantiser { bits: p.bits, state: 0x2545_f491_4f6c_dd1d, clipped: 0 };
-        let mut pump = Pump { mix, perm, swr, q, float, in_ch: fmt.channels as usize, out_ch: p.layout.len(), bits: p.bits, rate: p.rate, layout: p.layout };
-        pump.run(&mut dec, pipe, &stop, &|_| {})
+        let (mut dec, mut pump) = stream_source(&t, start, kind)?;
+        pump.run_wav(&mut dec, pipe, &stop, &|_| {})
     })?;
     let copied = std::io::copy(&mut encoded, out);
     if copied.is_err() {
@@ -828,6 +859,49 @@ pub fn stream(t: &Track, start: f64, kind: StreamKind, out: &mut dyn Write) -> R
     let _ = child.wait();
     copied?;
     fed
+}
+
+/// Write the pump's audio to the file `tmp` as FLAC.
+fn encode_flac(dec: &mut Decoder, pump: &mut Pump, quality: usize, fields: &Fields, tmp: &Path, cancel: &AtomicBool, progress: &dyn Fn(u64)) -> Result<()> {
+    let file = std::fs::File::create(tmp).with_context(|| format!("create {}", tmp.display()))?;
+    let mut config = flac_config(pump, quality, fields);
+    // Room to edit tags in place, as much as the `flac` program leaves.
+    config.padding = Some(8192);
+    let enc = FlacEncoder::new_seekable(std::io::BufWriter::with_capacity(1 << 20, file), config)?;
+    pump.run_flac(dec, enc, cancel, progress)
+}
+
+/// Write the pump's audio to the file `tmp` through an encoder that is a program of its own.
+fn encode_with_program(dec: &mut Decoder, pump: &mut Pump, s: &Settings, fields: &Fields, tmp: &Path, cancel: &AtomicBool, progress: &dyn Fn(u64)) -> Result<()> {
+    let mut child = encoder(s.codec, s.quality, pump.out_ch, fields, Some(tmp))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("start the {:?} encoder", s.codec))?;
+    let mut err = child.stderr.take().unwrap();
+    let err_reader = std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = err.read_to_string(&mut s);
+        s
+    });
+    let pipe = child.stdin.take().unwrap();
+    let result = pump.run_wav(dec, pipe, cancel, progress);
+    // Closing stdin (dropped with the writer) lets the encoder finish.
+    if result.as_ref().is_err_and(|e| e.to_string() == "cancelled") {
+        let _ = child.kill();
+    }
+    let status = child.wait()?;
+    let stderr = err_reader.join().unwrap_or_default();
+    if !status.success() && !cancel.load(Ordering::Relaxed) {
+        // A write failing is usually the encoder having stopped: its own words say why.
+        bail!("encoder failed: {}", stderr.trim());
+    }
+    result?;
+    if !status.success() {
+        bail!("encoder failed: {}", stderr.trim());
+    }
+    Ok(())
 }
 
 /// Convert one track. Returns the output file and any notes. `taken` holds the output files
@@ -875,68 +949,36 @@ fn convert(t: &Track, s: &Settings, taken: &std::sync::Mutex<HashSet<PathBuf>>, 
             None => "no ReplayGain tags: level left as it is".to_string(),
         }),
     };
-    let perm = as_permutation(&mix);
-    let swr = if p.rate != fmt.rate { Some(Swr::new(p.layout.len(), fmt.rate, p.rate)?) } else { None };
-    let float = perm.is_none() || swr.is_some() || p.bits < fmt.bits;
+    let mut pump = Pump::new(&fmt, &p, mix)?;
     // Loudness measured on the original no longer applies once the audio is changed.
     let mut fields = fields;
-    if float {
+    if pump.float {
         fields.retain(|k, _| !k.starts_with("replaygain_"));
     }
-    let q = Quantiser { bits: p.bits, state: 0x2545_f491_4f6c_dd1d, clipped: 0 };
-    let (out_ch, in_ch) = (p.layout.len(), fmt.channels as usize);
-
-    let mut child = encoder(s.codec, s.quality, out_ch, &fields, Some(&tmp))
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .with_context(|| format!("start the {:?} encoder", s.codec))?;
-    let mut err = child.stderr.take().unwrap();
-    let err_reader = std::thread::spawn(move || {
-        let mut s = String::new();
-        let _ = err.read_to_string(&mut s);
-        s
-    });
     let duration = if t.end > t.start { t.end - t.start } else { t.duration }.max(0.001);
-
-    let pipe = child.stdin.take().unwrap();
-    let mut pump = Pump { mix, perm, swr, q, float, in_ch, out_ch, bits: p.bits, rate: p.rate, layout: p.layout.clone() };
     let last = std::cell::Cell::new(0.0);
-    let result = pump.run(&mut dec, pipe, cancel, &|done| {
+    let report = |done: u64| {
         let at = (done as f64 / fmt.rate as f64 / duration).min(1.0);
         if at - last.get() >= 0.01 {
             progress(at);
             last.set(at);
         }
-    });
-    let q = pump.q;
-    // Closing stdin (dropped with the writer) lets the encoder finish.
-    if result.as_ref().is_err_and(|e| e.to_string() == "cancelled") {
-        let _ = child.kill();
-    }
-    let status = child.wait()?;
-    let stderr = err_reader.join().unwrap_or_default();
-    let fail = |e: anyhow::Error| {
-        let _ = std::fs::remove_file(&tmp);
-        Err(e)
     };
-    if !status.success() && !cancel.load(Ordering::Relaxed) {
-        // A write failing is usually the encoder having stopped: its own words say why.
-        return fail(anyhow!("encoder failed: {}", stderr.trim()));
-    }
-    if let Err(e) = result {
-        return fail(e);
-    }
-    if !status.success() {
-        return fail(anyhow!("encoder failed: {}", stderr.trim()));
+    let made = if s.codec == Codec::Flac {
+        encode_flac(&mut dec, &mut pump, s.quality, &fields, &tmp, cancel, &report)
+    } else {
+        encode_with_program(&mut dec, &mut pump, s, &fields, &tmp, cancel, &report)
+    };
+    if let Err(e) = made {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
     }
     std::fs::rename(&tmp, &out).with_context(|| format!("move into place: {}", out.display()))?;
     progress(1.0);
     let mut notes = p.notes;
     notes.extend(gain_note);
-    if q.clipped > 0 {
-        notes.push(format!("{} samples clipped", q.clipped));
+    if pump.q.clipped > 0 {
+        notes.push(format!("{} samples clipped", pump.q.clipped));
     }
     Ok((out, notes.join("; ")))
 }
@@ -976,5 +1018,53 @@ mod tests {
         assert_eq!((f[2][4], f[2][6]), (h, h));
         // Mono feeds both fronts at full level.
         assert_eq!(matrix(&[2], LAYOUTS[1].1), vec![vec![1.0], vec![1.0]]);
+    }
+
+    /// FLAC to FLAC with nothing changed: the copy decodes to the same samples, and carries the
+    /// same MD5. A stream from part way through has the rest of them.
+    #[test]
+    fn flac_to_flac_is_bit_perfect() {
+        crate::decode::init();
+        let dir = std::env::temp_dir().join(format!("barfoo-flac-to-flac-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (bits, channels) in [(16u8, 2usize), (24, 2), (24, 6), (32, 1)] {
+            let source = dir.join("a.flac");
+            let mut x = 1u32;
+            let samples: Vec<i32> = (0..50_001 * channels)
+                .map(|_| {
+                    x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    ((x as i32) >> 6) >> (32 - bits) << (32 - bits)
+                })
+                .collect();
+            let mut e = FlacEncoder::new_seekable(std::fs::File::create(&source).unwrap(), FlacConfig::new(44_100, channels as u32, bits as u32)).unwrap();
+            e.write_interleaved_left_justified(&samples).unwrap();
+            e.finish().unwrap();
+            let t = Track { path: source.to_string_lossy().into_owned(), title: "b".into(), duration: 1.13, ..Default::default() };
+            let s = Settings {
+                codec: Codec::Flac, quality: 8, bits: None, rate: None, layout: None, foobar_downmix: false, folder: Some(dir.join("out")),
+                pattern: "%title%".into(), overwrite: true, input_gain: InputGain::Off, prevent_clipping: true, scan_output: OutputScan::Off,
+            };
+            let (out, _) = convert(&t, &s, &Default::default(), &AtomicBool::new(false), &|_| {}).unwrap();
+            let mut d = Decoder::open(&out.to_string_lossy(), 0).unwrap();
+            assert_eq!((d.fmt.bits, d.fmt.channels as usize), (bits, channels));
+            let mut got = Vec::new();
+            while let Some(c) = d.next().unwrap() {
+                got.extend(c.data);
+            }
+            assert!(got == samples, "{bits} bit, {channels} channels");
+            let md5 = |p: &Path| std::fs::read(p).unwrap()[26..42].to_vec();
+            assert_eq!(md5(&source), md5(&out));
+            if (bits, channels) == (16, 2) {
+                let streamed = dir.join("s.flac");
+                stream(&t, 0.5, StreamKind::Flac16, &mut std::fs::File::create(&streamed).unwrap()).unwrap();
+                let mut d = Decoder::open(&streamed.to_string_lossy(), 0).unwrap();
+                let mut got = Vec::new();
+                while let Some(c) = d.next().unwrap() {
+                    got.extend(c.data);
+                }
+                assert!(got == samples[22_050 * 2..], "streamed");
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

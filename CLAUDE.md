@@ -14,11 +14,11 @@ FFmpeg shared libraries (`libavcodec`, `libavformat`, `libavutil`, `libswresampl
 - `./check-personal.sh <files>` fails when a file, or an APK's contents, names a home folder.
   `build.sh`, `package.sh`, `build-engine.sh` (release) and `sign-release.sh` all run it.
 - `./package.sh` makes the archive to give away, with [linux/README.txt](linux/README.txt) inside.
-- Don't make FFmpeg static or add heavy crates without asking: keep the binary small. External tools (curl, ffmpeg, metaflac, flac, wavpack, lame) are run as subprocesses.
+- Don't make FFmpeg static or add heavy crates without asking: keep the binary small. External tools (curl, ffmpeg, wavpack, lame) are run as subprocesses.
 
 ## What FFmpeg decodes vs what barfoo does itself
 
-FFmpeg does all ordinary codec decoding and demuxing: FLAC, ALAC, APE, WavPack, TTA, TAK, WMA
+FFmpeg does all ordinary codec decoding and demuxing except FLAC: ALAC, APE, WavPack, TTA, TAK, WMA
 Lossless, PCM; MP3, AAC, Vorbis, Opus, Musepack, WMA; AC-3, E-AC-3, DTS/DTS-HD (`dca`),
 TrueHD, MLP, DSD, DST; containers such as Matroska, MP4, Ogg, DSF/DFF. Its spdif muxer builds
 the IEC 61937 bursts for HDMI passthrough ([src/spdif.rs](src/spdif.rs)).
@@ -27,6 +27,7 @@ barfoo's own code covers what FFmpeg doesn't:
 
 | Area | barfoo | FFmpeg |
 |---|---|---|
+| FLAC | Decoder, encoder and tag editor ([src/flac](src/flac/mod.rs), [src/flacsrc.rs](src/flacsrc.rs)) | Takes Ogg, Matroska and MP4 apart |
 | SACD ISO | TOC, areas, disc text, DSD/DST frame extraction ([src/sacd.rs](src/sacd.rs)) | DSD to PCM |
 | DST | Own decoder ported from libdstdec, the default ([src/dst.rs](src/dst.rs)) | Its `dst` decoder exists but isn't used by default |
 | DVD-Audio ISO | ISO 9660, ATS title tables, AOB demux ([src/dvda.rs](src/dvda.rs)) | MLP / PCM decoding |
@@ -42,6 +43,24 @@ codecs (lossy formats, DSD) are converted.
 
 Adding folders only picks up the extensions in `AUDIO_EXTS` ([src/config.rs](src/config.rs)),
 a narrower set than FFmpeg can decode.
+
+## FLAC ([src/flac](src/flac/mod.rs))
+
+- Never use FFmpeg's FLAC codec, libFLAC, `flac` or `metaflac` for FLAC: barfoo has its own port of
+  libFLAC 1.5. `src/flac` is an unmodified copy of `crates/flac-codec/src` in the separate `flac`
+  repository (its `lib.rs` is `mod.rs` here): change it there, then copy it again. Keep the file
+  headers; the licence is `COPYING.Xiph`, which the Linux and Windows packages include.
+- [src/flacsrc.rs](src/flacsrc.rs) joins it to barfoo: `Flac` for decoding, `info` for details, tags and
+  pictures. A container's packets are put back together as a plain FLAC stream for the same
+  decoder. A `.flac` file without a FLAC header is identified by FFmpeg, then decoded here.
+- Seeking is exact to the sample. The first block's format counts, not the stream info's.
+- The converter and the phone's FLAC stream encode in the process (`Pump::run_flac`); the other
+  codecs still get WAV through a pipe (`Pump::run_wav`).
+- Tags are edited by `tags::edit_flac`: in place when the padding can take up the difference,
+  else a copy that replaces the file. The time of change is kept. Metadata that can't be read
+  with certainty is an error before anything is written.
+- `barfoo verify <files>` checks decoding against the files' MD5s. SIMD is chosen at run time on
+  x86-64; ARM takes the portable path, which has only been compiled for it, not run.
 
 ## Configuration
 
@@ -188,4 +207,5 @@ with `BARFOO_LISTEN=127.0.0.1` (no mDNS, and the API can't be reached from the n
   colours, which can be too faint: keep white text on the primary blue at 4.5:1 or better.
 - Code that checks a track's file is there uses `vfs::exists`, not `Path::exists`, or every
   file on a share looks missing.
-- Not on Android yet: the helper programs (conversion, tag writing).
+- Not on Android yet: the helper programs (conversion, tag writing). FLAC needs none of them, but
+  converting to it and editing its tags haven't been tried there.

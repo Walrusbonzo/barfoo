@@ -1,0 +1,33 @@
+//! A fast FLAC decoder and encoder, ported from libFLAC.
+//!
+//! Decoding: [`decoder::Decoder`] reads a native FLAC stream from any `Read` (and seeks when the
+//! reader is also `Seek`), and gives the audio as blocks of interleaved `i32` samples.
+//!
+//! Encoding: [`encoder::Encoder`] takes interleaved `i32` samples and writes a FLAC stream with
+//! the same compression decisions as libFLAC at levels 0 to 8.
+//!
+//! This source is made to be copied into another crate as a module tree (rename this file to
+//! `mod.rs`). Modules therefore refer to each other with `super::`, never `crate::`.
+
+mod crc;
+mod error;
+pub mod format;
+mod md5;
+
+// Decoder side.
+mod bitreader;
+pub mod decoder;
+mod metadata_read;
+
+// Encoder side.
+mod bitwriter;
+pub mod encoder;
+mod fixed;
+mod lpc;
+mod metadata_write;
+mod window;
+
+pub mod metadata_edit;
+
+pub use error::{Error, Result};
+pub use format::{MetadataBlock, Picture, SeekPoint, StreamInfo, VorbisComment};

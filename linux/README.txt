@@ -21,7 +21,9 @@ On another distribution, or after a major FFmpeg update, build barfoo from its s
   UDP port 5353 (so that the app finds barfoo).
 
 Converting music, tag repairs, downloading covers and playing on the phone also use the programs
-flac, metaflac, lame, wavpack, ffmpeg and curl, when they are installed.
+lame, wavpack, ffmpeg and curl, when they are installed.
+
+barfoo's FLAC decoder and encoder are ported from libFLAC, whose licence is in COPYING.Xiph.
 
 Phone app
 ---------

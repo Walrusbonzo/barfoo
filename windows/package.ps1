@@ -37,6 +37,7 @@ while ($queue.Count) {
 Copy-Item -Recurse "$built\share" $out
 Copy-Item "$PSScriptRoot\README.txt" $out
 Get-ChildItem "$deps\share\*\copyright" | ForEach-Object { Copy-Item $_ "$out\licenses\$($_.Directory.Name).txt" }
+Copy-Item "$repo\COPYING.Xiph" "$out\licenses\flac.txt"
 if ($Apk) { Copy-Item $Apk "$out\barfoo-remote.apk" }
 
 # Nothing personal goes out: look for home folders in every file, as plain and as 16-bit text,
