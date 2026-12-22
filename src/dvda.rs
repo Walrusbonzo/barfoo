@@ -351,6 +351,9 @@ pub struct Reader {
     first: u32,
     last: u32,
     next: u32,
+    /// Sectors of the image read ahead, and the first one's number.
+    ahead: Vec<u8>,
+    ahead_lsn: u64,
     buf: Vec<u8>,
     synced: bool,
     lead: Lead,
@@ -363,6 +366,9 @@ pub struct Reader {
 }
 
 const LEAD_SECTORS: u32 = 48;
+
+/// Sectors read from the image at a time.
+const AHEAD_SECTORS: u64 = 32;
 
 impl Reader {
     pub fn new(path: &str, title: &Title, track: usize) -> Result<Self> {
@@ -379,6 +385,8 @@ impl Reader {
             first: t.first_sector,
             last,
             next: t.first_sector,
+            ahead: Vec::new(),
+            ahead_lsn: 0,
             buf: Vec::new(),
             synced: false,
             lead: Lead::None,
@@ -418,9 +426,23 @@ impl Reader {
     }
 
     fn sector(&mut self, rel: u32) -> Result<Option<Vec<u8>>> {
-        match self.title.locate(rel) {
-            Some(lsn) => Ok(Some(read_at(&mut self.file, lsn, 1)?)),
-            None => Ok(None),
+        let Some(lsn) = self.title.locate(rel) else { return Ok(None) };
+        let held = |ahead: &[u8], first: u64| -> Option<Vec<u8>> {
+            let from = usize::try_from(lsn.checked_sub(first)?).ok()?.checked_mul(SECTOR)?;
+            ahead.get(from..from.checked_add(SECTOR)?).map(<[u8]>::to_vec)
+        };
+        if let Some(s) = held(&self.ahead, self.ahead_lsn) {
+            return Ok(Some(s));
+        }
+        self.ahead.clear();
+        self.ahead_lsn = lsn;
+        self.file.seek(SeekFrom::Start(lsn * SECTOR as u64))?;
+        // An error may belong to a later sector (a bad spot, the end of the image), and what was
+        // read before it still counts: only a sector that wasn't got is read alone, and fails.
+        let _ = (&mut self.file).take(AHEAD_SECTORS * SECTOR as u64).read_to_end(&mut self.ahead);
+        match held(&self.ahead, lsn) {
+            Some(s) => Ok(Some(s)),
+            None => Ok(Some(read_at(&mut self.file, lsn, 1)?)),
         }
     }
 

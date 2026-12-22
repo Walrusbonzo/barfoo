@@ -7,7 +7,7 @@ use crate::track::{fmt_time, Track};
 use anyhow::{anyhow, bail, Context, Result};
 use ffmpeg_next as ff;
 use ff::format::sample::{Sample, Type};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 pub fn init() {
     ff::init().expect("ffmpeg init");
@@ -188,8 +188,10 @@ const FAILURES_IN_A_ROW: u32 = 1000;
 /// What a decoder notices going wrong, for the decode-problem log (see `errlog`).
 #[derive(Default)]
 struct Diag {
-    /// The track as the log names it.
-    label: String,
+    /// The track. Its name in the log is worked out when something is reported: that asks for
+    /// the file, which on a share is a round trip.
+    path: String,
+    subtrack: u32,
     /// Damaged frames or packets passed over, and where the first was.
     bad: u64,
     first_bad: Option<f64>,
@@ -204,6 +206,14 @@ struct Diag {
 }
 
 impl Diag {
+    fn new(path: &str, subtrack: u32) -> Self {
+        Diag { path: path.to_string(), subtrack, ..Default::default() }
+    }
+
+    fn report(&self, what: &str) {
+        crate::errlog::report(&crate::errlog::source(&self.path, self.subtrack), what);
+    }
+
     fn damaged(&mut self, at: f64) {
         if !self.settling {
             self.bad += 1;
@@ -218,7 +228,8 @@ pub struct Decoder {
     dec: ff::decoder::Audio,
     frame: ff::frame::Audio,
     resampler: Option<Resampler>,
-    pending: Option<Vec<i32>>,
+    /// Audio decoded but not yet delivered.
+    pending: VecDeque<Vec<i32>>,
     eof_sent: bool,
     flushed: bool,
     resync: bool,
@@ -252,6 +263,19 @@ pub(crate) fn open_input(path: &str) -> Result<(ff::format::context::Input, usiz
     Ok((ictx, idx))
 }
 
+/// A sample rate divided by the smallest whole number that brings it to `max` or below.
+fn under(rate: u32, max: u32) -> u32 {
+    if rate > max { rate / rate.div_ceil(max) } else { rate }
+}
+
+impl PcmFormat {
+    /// The format `open_limited` gives for a source that `open` gives in this one.
+    pub fn limited(&self, max_rate: u32) -> PcmFormat {
+        let rate = under(self.rate, max_rate);
+        PcmFormat { rate, bits: if rate == self.rate { self.bits } else { 24 }, ..self.clone() }
+    }
+}
+
 fn round_bits(b: i32) -> u8 {
     match b {
         1..=16 => 16,
@@ -281,11 +305,16 @@ impl Decoder {
     /// stream. With false the PCM is delivered untouched (a receiver fed bit-perfect PCM over
     /// HDMI can decode the DTS itself, and checksums need the raw samples).
     pub fn open_opts(path: &str, subtrack: u32, max_rate: Option<u32>, unwrap_dts: bool) -> Result<Self> {
-        Self::open_checked(path, subtrack, max_rate, unwrap_dts).inspect_err(|e| crate::errlog::report(&crate::errlog::source(path, subtrack), &format!("can't be played: {e:#}")))
+        Self::open_from(path, subtrack, max_rate, unwrap_dts, None)
     }
 
-    fn open_checked(path: &str, subtrack: u32, max_rate: Option<u32>, unwrap_dts: bool) -> Result<Self> {
-        let mut d = Self::open_plain(path, subtrack, max_rate)?;
+    /// `open_opts`, from the file's input when it is already open (`open_input`).
+    fn open_from(path: &str, subtrack: u32, max_rate: Option<u32>, unwrap_dts: bool, input: Option<(ff::format::context::Input, usize)>) -> Result<Self> {
+        Self::open_checked(path, subtrack, max_rate, unwrap_dts, input).inspect_err(|e| crate::errlog::report(&crate::errlog::source(path, subtrack), &format!("can't be played: {e:#}")))
+    }
+
+    fn open_checked(path: &str, subtrack: u32, max_rate: Option<u32>, unwrap_dts: bool, input: Option<(ff::format::context::Input, usize)>) -> Result<Self> {
+        let mut d = Self::open_plain(path, subtrack, max_rate, input)?;
         if !unwrap_dts {
             return Ok(d);
         }
@@ -299,7 +328,7 @@ impl Decoder {
         }
         // Cheap common case: the first chunk has audio in it and no sync word.
         let mut bytes = Vec::new();
-        if let Some(first) = d.pending.as_ref() {
+        if let Some(first) = d.pending.front() {
             if first.iter().any(|v| *v != 0) {
                 pcm16_bytes(first, &mut bytes);
                 if dts_sync(&bytes).is_none() {
@@ -311,15 +340,20 @@ impl Decoder {
         // Otherwise read on (past any silent lead-in) and look for two sync words in a row.
         let limit = d.fmt.rate as usize * 4 * 5;
         let (mut total, mut found) = (0usize, None);
+        let (from, mut heard) = (d.pos, VecDeque::new());
         while let Some(chunk) = d.next()? {
             total += chunk.data.len() * 2;
-            if bytes.is_empty() && chunk.data.iter().all(|v| *v == 0) {
+            let silent = bytes.is_empty() && chunk.data.iter().all(|v| *v == 0);
+            if !silent {
+                pcm16_bytes(&chunk.data, &mut bytes);
+            }
+            heard.push_back(chunk.data);
+            if silent {
                 if total > limit {
                     break;
                 }
                 continue;
             }
-            pcm16_bytes(&chunk.data, &mut bytes);
             if let Some(a) = dts_sync(&bytes) {
                 if let Some(gap) = dts_sync(&bytes[a + 6..]) {
                     found = Some((a, gap + 6));
@@ -331,21 +365,21 @@ impl Decoder {
             }
         }
         let Some((at, spacing)) = found else {
-            // Not DTS, but samples were consumed while looking: start again cleanly (the new
-            // decoder reports what it finds; this one's counts would be said twice).
-            d.diag = Diag::default();
-            return Self::open_plain(path, subtrack, max_rate);
+            // Not DTS: what was decoded while looking is delivered first.
+            d.pending = heard;
+            d.pos = from;
+            return Ok(d);
         };
         bytes.drain(..at);
         let codec = ff::decoder::find(ff::codec::Id::DTS).ok_or_else(|| anyhow!("FFmpeg lacks a DTS decoder"))?;
         let dec = ff::codec::context::Context::new_with_codec(codec).decoder().audio()?;
         let mut w = Decoder {
             src: Source::DtsPcm { inner: Box::new(d), buf: bytes, spacing },
-            diag: Diag { label: crate::errlog::source(path, subtrack), ..Default::default() },
+            diag: Diag::new(path, subtrack),
             dec,
             frame: ff::frame::Audio::empty(),
             resampler: None,
-            pending: None,
+            pending: VecDeque::new(),
             eof_sent: false,
             flushed: false,
             resync: false,
@@ -370,11 +404,12 @@ impl Decoder {
             let bits = if matches!(w.frame.format(), Sample::I16(_)) { 16 } else { 32 };
             w.fmt = PcmFormat { rate: (*f).sample_rate as u32, channels: ch as u16, bits, chmap, spdif: None };
         }
-        w.pending = Some(w.produce());
+        let first = w.produce();
+        w.pending.push_back(first);
         Ok(w)
     }
 
-    fn open_plain(path: &str, subtrack: u32, max_rate: Option<u32>) -> Result<Self> {
+    fn open_plain(path: &str, subtrack: u32, max_rate: Option<u32>, input: Option<(ff::format::context::Input, usize)>) -> Result<Self> {
         // (channel order, valid bits) for sources whose layout FFmpeg cannot know.
         let mut layout: Option<(Vec<i32>, Option<u8>)> = None;
         // Blu-ray: the chapter's place on the playlist's timeline.
@@ -393,8 +428,9 @@ impl Decoder {
             }
             Ok(ctx.decoder().audio()?)
         };
-        let (src, dec, codec) = if is_iso(path) && sacd::Image::open(path).is_ok() {
-            let disc = sacd::open_disc(path)?;
+        let sacd = if is_iso(path) { sacd::Image::open(path).ok() } else { None };
+        let (src, dec, codec) = if let Some(mut image) = sacd {
+            let disc = image.disc()?;
             let (area, track) = disc.locate(subtrack)?;
             let own_dst = (area.dst && std::env::var("BARFOO_FFMPEG_DST").is_err())
                 .then(|| crate::dst::DstDecoder::new(area.channels as usize, (area.dsd_rate / 8 / 75) as usize));
@@ -451,7 +487,10 @@ impl Decoder {
             expected = Some(info.pts_len as f64 / 90000.0);
             (src, dec, if title.mlp { "mlp" } else { "pcm" }.to_string())
         } else {
-            let (ictx, stream) = open_input(path)?;
+            let (ictx, stream) = match input {
+                Some(i) => i,
+                None => open_input(path)?,
+            };
             // A length estimated from the bitrate (MP3 without a VBR header) is too rough to
             // tell a short file from a damaged one.
             expected = unsafe {
@@ -469,11 +508,11 @@ impl Decoder {
         };
         let mut d = Decoder {
             src,
-            diag: Diag { label: crate::errlog::source(path, subtrack), expected, ..Default::default() },
+            diag: Diag { expected, ..Diag::new(path, subtrack) },
             dec,
             frame: ff::frame::Audio::empty(),
             resampler: None,
-            pending: None,
+            pending: VecDeque::new(),
             eof_sent: false,
             flushed: false,
             resync: true,
@@ -486,7 +525,7 @@ impl Decoder {
             fmt: PcmFormat { rate: 0, channels: 0, bits: 0, chmap: vec![], spdif: None },
             codec,
         };
-        let limited = |rate: u32| max_rate.filter(|m| rate > *m).map_or(rate, |m| rate / rate.div_ceil(m));
+        let limited = |rate: u32| max_rate.map_or(rate, |m| under(rate, m));
         // SACD output is always decimated, so its rate is known before decoding.
         if let Source::Sacd { .. } = &d.src {
             d.fmt.rate = limited(dsd_pcm_rate(unsafe { (*d.dec.as_ptr()).sample_rate } as u32));
@@ -518,7 +557,8 @@ impl Decoder {
             let ch = (*f).ch_layout.nb_channels as u32;
             let chmap = match layout {
                 Some((order, forced)) if order.len() == ch as usize => {
-                    bits = forced.unwrap_or(bits);
+                    // Resampled audio is 24-bit, whatever the source was.
+                    bits = forced.filter(|_| d.resampler.is_none()).unwrap_or(bits);
                     order
                 }
                 _ => (0..ch)
@@ -531,7 +571,8 @@ impl Decoder {
             // Each MLP access unit decodes to one frame of constant size.
             d.skip = reader.pre_units as u64 * d.frame.samples() as u64;
         }
-        d.pending = Some(d.produce());
+        let first = d.produce();
+        d.pending.push_back(first);
         if let Some((from, to)) = range {
             d.set_range(from, to)?;
         }
@@ -753,7 +794,7 @@ impl Decoder {
             }
             Err(e) => {
                 let at = fmt_time((self.pos - self.range_start).max(0.0));
-                crate::errlog::report(&self.diag.label, &format!("decoding stopped at {at}: {e:#}"));
+                self.diag.report(&format!("decoding stopped at {at}: {e:#}"));
                 Err(e)
             }
             ok => ok,
@@ -768,7 +809,7 @@ impl Decoder {
         }
         let expected = self.range_len.map(|l| self.range_start + l).or(self.diag.expected);
         if let Some(exp) = expected.filter(|e| self.pos + 1.0 < *e) {
-            crate::errlog::report(&self.diag.label, &crate::errlog::early_end(self.pos, exp, self.range_start));
+            self.diag.report(&crate::errlog::early_end(self.pos, exp, self.range_start));
         }
     }
 
@@ -778,7 +819,7 @@ impl Decoder {
             if self.remain == Some(0) {
                 return Ok(None);
             }
-            let mut data = if let Some(d) = self.pending.take() {
+            let mut data = if let Some(d) = self.pending.pop_front() {
                 d
             } else if self.pull()? {
                 self.produce()
@@ -838,7 +879,7 @@ impl Decoder {
 
     /// Seek to `rel` seconds from the start of the track.
     pub fn seek(&mut self, rel: f64) -> Result<()> {
-        self.seek_inner(rel).inspect_err(|e| crate::errlog::report(&self.diag.label, &format!("can't go to {}: {e:#}", fmt_time(rel.max(0.0)))))
+        self.seek_inner(rel).inspect_err(|e| self.diag.report(&format!("can't go to {}: {e:#}", fmt_time(rel.max(0.0)))))
     }
 
     fn seek_inner(&mut self, rel: f64) -> Result<()> {
@@ -887,7 +928,7 @@ impl Decoder {
         }
         self.dec.flush();
         self.diag.settling = true;
-        self.pending = None;
+        self.pending.clear();
         self.eof_sent = false;
         self.flushed = false;
         if let Some(r) = self.resampler.as_mut() {
@@ -904,8 +945,7 @@ impl Drop for Decoder {
         if self.diag.bad > 0 {
             let first = fmt_time((self.diag.first_bad.unwrap_or(0.0) - self.range_start).max(0.0));
             let n = self.diag.bad;
-            crate::errlog::report(
-                &self.diag.label,
+            self.diag.report(
                 &format!("{n} damaged frame{} passed over (heard as a gap or a click), the first at {first}", if n == 1 { "" } else { "s" }),
             );
         }
@@ -936,19 +976,19 @@ impl Stream {
         } else if crate::bluray::is_bluray(path) {
             crate::spdif::Spdif::try_open_bluray(path, subtrack, sink)
         } else {
-            Ok(None)
+            Ok(crate::spdif::Tried::No(None))
         };
-        match passthrough {
-            Ok(Some(s)) => return Ok(Stream::Spdif(s)),
-            Ok(None) => {}
+        let input = match passthrough {
+            Ok(crate::spdif::Tried::Yes(s)) => return Ok(Stream::Spdif(s)),
+            Ok(crate::spdif::Tried::No(input)) => input,
             Err(e) => {
                 crate::errlog::report(&crate::errlog::source(path, subtrack), &format!("can't be played: {e:#}"));
                 return Err(e);
             }
-        }
+        };
         // A sink that decodes DTS gets DTS-CD rips as untouched PCM and unwraps them itself.
         let sink_does_dts = sink.iter().any(|c| c == "dts");
-        let mut d = Decoder::open_opts(path, subtrack, None, !sink_does_dts)?;
+        let mut d = Decoder::open_from(path, subtrack, None, !sink_does_dts, input)?;
         d.set_range(track.start, track.end)?;
         Ok(Stream::Pcm(d))
     }
@@ -992,7 +1032,8 @@ pub fn probe(path: &str) -> Result<Vec<Track>> {
         return crate::cue::tracks(path);
     }
     if is_iso(path) {
-        let mut tracks = probe_disc(path)?;
+        // With every version listed, what the disc says is the same each time: kept a while.
+        let mut tracks = if crate::isoformat::listing_every() { crate::metabase::disc_tracks(path)? } else { probe_disc(path)? };
         // Titles and tags edited in barfoo or foobar2000 live in the XML beside the image.
         crate::metabase::overlay(path, &mut tracks);
         for t in tracks.iter_mut().filter(|t| t.bitrate == 0) {
@@ -1073,7 +1114,7 @@ pub fn probe_disc(path: &str) -> Result<Vec<Track>> {
 /// decoded frame at the song `subtrack` names. Quiet: a failure here only means the details
 /// stay unknown.
 fn stream_details(path: &str, subtrack: u32) -> Option<(u32, u16, u8, Option<bool>)> {
-    let mut d = Decoder::open_plain(path, subtrack, None).ok()?;
+    let mut d = Decoder::open_plain(path, subtrack, None, None).ok()?;
     let f = &d.fmt;
     let out = (f.rate > 0).then(|| (f.rate, f.channels, f.bits, Some(f.chmap.contains(&3))));
     // What it met getting there isn't a problem with playback.
@@ -1489,7 +1530,7 @@ mod tests {
             let mut d = Decoder::open(&path, 0).unwrap();
             let codec = ff::decoder::find(ff::codec::Id::PCM_S16LE).unwrap();
             d.dec = ff::decoder::Audio(ff::decoder::Opened(ff::codec::context::Context::new_with_codec(codec).decoder()));
-            d.pending = None;
+            d.pending.clear();
             let r = d.next().map(|c| c.is_some()).map_err(|e| format!("{e:#}"));
             let _ = tx.send((r, d.diag.bad));
         });
@@ -1500,5 +1541,57 @@ mod tests {
         assert!(e.contains("times in a row"), "{e}");
         // Said once, as the reason decoding stopped, and not also as damage passed over.
         assert_eq!(bad, 0);
+    }
+
+    /// A 16-bit WAV of `samples` in the temporary folder.
+    fn wav(name: &str, rate: u32, channels: u32, samples: &[i16]) -> std::path::PathBuf {
+        let p = std::env::temp_dir().join(format!("barfoo-{name}-{}.wav", std::process::id()));
+        let size = samples.len() as u32 * 2;
+        let mut w = b"RIFF".to_vec();
+        w.extend((36 + size).to_le_bytes());
+        w.extend(b"WAVEfmt ");
+        for v in [16u32, 1 | channels << 16, rate, rate * channels * 2, channels * 2 | 16 << 16] {
+            w.extend(v.to_le_bytes());
+        }
+        w.extend(b"data");
+        w.extend(size.to_le_bytes());
+        samples.iter().for_each(|v| w.extend(v.to_le_bytes()));
+        std::fs::write(&p, w).unwrap();
+        p
+    }
+
+    #[test]
+    fn audio_searched_for_dts_is_all_delivered() {
+        // CD audio that opens with silence is read on into, to see whether it is really DTS:
+        // music soon after, silence past the end of the search, and nothing but silence.
+        for (n, silent, total) in [(0, 30_000usize, 80_000usize), (1, 600_000, 700_000), (2, 20_000, 20_000)] {
+            let samples: Vec<i16> = (0..total * 2).map(|i| if i < silent * 2 { 0 } else { (i % 251) as i16 * 50 + 1 }).collect();
+            let p = wav(&format!("silence{n}"), 44_100, 2, &samples);
+            let mut d = Decoder::open(&p.to_string_lossy(), 0).unwrap();
+            let (mut got, mut at) = (Vec::new(), 0.0);
+            while let Some(c) = d.next().unwrap() {
+                assert!((c.pos - at).abs() < 1e-6, "a chunk at {} where {at} was next", c.pos);
+                at += c.data.len() as f64 / 2.0 / 44_100.0;
+                got.extend(c.data.iter().map(|v| (v >> 16) as i16));
+            }
+            d.seek(0.1).unwrap();
+            let c = d.next().unwrap().unwrap();
+            let _ = std::fs::remove_file(&p);
+            assert!(got == samples, "case {n}: {} samples of {}", got.len(), samples.len());
+            assert!(c.pos >= 0.0 && c.pos <= 0.11, "a seek leaves nothing of what was held: {}", c.pos);
+        }
+    }
+
+    #[test]
+    fn a_limited_format_is_what_the_decoder_gives() {
+        for rate in [44_100, 96_000, 192_000] {
+            let p = wav(&format!("limited{rate}"), rate, 2, &vec![100; rate as usize]);
+            let path = p.to_string_lossy();
+            let source = Decoder::open(&path, 0).unwrap().fmt.clone();
+            for max in [48_000, 96_000] {
+                assert_eq!(source.limited(max), Decoder::open_limited(&path, 0, Some(max)).unwrap().fmt, "{rate} under {max}");
+            }
+            let _ = std::fs::remove_file(&p);
+        }
     }
 }

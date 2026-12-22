@@ -1,5 +1,6 @@
 //! The Converter, Properties and File Operations dialogs, laid out after foobar2000's.
 
+use super::actions::{each, read_first, SHOW_EVERY};
 use super::Ui;
 use crate::convert::{self, Codec, InputGain, OutputScan, Progress, Settings};
 use crate::fileops::{self, Op};
@@ -10,7 +11,7 @@ use gtk::prelude::*;
 use gtk::{gio, glib};
 use gtk4 as gtk;
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -500,13 +501,21 @@ pub fn properties(ui: &Rc<Ui>) {
         return message(ui, "barfoo can write tags to FLAC, MP3, MP4/M4A, WavPack and Ogg/Opus files, and to SACD and \
                             DVD-Audio images (in an XML file beside the image). Cue-sheet tracks and other formats can't be tagged here.");
     }
-    let mut current: Vec<Fields> = Vec::new();
-    for t in &tracks {
-        match tags::read_t(t) {
-            Ok(f) => current.push(f),
-            Err(e) => return message(ui, &format!("Could not read the tags of {}: {e:#}", t.path)),
-        }
-    }
+    let list = tracks.clone();
+    let read = move |cancel: &AtomicBool| -> Result<(Vec<Fields>, u64), String> {
+        let current: Result<Vec<Fields>, String> =
+            each(&list, cancel, |t| tags::read_t(t).map_err(|e| format!("Could not read the tags of {}: {e:#}", t.path))).into_iter().collect();
+        let size = each(&list, cancel, |t| std::fs::metadata(&t.path).map_or(0, |m| m.len())).iter().sum();
+        Ok((current?, size))
+    };
+    read_first(ui, "Reading tags", read, move |ui, r| match r {
+        Ok((current, size)) => properties_window(ui, tracks, skipped, current, size),
+        Err(e) => message(ui, &e),
+    });
+}
+
+/// `current`: each track's tags; `size`: all their files' bytes.
+fn properties_window(ui: &Rc<Ui>, tracks: Vec<Track>, skipped: usize, current: Vec<Fields>, size: u64) {
     let title = if tracks.len() == 1 { tracks[0].display_title() } else { format!("{} items", tracks.len()) };
     let read_only = ui.read_only.get();
     let win = window(ui, &format!("Properties - {title}{}", if read_only { " (read only)" } else { "" }), 640);
@@ -598,7 +607,6 @@ pub fn properties(ui: &Rc<Ui>) {
         if v.iter().all(|x| *x == v[0]) { v[0].clone() } else { MULTIPLE.into() }
     };
     let total: f64 = tracks.iter().map(|t| t.duration).sum();
-    let size: u64 = tracks.iter().filter_map(|t| std::fs::metadata(&t.path).ok()).map(|m| m.len()).sum();
     let rows: Vec<(&str, String)> = vec![
         ("Items", tracks.len().to_string()),
         ("Location", one(&|t| t.path.clone())),
@@ -673,11 +681,19 @@ pub fn properties(ui: &Rc<Ui>) {
             });
             let (ui, w, status) = (ui.clone(), w.clone(), status.clone());
             let mut errors = Vec::new();
+            let (mut fresh_files, mut shown_at) = (HashMap::new(), std::time::Instant::now());
             glib::timeout_add_local(Duration::from_millis(50), move || loop {
-                match rx.try_recv() {
+                let got = rx.try_recv();
+                if shown_at.elapsed() >= SHOW_EVERY || matches!(got, Err(std::sync::mpsc::TryRecvError::Disconnected)) {
+                    ui.apply_reprobe(&std::mem::take(&mut fresh_files));
+                    shown_at = std::time::Instant::now();
+                }
+                match got {
                     // Every row of that file or image, each matched by its track (a disc
                     // edit can also change the linked track in the other area).
-                    Ok((path, Ok(fresh))) => ui.apply_reprobe(&path, &fresh),
+                    Ok((path, Ok(fresh))) => {
+                        fresh_files.insert(path, fresh);
+                    }
                     Ok((path, Err(e))) => errors.push(format!("{path}: {e}")),
                     Err(std::sync::mpsc::TryRecvError::Empty) => return glib::ControlFlow::Continue,
                     Err(std::sync::mpsc::TryRecvError::Disconnected) => {
@@ -704,7 +720,12 @@ pub fn file_ops(ui: &Rc<Ui>, preset: Option<Op>) {
     if tracks.is_empty() {
         return message(ui, "Select the files first.");
     }
-    let items: Rc<Vec<(Track, Fields)>> = Rc::new(tracks.iter().map(|t| (t.clone(), tags::fields(t))).collect());
+    read_first(ui, "Reading tags", move |cancel| each(&tracks, cancel, |t| (t.clone(), tags::fields(t))), move |ui, items| {
+        file_ops_window(ui, preset, Rc::new(items))
+    });
+}
+
+fn file_ops_window(ui: &Rc<Ui>, preset: Option<Op>, items: Rc<Vec<(Track, Fields)>>) {
     let mem = Remember(ui, "fileops");
     let win = window(ui, match preset {
         Some(Op::Move) => "Move files",
@@ -816,13 +837,20 @@ pub fn file_ops(ui: &Rc<Ui>, preset: Option<Op>) {
             let (ui, w, preview) = (ui.clone(), w.clone(), preview.clone());
             let mut log = String::new();
             let mut failed = false;
+            let (mut moved, mut shown_at) = (HashMap::<String, String>::new(), std::time::Instant::now());
             glib::timeout_add_local(Duration::from_millis(50), move || loop {
-                match rx.try_recv() {
+                let got = rx.try_recv();
+                if !moved.is_empty() && (shown_at.elapsed() >= SHOW_EVERY || matches!(got, Err(std::sync::mpsc::TryRecvError::Disconnected))) {
+                    ui.update_tracks(|t| moved.get(&t.path).map(|to| Track { path: to.clone(), ..t.clone() }));
+                    moved.clear();
+                    shown_at = std::time::Instant::now();
+                }
+                match got {
                     Ok((src, Ok((dst, note)))) => {
                         let dst = dst.to_string_lossy().into_owned();
                         if matches!(o, Op::Move | Op::Rename) {
                             let _ = ui.db.borrow().move_path(&src, &dst);
-                            ui.update_tracks(|t| (t.path == src).then(|| Track { path: dst.clone(), ..t.clone() }));
+                            moved.insert(src, dst.clone());
                         }
                         match note {
                             // The file went, but not everything with it: left on screen to read.

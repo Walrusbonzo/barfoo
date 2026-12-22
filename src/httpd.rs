@@ -249,8 +249,8 @@ impl Server {
     /// Like `publish`, but an SACD track sent as native DSD runs on through track `last` of the
     /// same area in one DSF (the renderer pauses between DSD files; one file plays seamlessly).
     pub fn publish_span(&self, track: &Arc<Track>, last: u32) -> Published {
-        let (delivery, dsf_channels) = self.choose(track, last);
-        self.put(track, delivery, dsf_channels)
+        let ((delivery, dsf_channels), source) = self.choose(track, last);
+        self.put(track, delivery, dsf_channels, source)
     }
 
     /// Publish a track in one particular form, for the format test. None when it can't be made.
@@ -260,33 +260,33 @@ impl Server {
             Form::Dsf => as_dsf(track, track.subtrack)?,
             Form::Wav(spec) => (Delivery::Wav(spec), None),
         };
-        Some(self.put(track, delivery, channels))
+        Some(self.put(track, delivery, channels, None))
     }
 
-    /// How a track goes to the renderer: the original file, else native DSD, else WAV.
-    fn choose(&self, track: &Track, last: u32) -> Choice {
+    /// How a track goes to the renderer: the original file, else native DSD, else WAV. Also
+    /// the source's format, when the track was opened to find it.
+    fn choose(&self, track: &Track, last: u32) -> (Choice, Option<PcmFormat>) {
         let profile = crate::profile::load(&self.device.lock().unwrap());
         // A DTS-CD rip looks like ordinary 16-bit stereo PCM; sent as-is it plays as noise.
         let whole = !std::env::var("BARFOO_DLNA_FORCE_WAV").is_ok_and(|v| v == "1");
         let original = |mime: Option<&'static str>| mime.filter(|_| whole && !disguised_dts(track)).map(|m| (Delivery::Original(m), None));
         let Some(p) = profile else {
-            return as_dsf(track, last).or_else(|| original(untested_mime(track))).unwrap_or((Delivery::Wav(UNTESTED_WAV), None));
+            return (as_dsf(track, last).or_else(|| original(untested_mime(track))).unwrap_or((Delivery::Wav(UNTESTED_WAV), None)), None);
         };
         let mime = Format::of(track).filter(|f| p.plays(f)).and_then(|f| f.mime());
-        original(mime)
-            .or_else(|| as_dsf(track, last).filter(|(_, ch)| ch.is_some_and(|(_, out)| p.plays(&Format::dsf(out as u16)))))
-            .unwrap_or_else(|| {
-                let spec = wav_source(track).map_or(UNTESTED_WAV, |(rate, bits, channels)| p.wav(rate, bits, channels));
-                (Delivery::Wav(spec), None)
-            })
+        let whole = original(mime).or_else(|| as_dsf(track, last).filter(|(_, ch)| ch.is_some_and(|(_, out)| p.plays(&Format::dsf(out as u16)))));
+        if let Some(choice) = whole {
+            return (choice, None);
+        }
+        let source = source_format(track).ok();
+        let spec = source.as_ref().map_or(UNTESTED_WAV, |f| p.wav(f.rate, wav_bits(f, UNTESTED_WAV), f.channels));
+        ((Delivery::Wav(spec), None), source)
     }
 
-    fn put(&self, track: &Arc<Track>, delivery: Delivery, dsf_channels: Option<(usize, usize)>) -> Published {
+    /// `source`: the source's format, when it is already known.
+    fn put(&self, track: &Arc<Track>, delivery: Delivery, dsf_channels: Option<(usize, usize)>, source: Option<PcmFormat>) -> Published {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let ext = track.path.rsplit('.').next().unwrap_or("bin").to_ascii_lowercase();
-        let mut items = self.items.lock().unwrap();
-        items.retain(|k, _| *k + KEEP_PUBLISHED > id);
-        items.insert(id, (track.clone(), delivery));
         let (path, mime, how) = match delivery {
             Delivery::Original(mime) => (format!("/t/{id}.{ext}"), mime, "original file"),
             Delivery::Dsd51 => (format!("/t/{id}.dsf"), "audio/dsd", "native DSD, padded to 5.1"),
@@ -295,7 +295,7 @@ impl Server {
             Delivery::Encoded(kind) => (format!("/t/{id}.{}", kind.ext()), kind.mime(), "encoded"),
         };
         let how = match delivery {
-            Delivery::Wav(spec) => match wav_decoder(track, spec).map(|d| d.fmt.clone()) {
+            Delivery::Wav(spec) => match source.map_or_else(|| source_format(track), Ok).map(|f| f.limited(spec.max_rate)) {
                 Ok(f) => {
                     let mix = WavMix::new(&f, spec);
                     let layout = if mix.ids == f.chmap || mix.perm.as_ref().is_some_and(|p| p.len() == f.channels as usize) {
@@ -323,6 +323,11 @@ impl Server {
             _ => how.to_string(),
         };
         let spans = matches!(delivery, Delivery::Dsf { last } if last > track.subtrack);
+        // Only now: opening the track above takes a while on a share, and the renderer's
+        // requests for the track playing wait for this lock.
+        let mut items = self.items.lock().unwrap();
+        items.retain(|k, _| *k + KEEP_PUBLISHED > id);
+        items.insert(id, (track.clone(), delivery));
         Published { path, mime, features: DLNA_FEATURES, how, spans }
     }
 }
@@ -414,8 +419,13 @@ fn wav_bits(fmt: &PcmFormat, spec: WavSpec) -> u8 {
 
 /// (rate, bits, channels) that the WAV of a track is made from.
 pub fn wav_source(track: &Track) -> Result<(u32, u8, u16)> {
-    let d = Decoder::open(&track.path, track.subtrack)?;
-    Ok((d.fmt.rate, wav_bits(&d.fmt, UNTESTED_WAV), d.fmt.channels))
+    let f = source_format(track)?;
+    Ok((f.rate, wav_bits(&f, UNTESTED_WAV), f.channels))
+}
+
+/// What a track decodes to.
+fn source_format(track: &Track) -> Result<PcmFormat> {
+    Ok(Decoder::open(&track.path, track.subtrack)?.fmt.clone())
 }
 
 /// Which source channels go into each channel of the WAV.

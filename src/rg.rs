@@ -93,6 +93,9 @@ fn weight(id: i32) -> f64 {
     }
 }
 
+/// How far a scan moves on between two reports of its progress.
+const TELL_EVERY: f64 = 0.005;
+
 pub fn measure(t: &Track, cancel: &AtomicBool, progress: &dyn Fn(f64)) -> Result<Measure> {
     let mut dec = Decoder::open(&t.path, t.subtrack)?;
     dec.set_range(t.start, t.end)?;
@@ -105,7 +108,7 @@ pub fn measure(t: &Track, cancel: &AtomicBool, progress: &dyn Fn(f64)) -> Result
     let mut steps: Vec<f64> = Vec::new();
     let mut peak = 0.0f64;
     let duration = if t.end > t.start { t.end - t.start } else { t.duration }.max(0.001);
-    let mut done = 0usize;
+    let (mut done, mut told) = (0usize, 0.0);
     while let Some(chunk) = dec.next()? {
         if cancel.load(Ordering::Relaxed) {
             anyhow::bail!("cancelled");
@@ -130,7 +133,11 @@ pub fn measure(t: &Track, cancel: &AtomicBool, progress: &dyn Fn(f64)) -> Result
             }
         }
         done += chunk.data.len() / ch;
-        progress((done as f64 / fmt.rate as f64 / duration).min(1.0));
+        let at = (done as f64 / fmt.rate as f64 / duration).min(1.0);
+        if at - told >= TELL_EVERY {
+            told = at;
+            progress(at);
+        }
     }
     // Each 400 ms block is four 100 ms steps: 75 % overlap.
     let blocks = steps.windows(4).map(|w| w.iter().sum::<f64>() / (4 * step) as f64).collect();

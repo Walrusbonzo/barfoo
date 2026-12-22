@@ -33,6 +33,8 @@ use crate::titlefmt::Fields;
 use crate::track::Track;
 use anyhow::{bail, Context, Result};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
 
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
@@ -92,6 +94,85 @@ pub struct Metabase {
     /// Blu-ray: for each listed playlist, its streams' track-id bases (subtrack less chapter),
     /// grouped with the playlists holding the same songs.
     bd_links: Vec<Vec<u32>>,
+}
+
+/// What the disc itself says about which XML and track ids are its own.
+struct Identity {
+    kind: Kind,
+    store_id: String,
+    /// See `Metabase::areas` and `Metabase::bd_links`.
+    areas: (u32, u32),
+    bd_links: Vec<Vec<u32>>,
+}
+
+/// A disc read before. Reading one is slow (every playlist of a Blu-ray is opened), and
+/// converting, tagging or playing an album asks once or more per track. The XML isn't kept: it
+/// is read each time, as foobar2000 may change it too.
+struct Disc {
+    stamp: (u64, Option<SystemTime>),
+    read: Instant,
+    /// Held while the disc is read, so that several threads asking read it once.
+    identity: Mutex<Option<Arc<Identity>>>,
+    tracks: Mutex<Option<Arc<Vec<Track>>>>,
+}
+
+/// Discs kept, the latest asked for last, and for how long: a share gives no time of change,
+/// and a Blu-ray folder can change without its index.bdmv changing.
+static DISCS: Mutex<Vec<(String, Arc<Disc>)>> = Mutex::new(Vec::new());
+const DISCS_KEPT: usize = 16;
+const DISC_FOR: Duration = Duration::from_secs(600);
+
+impl Disc {
+    fn of(path: &str) -> Result<Arc<Disc>> {
+        let stamp = crate::vfs::stamp(path).with_context(|| format!("can't read {path}"))?;
+        let mut discs = DISCS.lock().unwrap();
+        let known = discs.iter().position(|(p, _)| p == path).map(|i| discs.remove(i).1);
+        let disc = known.filter(|d| d.stamp == stamp && d.read.elapsed() < DISC_FOR).unwrap_or_else(|| {
+            Arc::new(Disc { stamp, read: Instant::now(), identity: Mutex::default(), tracks: Mutex::default() })
+        });
+        discs.push((path.to_string(), disc.clone()));
+        if discs.len() > DISCS_KEPT {
+            discs.remove(0);
+        }
+        Ok(disc)
+    }
+
+    /// What `slot` holds, read first when it holds nothing. A failure isn't kept.
+    fn get<T>(slot: &Mutex<Option<Arc<T>>>, read: impl FnOnce() -> Result<T>) -> Result<Arc<T>> {
+        // A panic while reading leaves the slot empty, so it is as good as before.
+        let mut slot = slot.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(v) = slot.as_ref() {
+            return Ok(v.clone());
+        }
+        let v = Arc::new(read()?);
+        *slot = Some(v.clone());
+        Ok(v)
+    }
+
+    fn identity(path: &str) -> Result<Arc<Identity>> {
+        Self::get(&Self::of(path)?.identity, || identity(path))
+    }
+
+    /// Every track of every version on the disc, as the disc itself describes them.
+    fn tracks(path: &str) -> Result<Arc<Vec<Track>>> {
+        Self::get(&Self::of(path)?.tracks, || crate::isoformat::every(|| crate::decode::probe_disc(path)))
+    }
+}
+
+/// Read what kind of disc `path` is and its identity. Fails when it is none barfoo knows.
+fn identity(path: &str) -> Result<Identity> {
+    let sacd = if crate::bluray::is_folder_disc(path) { None } else { crate::sacd::Image::open(path).ok() };
+    if let Some(mut img) = sacd {
+        let toc = img.master_toc()?;
+        let disc = img.disc()?;
+        let count = |a: &Option<crate::sacd::Area>| a.as_ref().map(|a| a.tracks.len() as u32).unwrap_or(0);
+        return Ok(Identity { kind: Kind::Sacd, store_id: hex_md5(&toc), areas: (count(&disc.stereo), count(&disc.multi)), bd_links: Vec::new() });
+    }
+    if crate::bluray::is_bluray(path) {
+        let (store_id, bd_links) = bluray_identity(path)?;
+        return Ok(Identity { kind: Kind::Bluray, store_id, areas: (0, 0), bd_links });
+    }
+    Ok(Identity { kind: Kind::Dvda, store_id: hex_md5(&crate::dvda::audio_ts_ifo(path)?), areas: (0, 0), bd_links: Vec::new() })
 }
 
 /// A disc: an ISO image, or a Blu-ray folder (added by its BDMV/index.bdmv).
@@ -166,22 +247,13 @@ impl Metabase {
     /// Load (or start) the metabase of an image or file. Fails when an image is not an SACD,
     /// a DVD-Audio or a Blu-ray disc, or when the XML beside it belongs to another disc.
     pub fn open(path: &str) -> Result<Self> {
-        let mut bd_links = Vec::new();
-        let (kind, store_id, areas) = if !is_iso(path) {
+        let (kind, store_id, areas, bd_links) = if is_iso(path) {
+            let id = Disc::identity(path)?;
+            (id.kind, id.store_id.clone(), id.areas, id.bd_links.clone())
+        } else {
             // The file's name as the XML holds it, without the characters `escape` leaves out,
             // so that its store is found again.
-            (Kind::File, file_name(path).chars().filter(|c| xml_char(*c)).collect(), (0, 0))
-        } else if crate::bluray::is_folder_disc(path) || (crate::sacd::Image::open(path).is_err() && crate::bluray::is_bluray(path)) {
-            let (id, links) = bluray_identity(path)?;
-            bd_links = links;
-            (Kind::Bluray, id, (0, 0))
-        } else if let Ok(mut img) = crate::sacd::Image::open(path) {
-            let toc = img.master_toc()?;
-            let disc = img.disc()?;
-            let count = |a: &Option<crate::sacd::Area>| a.as_ref().map(|a| a.tracks.len() as u32).unwrap_or(0);
-            (Kind::Sacd, hex_md5(&toc), (count(&disc.stereo), count(&disc.multi)))
-        } else {
-            (Kind::Dvda, hex_md5(&crate::dvda::audio_ts_ifo(path)?), (0, 0))
+            (Kind::File, file_name(path).chars().filter(|c| xml_char(*c)).collect(), (0, 0), Vec::new())
         };
         let xml = xml_path(path);
         let mut mb = Metabase {
@@ -465,11 +537,16 @@ fn meta_name(field: &str) -> String {
     field.to_uppercase()
 }
 
+/// Every track of every version on a disc, as the disc itself describes them (see `Disc`).
+pub fn disc_tracks(path: &str) -> Result<Vec<Track>> {
+    Ok(Disc::tracks(path)?.to_vec())
+}
+
 /// What the disc itself says about a track (its text, track number and count): where a
 /// track's tags start before anything is edited.
 fn disc_fields(t: &Track) -> Fields {
     let mut f = Fields::new();
-    let Ok(tracks) = crate::isoformat::every(|| crate::decode::probe_disc(&t.path)) else { return f };
+    let Ok(tracks) = Disc::tracks(&t.path) else { return f };
     // Tracks in this track's part of the disc (SACD area, DVD-Audio title, Blu-ray stream).
     let total = tracks.iter().filter(|d| d.subtrack / 100 == t.subtrack / 100).count();
     let Some(d) = tracks.iter().find(|d| d.subtrack == t.subtrack) else { return f };
@@ -483,7 +560,7 @@ fn disc_fields(t: &Track) -> Fields {
             f.insert(k.into(), v.clone());
         }
     }
-    if !d.artist.is_empty() && crate::sacd::Image::open(&t.path).is_ok() {
+    if !d.artist.is_empty() && Disc::identity(&t.path).is_ok_and(|i| i.kind == Kind::Sacd) {
         f.insert("performer".into(), d.artist.clone());
     }
     f.insert("totaltracks".into(), total.to_string());
@@ -591,6 +668,29 @@ pub fn overlay(path: &str, tracks: &mut [Track]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_disc_is_read_once_until_it_changes() {
+        let p = std::env::temp_dir().join(format!("barfoo-disc-{}.iso", std::process::id()));
+        let path = p.to_string_lossy().into_owned();
+        std::fs::write(&p, b"one").unwrap();
+        let reads = std::cell::Cell::new(0);
+        let read = |ok: bool| {
+            Disc::get(&Disc::of(&path).unwrap().tracks, || {
+                reads.set(reads.get() + 1);
+                if ok { Ok(Vec::new()) } else { bail!("not now") }
+            })
+        };
+        assert!(read(false).is_err());
+        assert!(read(true).is_ok(), "a failure isn't kept");
+        assert!(read(true).is_ok());
+        assert_eq!(reads.get(), 2);
+        std::fs::write(&p, b"another").unwrap();
+        assert!(read(true).is_ok());
+        assert_eq!(reads.get(), 3);
+        std::fs::remove_file(&p).unwrap();
+        assert!(Disc::of(&path).is_err());
+    }
 
     #[test]
     fn control_characters_left_out() {

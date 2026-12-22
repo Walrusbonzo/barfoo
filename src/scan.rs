@@ -49,12 +49,12 @@ fn expand_counted(paths: &[PathBuf], found: &AtomicUsize) -> Vec<String> {
         }
     }
     // An album file covered by a cue sheet is added through the sheet, not also whole.
-    let covered: Vec<PathBuf> = files
+    let covered: std::collections::HashSet<PathBuf> = files
         .iter()
         .filter(|f| f.to_ascii_lowercase().ends_with(".cue"))
         .flat_map(|f| crate::cue::referenced_files(f))
         .collect();
-    files.retain(|f| !covered.iter().any(|c| c == Path::new(f)));
+    files.retain(|f| !covered.contains(Path::new(f)));
     files
 }
 

@@ -106,12 +106,19 @@ pub struct Spdif {
 }
 unsafe impl Send for Spdif {}
 
+/// Whether a track goes out untouched.
+pub enum Tried {
+    Yes(Spdif),
+    /// Decode it instead: from this input (and audio stream), when it is already open.
+    No(Option<(ff::format::context::Input, usize)>),
+}
+
 impl Spdif {
     /// Open `path` for passthrough if its codec is one the sink accepts (names as produced by
-    /// `output::passthrough_codecs`: ac3, eac3, dts, dtshd, truehd). None means "decode instead".
-    pub fn try_open(path: &str, sink: &[String]) -> Result<Option<Self>> {
+    /// `output::passthrough_codecs`: ac3, eac3, dts, dtshd, truehd). `No` means "decode instead".
+    pub fn try_open(path: &str, sink: &[String]) -> Result<Tried> {
         if sink.is_empty() {
-            return Ok(None);
+            return Ok(Tried::No(None));
         }
         let (ictx, stream) = open_input(path)?;
         let expected = unsafe {
@@ -119,33 +126,37 @@ impl Spdif {
             ((*p).duration > 0 && (*p).duration_estimation_method != ff::ffi::AVDurationEstimationMethod::AVFMT_DURATION_FROM_BITRATE)
                 .then(|| (*p).duration as f64 / ff::ffi::AV_TIME_BASE as f64)
         };
-        Ok(Self::from_input(ictx, stream, sink)?.map(|mut s| {
-            s.label = crate::errlog::source(path, 0);
-            s.expected = expected;
-            s
-        }))
+        Ok(match Self::from_input(ictx, stream, sink) {
+            Ok(mut s) => {
+                s.label = crate::errlog::source(path, 0);
+                s.expected = expected;
+                Tried::Yes(s)
+            }
+            Err(input) => Tried::No(Some(input)),
+        })
     }
 
     /// A Blu-ray track for passthrough (see `try_open`).
-    pub fn try_open_bluray(path: &str, subtrack: u32, sink: &[String]) -> Result<Option<Self>> {
+    pub fn try_open_bluray(path: &str, subtrack: u32, sink: &[String]) -> Result<Tried> {
         if sink.is_empty() {
-            return Ok(None);
+            return Ok(Tried::No(None));
         }
         let (playlist, si, chapter) = crate::bluray::locate(subtrack);
         let seeker = crate::bluray::Seeker::new(path, playlist)?;
         let pid = seeker.title.audio.get(si).ok_or_else(|| anyhow!("audio stream {si} missing"))?.pid;
         let (from, len) = *seeker.title.songs().get(chapter.wrapping_sub(1)).ok_or_else(|| anyhow!("chapter {chapter} missing"))?;
         let (ictx, stream) = crate::bluray::open_input(path, playlist, pid)?;
-        let Some(mut s) = Self::from_input(ictx, stream, sink)? else { return Ok(None) };
+        let Ok(mut s) = Self::from_input(ictx, stream, sink) else { return Ok(Tried::No(None)) };
         s.label = crate::errlog::source(path, subtrack);
         s.expected = Some(from + len);
         s.start = seeker.title.offset_at(0.0);
         s.bd = Some((Box::new(seeker), from, len));
         s.seek(0.0)?;
-        Ok(Some(s))
+        Ok(Tried::Yes(s))
     }
 
-    fn from_input(ictx: ff::format::context::Input, stream: usize, sink: &[String]) -> Result<Option<Self>> {
+    /// The input comes back, as it was given, when its codec isn't one to pass through.
+    fn from_input(ictx: ff::format::context::Input, stream: usize, sink: &[String]) -> Result<Self, (ff::format::context::Input, usize)> {
         let st = ictx.stream(stream).unwrap();
         let par = st.parameters();
         let (rate, profile) = unsafe { ((*par.as_ptr()).sample_rate as u32, (*par.as_ptr()).profile) };
@@ -158,19 +169,19 @@ impl Spdif {
             "dts" if dts_hd => ("dtshd", if rate % 44100 == 0 { 176400 } else { 192000 }, 8),
             "dts" => ("dts", rate, 2),
             "truehd" => ("truehd", if rate % 44100 == 0 { 176400 } else { 192000 }, 8),
-            _ => return Ok(None),
+            _ => return Err((ictx, stream)),
         };
         if rate == 0 || !sink.iter().any(|c| c == key) {
-            return Ok(None);
+            return Err((ictx, stream));
         }
         // DTS-HD's bursts go at four times the carrier rate (eight channels): 768 kHz, or 705.6
         // for the 44.1 kHz family. The muxer works out the burst period from it, and refuses a
         // rate that gives the stream no valid one.
         let dtshd_rate = dts_hd.then_some(carrier * 4);
-        let Ok(mux) = (unsafe { Mux::new(par.as_ptr(), dtshd_rate) }) else { return Ok(None) };
+        let Ok(mux) = (unsafe { Mux::new(par.as_ptr(), dtshd_rate) }) else { return Err((ictx, stream)) };
         let tb = f64::from(st.time_base());
         let start = if st.start_time() == ff::ffi::AV_NOPTS_VALUE { 0.0 } else { st.start_time() as f64 * tb };
-        Ok(Some(Spdif {
+        Ok(Spdif {
             ictx,
             stream,
             tb,
@@ -186,7 +197,7 @@ impl Spdif {
             ended: false,
             fmt: PcmFormat { rate: carrier, channels, bits: 16, chmap: Vec::new(), spdif: Some(key) },
             codec: key.to_string(),
-        }))
+        })
     }
 
     /// Raw IEC 61937 bytes (little-endian 16-bit words) for the next complete burst(s).

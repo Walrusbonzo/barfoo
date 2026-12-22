@@ -155,21 +155,7 @@ impl Db {
         Ok(())
     }
 
-    /// A file's tags changed: refresh the cached columns of its entries.
-    pub fn update_meta(&self, t: &Track) -> Result<()> {
-        self.conn.execute(
-            "UPDATE tracks SET title=?2, artist=?3, album=?4, track_no=?5, year=?6, disc=?8, album_artist=?9,
-             genre=?10, composer=?11, comment=?12, track_gain=?13, track_peak=?14, album_gain=?15, album_peak=?16,
-             bitrate=?17, size=?18
-             WHERE path=?1 AND subtrack=?7",
-            params![t.path, t.title, t.artist, t.album, t.track_no, t.year, t.subtrack, t.disc, t.album_artist,
-                    t.genre, t.composer, t.comment, t.track_gain, t.track_peak, t.album_gain, t.album_peak,
-                    t.bitrate, t.size as i64],
-        )?;
-        Ok(())
-    }
-
-    /// `update_meta` for many tracks in one transaction.
+    /// Files' tags changed: refresh the cached columns of their entries, in one transaction.
     pub fn update_meta_many(&mut self, tracks: &[Track]) -> Result<()> {
         let tx = self.conn.transaction()?;
         {

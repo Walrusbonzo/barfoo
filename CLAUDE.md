@@ -106,7 +106,8 @@ Any x86-only fast path needs a portable path beside it that stays correct and re
 
 `Out::Phone` plays on the phone whose app chose it (`client` id). The engine plays nothing
 itself: it publishes each track on the httpd server (`Server::publish_phone`) and names it in
-`/api/state` under `stream`; the app's `PhonePlayback` foreground service polls that, plays it
+`/api/state` under `stream`; the app's `PhonePlayback` foreground service polls that (every half
+second, every two with the screen off, and at once after telling the engine something), plays it
 with Android's MediaPlayer and posts `/api/phone/report` (position, paused, ended, error).
 Quality High sends the original file when Android plays it and it is at most 16-bit stereo,
 otherwise FLAC 16-bit stereo at 44.1/48 kHz; Low is LAME V4. Encoding is `convert::stream`
@@ -159,13 +160,18 @@ with `BARFOO_LISTEN=127.0.0.1` (no mDNS, and the API can't be reached from the n
 - libnfs's timeout covers requests, not connecting: `nfs::Conn::reachable` checks port 2049
   answers within 5 s first, or a mount waits for ever when packets are dropped (Android drops
   a background app's, so test engines started by hand with the app in the foreground).
-- Share connections are pooled (`vfs::Pool`, a minute idle at most); a pooled one that fails is
-  retried on a new one. Listing a folder costs a round trip, not a mount.
+- Share connections are pooled (`vfs::Pool`, a minute idle at most); when a pooled one is lost
+  (`vfs::Failure::Lost`) the request is made again on a new one. An answer such as "no such file"
+  (`Refused`) is final and keeps the connection. Listing a folder costs a round trip, not a mount.
 - The app changes the engine's settings file and then calls `POST /api/reload`, so adds and
   playback carry on; it restarts the engine only if that call fails.
 - `EngineService` starts the engine again when it stops by itself (a crash, or Android ending
   it): after 1 s, then 2, 4, 8 and 16 s while it keeps stopping within a minute of starting.
   After five such stops it gives up and logs "engine keeps stopping: giving up".
+- The engine prints `barfoo: busy` and `barfoo: idle` when it starts or stops having something to
+  do (`Headless::busy`: playing, adding, testing formats). `EngineService` reads them and holds
+  its wake and Wi-Fi locks only while busy and for 30 s after. The engine's loop sleeps until
+  something happens: what it must react to goes through `remote::Wake`.
 - Player mode's ⋮ → Settings… holds DLNA devices (`POST /api/dlna/search`, `/api/dlna/forget`:
   the same search and merge as the Linux Settings window, `dlna::merge`), Music sources, ISO
   Track Loading (`GET`/`POST /api/iso`, saved with `isoformat::save` as the window does; with

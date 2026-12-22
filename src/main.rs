@@ -267,7 +267,7 @@ fn main() {
             use std::io::Write;
             let all = ["ac3", "eac3", "dts", "dtshd", "truehd"].map(String::from);
             match spdif::Spdif::try_open(&args[2], &all) {
-                Ok(Some(mut s)) => {
+                Ok(spdif::Tried::Yes(mut s)) => {
                     let mut out = std::io::BufWriter::new(std::fs::File::create(&args[1]).expect("create"));
                     let mut total = 0usize;
                     while let Some(b) = s.next_bytes().expect("read") {
@@ -277,7 +277,7 @@ fn main() {
                     let secs = total as f64 / (2.0 * s.fmt.channels as f64 * s.fmt.rate as f64);
                     println!("{} carrier {} Hz {} ch, {total} bytes = {secs:.2} s", s.codec, s.fmt.rate, s.fmt.channels);
                 }
-                Ok(None) => println!("not a passthrough format"),
+                Ok(spdif::Tried::No(_)) => println!("not a passthrough format"),
                 Err(e) => eprintln!("{e:#}"),
             }
         }

@@ -54,9 +54,28 @@ pub fn open(ui: &Rc<Ui>) {
     bar.append(&entry);
     bar.append(&scope);
     root.append(&bar);
-    let list = gtk::ListBox::new();
-    list.set_selection_mode(gtk::SelectionMode::Single);
-    list.set_activate_on_single_click(false);
+    // Only the rows on screen have a widget, so refilling the list costs little.
+    let lines = gtk::StringList::new(&[]);
+    let picked = gtk::SingleSelection::new(Some(lines.clone()));
+    let rows = gtk::SignalListItemFactory::new();
+    rows.connect_setup(|_, item| {
+        let l = gtk::Label::new(None);
+        l.set_xalign(0.0);
+        l.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        l.set_margin_top(3);
+        l.set_margin_bottom(3);
+        l.set_margin_start(6);
+        if let Some(item) = item.downcast_ref::<gtk::ListItem>() {
+            item.set_child(Some(&l));
+        }
+    });
+    rows.connect_bind(|_, item| {
+        let Some(item) = item.downcast_ref::<gtk::ListItem>() else { return };
+        if let (Some(l), Some(s)) = (item.child().and_downcast::<gtk::Label>(), item.item().and_downcast::<gtk::StringObject>()) {
+            l.set_text(&s.string());
+        }
+    });
+    let list = gtk::ListView::new(Some(picked.clone()), Some(rows));
     root.append(&gtk::ScrolledWindow::builder().child(&list).vexpand(true).min_content_height(120).build());
     let status = gtk::Label::new(Some("Type to search."));
     status.set_xalign(0.0);
@@ -78,12 +97,10 @@ pub fn open(ui: &Rc<Ui>) {
 
     let hits: Rc<RefCell<Vec<Hit>>> = Rc::default();
     let refresh = {
-        let (ui, entry, scope, list, status, hits, buttons) =
-            (ui.clone(), entry.clone(), scope.clone(), list.clone(), status.clone(), hits.clone(), [select.clone(), send.clone(), play.clone()]);
+        let (ui, entry, scope, list, lines, status, hits, buttons) =
+            (ui.clone(), entry.clone(), scope.clone(), list.clone(), lines.clone(), status.clone(), hits.clone(), [select.clone(), send.clone(), play.clone()]);
         Rc::new(move || {
-            while let Some(row) = list.row_at_index(0) {
-                list.remove(&row);
-            }
+            let mut shown: Vec<String> = Vec::new();
             let query = entry.text().trim().to_string();
             let mut found = Vec::new();
             if !query.is_empty() {
@@ -110,13 +127,7 @@ pub fn open(ui: &Rc<Ui>) {
                                 if scope.selected() == 1 {
                                     line.push_str(&format!("  ·  [{}]", names[ti]));
                                 }
-                                let l = gtk::Label::new(Some(&line));
-                                l.set_xalign(0.0);
-                                l.set_ellipsize(gtk::pango::EllipsizeMode::End);
-                                l.set_margin_top(3);
-                                l.set_margin_bottom(3);
-                                l.set_margin_start(6);
-                                list.append(&l);
+                                shown.push(line);
                             }
                             found.push(Hit { playlist: tab.id, row, track: t });
                         }
@@ -133,10 +144,11 @@ pub fn open(ui: &Rc<Ui>) {
             for b in &buttons {
                 b.set_sensitive(!found.is_empty());
             }
-            if let Some(first) = list.row_at_index(0) {
-                list.select_row(Some(&first));
-            }
             *hits.borrow_mut() = found;
+            lines.splice(0, lines.n_items(), &shown.iter().map(String::as_str).collect::<Vec<_>>());
+            if !shown.is_empty() {
+                list.scroll_to(0, gtk::ListScrollFlags::SELECT, None);
+            }
         })
     };
     {
@@ -163,31 +175,32 @@ pub fn open(ui: &Rc<Ui>) {
     };
     {
         let p = play_hit.clone();
-        list.connect_row_activated(move |_, row| p(row.index() as usize));
+        list.connect_activate(move |_, row| p(row as usize));
     }
     {
-        let (p, list) = (play_hit.clone(), list.clone());
+        let (p, picked) = (play_hit.clone(), picked.clone());
         // Enter in the search box plays the highlighted result.
         entry.connect_activate(move |_| {
-            if let Some(row) = list.selected_row() {
-                p(row.index() as usize);
+            if picked.selected_item().is_some() {
+                p(picked.selected() as usize);
             }
         });
     }
     {
-        let (p, list) = (play_hit, list.clone());
+        let (p, picked) = (play_hit, picked.clone());
         play.connect_clicked(move |_| {
-            if let Some(row) = list.selected_row() {
-                p(row.index() as usize);
+            if picked.selected_item().is_some() {
+                p(picked.selected() as usize);
             }
         });
     }
     {
         // Every match in the playlist of the highlighted (or first) result.
-        let (ui, hits, list) = (ui.clone(), hits.clone(), list.clone());
+        let (ui, hits) = (ui.clone(), hits.clone());
         select.connect_clicked(move |_| {
             let hits = hits.borrow();
-            let at = list.selected_row().map(|r| r.index() as usize).unwrap_or(0);
+            // Past the end when no row is highlighted.
+            let at = picked.selected() as usize;
             let Some(playlist) = hits.get(at).or(hits.first()).map(|h| h.playlist) else { return };
             let rows = rows_now(&ui, playlist, hits.iter().filter(|h| h.playlist == playlist));
             ui.reveal(playlist, &rows);

@@ -11,6 +11,7 @@
 //! Each open file and each folder listing has its own connection, as for SMB: libnfs contexts
 //! aren't shared between threads, and adding files reads many at once.
 
+use crate::vfs::Failure;
 use anyhow::{anyhow, bail, Result};
 use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
@@ -195,23 +196,17 @@ impl File {
         let (server, export, inner) = split(path)?;
         let key = format!("//{server}{export}");
         let p = CString::new(inner)?;
-        let try_open = |conn: Conn| -> Result<Self, (Conn, String)> {
+        POOL.with_owned(&key, || Conn::open(&server, &export), |conn| {
             let mut fh = std::ptr::null_mut();
-            if unsafe { nfs_open(conn.0, p.as_ptr(), libc::O_RDONLY, &mut fh) } != 0 || fh.is_null() {
-                let e = conn.error();
+            let r = unsafe { nfs_open(conn.0, p.as_ptr(), libc::O_RDONLY, &mut fh) };
+            if r != 0 || fh.is_null() {
+                let e = Failure::new(-r, anyhow!("open {path}: {}", conn.error()));
                 return Err((conn, e));
             }
             let mut st = Stat::default();
             let size = if unsafe { nfs_fstat64(conn.0, fh, &mut st) } == 0 { st.size } else { 0 };
             Ok(File { conn: Some(conn), key: key.clone(), fh, size, broken: false })
-        };
-        // A pooled connection the server has dropped fails here: then a new one.
-        if let Some(conn) = POOL.take(&key) {
-            if let Ok(f) = try_open(conn) {
-                return Ok(f);
-            }
-        }
-        try_open(Conn::open(&server, &export)?).map_err(|(_, e)| anyhow!("open {path}: {e}"))
+        })
     }
 
     fn conn(&self) -> *mut Context {
@@ -258,10 +253,11 @@ pub fn list(path: &str) -> Result<Vec<(String, bool)>> {
     POOL.with(&format!("//{server}{export}"), || Conn::open(&server, &export), |conn| list_on(conn, &p, path))
 }
 
-fn list_on(conn: &Conn, p: &CStr, path: &str) -> Result<Vec<(String, bool)>> {
+fn list_on(conn: &Conn, p: &CStr, path: &str) -> Result<Vec<(String, bool)>, Failure> {
     let mut dir = std::ptr::null_mut();
-    if unsafe { nfs_opendir(conn.0, p.as_ptr(), &mut dir) } != 0 || dir.is_null() {
-        bail!("list {path}: {}", conn.error());
+    let r = unsafe { nfs_opendir(conn.0, p.as_ptr(), &mut dir) };
+    if r != 0 || dir.is_null() {
+        return Err(Failure::new(-r, anyhow!("list {path}: {}", conn.error())));
     }
     let mut out = Vec::new();
     loop {
@@ -286,8 +282,9 @@ pub fn stat(path: &str) -> Option<(bool, u64)> {
     let p = CString::new(inner).ok()?;
     POOL.with(&format!("//{server}{export}"), || Conn::open(&server, &export), |conn| {
         let mut st = Stat::default();
-        if unsafe { nfs_stat64(conn.0, p.as_ptr(), &mut st) } != 0 {
-            bail!("{}", conn.error());
+        let r = unsafe { nfs_stat64(conn.0, p.as_ptr(), &mut st) };
+        if r != 0 {
+            return Err(Failure::new(-r, anyhow!("{}", conn.error())));
         }
         Ok((st.mode & S_IFMT == S_IFDIR, st.size))
     })

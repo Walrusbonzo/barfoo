@@ -69,6 +69,70 @@ fn confirm(ui: &Ui, text: &str, detail: &str, yes: &str, then: impl FnOnce() + '
     });
 }
 
+/// How often what a job has done to files is shown in the playlists: each time is a pass over
+/// every one of them.
+pub(super) const SHOW_EVERY: Duration = Duration::from_secs(1);
+
+/// Do slow reading (`read`, on a thread of its own) before a window opens, then `then` with
+/// what it gave. The files may be many, or on a sleeping network disk: when it takes a moment, a
+/// small window says so and offers to give up. Asked again meanwhile, nothing happens.
+pub(super) fn read_first<T: Send + 'static>(ui: &Rc<Ui>, what: &str, read: impl FnOnce(&AtomicBool) -> T + Send + 'static, then: impl FnOnce(&Rc<Ui>, T) + 'static) {
+    if ui.reading.replace(true) {
+        return;
+    }
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (tx, rx) = channel();
+    let c = cancel.clone();
+    std::thread::spawn(move || {
+        let _ = tx.send(read(&c));
+    });
+    let (ui, what) = (ui.clone(), what.to_string());
+    let started = std::time::Instant::now();
+    let mut waiting: Option<gtk::Window> = None;
+    let mut then = Some(then);
+    glib::timeout_add_local(Duration::from_millis(10), move || {
+        let got = match rx.try_recv() {
+            Err(TryRecvError::Empty) if !cancel.load(Ordering::Relaxed) => {
+                if waiting.is_none() && started.elapsed() > Duration::from_millis(300) {
+                    let win = window(&ui, &what, 320, 0);
+                    let root = padded(10);
+                    let (bbox, b) = button_row(&["Cancel"]);
+                    b[0].remove_css_class("suggested-action");
+                    root.append(&label(&format!("{what}…")));
+                    root.append(&bbox);
+                    win.set_child(Some(&root));
+                    let w = win.clone();
+                    b[0].connect_clicked(move |_| w.close());
+                    let c = cancel.clone();
+                    win.connect_close_request(move |_| {
+                        c.store(true, Ordering::Relaxed);
+                        glib::Propagation::Proceed
+                    });
+                    win.present();
+                    waiting = Some(win);
+                }
+                return glib::ControlFlow::Continue;
+            }
+            // Given up, or the reading failed badly.
+            Err(_) => None,
+            Ok(v) => Some(v).filter(|_| !cancel.load(Ordering::Relaxed)),
+        };
+        ui.reading.set(false);
+        if let Some(w) = waiting.take() {
+            w.close();
+        }
+        if let (Some(v), Some(then)) = (got, then.take()) {
+            then(&ui, v);
+        }
+        glib::ControlFlow::Break
+    });
+}
+
+/// `f` of each item, stopping early (with what there is) once `cancel` is set.
+pub(super) fn each<T, R>(items: &[T], cancel: &AtomicBool, f: impl FnMut(&T) -> R) -> Vec<R> {
+    items.iter().take_while(|_| !cancel.load(Ordering::Relaxed)).map(f).collect()
+}
+
 fn selected(ui: &Ui) -> Vec<Track> {
     ui.selected().iter().map(|t| (**t).clone()).collect()
 }
@@ -150,6 +214,7 @@ fn batch_noted(ui: &Rc<Ui>, title: &str, tracks: Vec<Track>, work: impl Fn(usize
     let (mut errors, mut changed, mut done) = (0, 0, 0);
     let mut unchanged: Vec<String> = Vec::new();
     let mut last_folder = String::new();
+    let (mut fresh_files, mut shown_at) = (HashMap::new(), std::time::Instant::now());
     let show = {
         let (scroll, win) = (scroll.clone(), win.clone());
         move || {
@@ -160,7 +225,12 @@ fn batch_noted(ui: &Rc<Ui>, title: &str, tracks: Vec<Track>, work: impl Fn(usize
         }
     };
     glib::timeout_add_local(Duration::from_millis(50), move || loop {
-        match rx.try_recv() {
+        let got = rx.try_recv();
+        if shown_at.elapsed() >= SHOW_EVERY || matches!(got, Err(TryRecvError::Disconnected)) {
+            ui.apply_reprobe(&std::mem::take(&mut fresh_files));
+            shown_at = std::time::Instant::now();
+        }
+        match got {
             Ok((i, r)) => {
                 done += 1;
                 let (folder, name) = changes::place(&tracks[i]);
@@ -177,7 +247,7 @@ fn batch_noted(ui: &Rc<Ui>, title: &str, tracks: Vec<Track>, work: impl Fn(usize
                 };
                 match r {
                     Ok((lines, art, fresh)) => {
-                        ui.apply_reprobe(&tracks[i].path, &fresh);
+                        fresh_files.insert(tracks[i].path.clone(), fresh);
                         if let Some(dir) = art {
                             ui.art_refresh(&dir);
                         }
@@ -452,7 +522,12 @@ pub fn replaygain(ui: &Rc<Ui>, mode: Mode) {
                 rg::Progress::Finished => {
                     win.close();
                     if !cancel.load(Ordering::Relaxed) {
-                        show_results(&ui, mode, &tracks, &results);
+                        let (tracks, results) = (tracks.clone(), std::mem::take(&mut results));
+                        // The albums go by the tracks' tags.
+                        let list = tracks.clone();
+                        read_first(&ui, "Reading tags", move |cancel| each(&list, cancel, tags::fields), move |ui, fields| {
+                            show_results(ui, mode, &tracks, &fields, &results)
+                        });
                     }
                     return glib::ControlFlow::Break;
                 }
@@ -466,13 +541,13 @@ pub fn replaygain(ui: &Rc<Ui>, mode: Mode) {
     });
 }
 
-fn show_results(ui: &Rc<Ui>, mode: Mode, tracks: &[Track], results: &[Option<Result<rg::Measure, String>>]) {
+fn show_results(ui: &Rc<Ui>, mode: Mode, tracks: &[Track], fields: &[Fields], results: &[Option<Result<rg::Measure, String>>]) {
     // Album groups by the chosen rule; album gain gates all of an album's blocks together.
     let measures: Vec<Option<&rg::Measure>> = results.iter().map(|r| r.as_ref().and_then(|r| r.as_ref().ok())).collect();
     let keys: Vec<Option<String>> = tracks
         .iter()
         .enumerate()
-        .map(|(i, t)| measures.get(i).copied().flatten().and_then(|_| rg::album_key(mode, t, &tags::fields(t))))
+        .map(|(i, t)| measures.get(i).copied().flatten().and_then(|_| rg::album_key(mode, t, &fields[i])))
         .collect();
     let album_of = rg::albums(&keys, &measures);
 
@@ -586,16 +661,30 @@ pub fn auto_track_number(ui: &Rc<Ui>) {
 /// A dialog with a preview of the values a pattern produces, then writes them.
 fn pattern_dialog(
     ui: &Rc<Ui>,
-    title: &str,
-    first: (&str, &str),
-    second: (&str, &str),
+    title: &'static str,
+    first: (&'static str, &'static str),
+    second: (&'static str, &'static str),
     compute: Rc<dyn Fn(&str, &str, &Track, &Fields) -> Option<Fields>>,
 ) {
     let list = taggable(ui);
     if list.is_empty() {
         return message(ui, "None of the selected files can be tagged.");
     }
-    let fields: Rc<Vec<Fields>> = Rc::new(list.iter().map(tags::fields).collect());
+    let of = list.clone();
+    read_first(ui, "Reading tags", move |cancel| each(&of, cancel, tags::fields), move |ui, fields| {
+        pattern_window(ui, title, first, second, compute, list, Rc::new(fields))
+    });
+}
+
+fn pattern_window(
+    ui: &Rc<Ui>,
+    title: &'static str,
+    first: (&str, &str),
+    second: (&str, &str),
+    compute: Rc<dyn Fn(&str, &str, &Track, &Fields) -> Option<Fields>>,
+    list: Vec<Track>,
+    fields: Rc<Vec<Fields>>,
+) {
     let win = window(ui, title, 760, 480);
     let root = padded(8);
     let grid = gtk::Grid::builder().row_spacing(8).column_spacing(12).build();
@@ -642,7 +731,7 @@ fn pattern_dialog(
         b[0].connect_clicked(move |_| w.close());
     }
     {
-        let (ui, w, title) = (ui.clone(), win.clone(), title.to_string());
+        let (ui, w) = (ui.clone(), win.clone());
         b[1].connect_clicked(move |_| {
             let mut todo = Vec::new();
             let mut changes = Vec::new();
@@ -653,7 +742,7 @@ fn pattern_dialog(
                 }
             }
             w.close();
-            batch(&ui, &title, todo, move |i, t| {
+            batch(&ui, title, todo, move |i, t| {
                 let cur = tags::read_t(t)?;
                 tags::write_t(t, &cur, &changes[i])
             });
@@ -763,7 +852,12 @@ pub fn rebuild_mp3(ui: &Rc<Ui>) {
 }
 
 pub fn remove_pictures(ui: &Rc<Ui>) {
-    let list: Vec<Track> = writable(ui).into_iter().filter(|t| tags::has_picture(&t.path)).collect();
+    let list = writable(ui);
+    let read = move |cancel: &AtomicBool| list.into_iter().filter(|t| !cancel.load(Ordering::Relaxed) && tags::has_picture(&t.path)).collect();
+    read_first(ui, "Looking for pictures", read, confirm_remove_pictures);
+}
+
+fn confirm_remove_pictures(ui: &Rc<Ui>, list: Vec<Track>) {
     if list.is_empty() {
         return message(ui, "None of the selected files has an embedded picture.");
     }

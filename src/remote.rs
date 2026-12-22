@@ -15,7 +15,7 @@ use serde_json::{json, Value};
 use std::io::{BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -185,7 +185,9 @@ fn serve(conn: TcpStream, tx: &Sender<Request>) {
     let reply = |code: &str, out: Value| {
         let out = out.to_string();
         let mut w = &conn;
-        let _ = write!(w, "HTTP/1.1 {code}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{out}", out.len());
+        // In one write: `write!` straight to the socket sends a packet for each piece.
+        let all = format!("HTTP/1.1 {code}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{out}", out.len());
+        let _ = w.write_all(all.as_bytes());
     };
     // A line longer than httpd's MAX_LINE, or more than MAX_HEADERS header lines.
     let too_large = || reply("431 Request Header Fields Too Large", json!({ "error": "request head too large" }));
@@ -498,43 +500,81 @@ struct Headless {
     rev: u64,
     error: String,
     phone: Option<PhoneStream>,
-    scan_tx: Sender<(i64, Vec<Track>)>,
+    /// Folders and files being added.
+    adding: usize,
+    wake: Sender<Wake>,
 }
+
+/// What the loop of `run_headless` waits for.
+enum Wake {
+    Call(Request),
+    /// The API stopped listening.
+    NoCalls,
+    Player(Event),
+    Scanned(i64, Vec<Track>),
+    /// An add is over.
+    Added,
+}
+
+/// Pass everything from `rx` on to the loop, then `last` once its sender has gone.
+fn pass_on<T: Send + 'static>(rx: Receiver<T>, wake: &Sender<Wake>, each: fn(T) -> Wake, last: Option<Wake>) {
+    let wake = wake.clone();
+    std::thread::spawn(move || {
+        for v in rx {
+            if wake.send(each(v)).is_err() {
+                return;
+            }
+        }
+        if let Some(last) = last {
+            let _ = wake.send(last);
+        }
+    });
+}
+
+/// How often the loop looks at what doesn't wake it (the format test).
+const LOOK: Duration = Duration::from_secs(5);
 
 pub fn run_headless() -> anyhow::Result<()> {
     let db = Db::open()?;
     if db.playlists()?.is_empty() {
         db.create_playlist("Default")?;
     }
-    let (scan_tx, scan_rx) = channel();
+    let (wake, woken) = channel();
     // Without a window the amp is the usual target; BARFOO_OUTPUT picks another.
     let output = Out::from_env().unwrap_or(Out::Dlna);
-    let player = Player::new(crate::config::device(), crate::config::BUFFER_MS);
+    let mut player = Player::new(crate::config::device(), crate::config::BUFFER_MS);
+    pass_on(std::mem::replace(&mut player.events, channel().1), &wake, Wake::Player, None);
     player.send(Cmd::Output(output));
     let mut h = Headless {
         db, player, loaded: 0, now: None, index: None, position: 0.0, paused: false, info: String::new(), output, device: crate::config::dlna_device(), volume: None,
-        shuffle: false, rev: 1, error: String::new(), phone: None, scan_tx,
+        shuffle: false, rev: 1, error: String::new(), phone: None, adding: 0, wake: wake.clone(),
     };
-    let calls = start();
+    pass_on(start(), &wake, Wake::Call, Some(Wake::NoCalls));
     println!("barfoo: remote control on port {} as \"{}\"", crate::config::REMOTE_PORT, host_name());
+    let mut told = None;
     loop {
-        match calls.recv_timeout(Duration::from_millis(20)) {
-            Ok(req) => {
+        // The Android app holds the device awake only while there is something to do, by this
+        // line in the engine's output.
+        let busy = h.busy();
+        if cfg!(target_os = "android") && told.replace(busy) != Some(busy) {
+            println!("barfoo: {}", if busy { "busy" } else { "idle" });
+        }
+        match woken.recv_timeout(LOOK) {
+            Ok(Wake::Call(req)) => {
                 let _ = req.reply.send(h.handle(req.call));
             }
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => anyhow::bail!("remote control could not start"),
-        }
-        while let Ok((playlist, mut tracks)) = scan_rx.try_recv() {
-            if h.db.add_tracks(playlist, &mut tracks).is_ok() {
-                if h.loaded == playlist {
-                    h.player.queue.lock().unwrap().extend(tracks.into_iter().map(Arc::new));
+            Ok(Wake::Scanned(playlist, mut tracks)) => {
+                if h.db.add_tracks(playlist, &mut tracks).is_ok() {
+                    if h.loaded == playlist {
+                        h.player.queue.lock().unwrap().extend(tracks.into_iter().map(Arc::new));
+                    }
+                    h.rev += 1;
                 }
-                h.rev += 1;
             }
-        }
-        while let Ok(ev) = h.player.events.try_recv() {
-            match ev {
+            Ok(Wake::Added) => h.adding -= 1,
+            Ok(Wake::NoCalls) => anyhow::bail!("remote control could not start"),
+            Err(_) => {}
+            Ok(Wake::Player(ev)) => match ev {
                 Event::TrackStarted(idx, info) => {
                     h.now = h.player.queue.lock().unwrap().get(idx).cloned();
                     (h.index, h.info, h.position, h.paused) = (Some(idx), info, 0.0, false);
@@ -550,12 +590,18 @@ pub fn run_headless() -> anyhow::Result<()> {
                     eprintln!("barfoo: {e}");
                     h.error = e;
                 }
-            }
+            },
         }
     }
 }
 
 impl Headless {
+    /// Is there anything to do without being asked: playing (paused on a renderer too, which
+    /// can carry on by itself from its own remote), adding, or testing formats?
+    fn busy(&self) -> bool {
+        (self.now.is_some() && (!self.paused || self.output == Out::Dlna)) || self.adding > 0 || formattest::running()
+    }
+
     fn devices(&self) -> Vec<(String, String)> {
         let listed = crate::config::settings().dlna_devices;
         // One asked for by name without a search.
@@ -623,7 +669,10 @@ impl Headless {
                 }
             }
             Call::Add(id, paths) => {
-                crate::scan::spawn(paths, id, self.scan_tx.clone());
+                let (tx, rx) = channel();
+                crate::scan::spawn(paths, id, tx);
+                self.adding += 1;
+                pass_on(rx, &self.wake, |(id, tracks)| Wake::Scanned(id, tracks), Some(Wake::Added));
                 return ok;
             }
             Call::Remove(id, ids) => {

@@ -113,13 +113,19 @@ object Engine {
     }
 }
 
-/** Keeps the engine running, with the screen off too, while Player mode is in use. */
+/**
+ * Keeps the engine running, with the screen off too, while Player mode is in use. The device is
+ * kept awake only while the engine has something to do (playing, adding, testing formats),
+ * which it says in its output.
+ */
 class EngineService : Service() {
     companion object {
         private const val CHANNEL = "engine"
         private const val NOTE = 2
         const val ACTION_RESTART = "org.barfoo.remote.RESTART"
         private const val ACTION_QUIT = "org.barfoo.remote.QUIT"
+        /** How long the device stays awake once the engine has nothing to do. */
+        private const val LINGER = 30_000L
 
         @Volatile var running = false
             private set
@@ -132,6 +138,10 @@ class EngineService : Service() {
     private var multicast: WifiManager.MulticastLock? = null
     private val main = Handler(Looper.getMainLooper())
     private val relaunch = Runnable { launch() }
+    private val letSleep = Runnable {
+        wake?.takeIf { it.isHeld }?.release()
+        wifi?.takeIf { it.isHeld }?.release()
+    }
     /** When the engine last started, and how many times in a row it has stopped within a minute of starting. */
     private var started = 0L
     private var quick = 0
@@ -144,10 +154,10 @@ class EngineService : Service() {
         getSystemService(NotificationManager::class.java)
             .createNotificationChannel(NotificationChannel(CHANNEL, "Player", NotificationManager.IMPORTANCE_LOW))
         // Shares are read over Wi-Fi while the screen is off.
-        wake = getSystemService(PowerManager::class.java).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "barfoo:engine").apply { acquire() }
+        wake = getSystemService(PowerManager::class.java).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "barfoo:engine").apply { setReferenceCounted(false) }
         @Suppress("DEPRECATION")
         wifi = (applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager)
-            .createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "barfoo:engine").apply { acquire() }
+            .createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "barfoo:engine").apply { setReferenceCounted(false) }
         multicast = (applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager)
             .createMulticastLock("barfoo:dlna").apply { setReferenceCounted(false); acquire() }
     }
@@ -165,14 +175,28 @@ class EngineService : Service() {
     override fun onDestroy() {
         running = false
         kill()
+        main.removeCallbacks(letSleep)
         wake?.takeIf { it.isHeld }?.release()
         wifi?.takeIf { it.isHeld }?.release()
         multicast?.takeIf { it.isHeld }?.release()
         super.onDestroy()
     }
 
+    /** Keep the device awake while the engine is [busy], and for a while after. */
+    private fun stayAwake(busy: Boolean) {
+        main.removeCallbacks(letSleep)
+        if (busy) {
+            wake?.acquire()
+            wifi?.acquire()
+        } else {
+            main.postDelayed(letSleep, LINGER)
+        }
+    }
+
     private fun launch() {
         main.removeCallbacks(relaunch)
+        // Until the engine has started and says otherwise.
+        stayAwake(true)
         val lib = applicationInfo.nativeLibraryDir
         val home = Engine.home(this)
         val pb = ProcessBuilder("$lib/libbarfoo.so", "daemon").directory(home).redirectErrorStream(true)
@@ -195,7 +219,15 @@ class EngineService : Service() {
         started = SystemClock.elapsedRealtime()
         // The engine's messages go to the system log (adb logcat -s barfoo).
         Thread {
-            runCatching { p.inputStream.bufferedReader().forEachLine { Log.i("barfoo", it) } }
+            runCatching {
+                p.inputStream.bufferedReader().forEachLine { line ->
+                    when (line) {
+                        "barfoo: busy" -> main.post { if (process === p) stayAwake(true) }
+                        "barfoo: idle" -> main.post { if (process === p) stayAwake(false) }
+                        else -> Log.i("barfoo", line)
+                    }
+                }
+            }
         }.apply { isDaemon = true }.start()
         // An engine that stops by itself (a crash, or Android ending it) is started again. One
         // this service stops is no longer [process] when this runs, so it stays stopped.

@@ -24,9 +24,11 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.UUID
 
 /**
@@ -34,9 +36,10 @@ import java.util.UUID
  * the screen off or the app in the background: it holds a CPU wake lock (through the
  * MediaPlayer) and a Wi-Fi lock while it plays.
  *
- * barfoo decides what plays. The service reads the player's state every half second, loads
- * each new stream it names for this app, follows pause, and reports its position and the end
- * of each track, which is when barfoo moves on to the next one.
+ * barfoo decides what plays. The service reads the player's state every half second (every two
+ * with the screen off, and at once after telling it something), loads each new stream it names
+ * for this app, follows pause, and reports its position and the end of each track, which is
+ * when barfoo moves on to the next one.
  */
 class PhonePlayback : Service() {
     companion object {
@@ -45,6 +48,10 @@ class PhonePlayback : Service() {
         private const val ACTION_TOGGLE = "org.barfoo.remote.TOGGLE"
         private const val ACTION_NEXT = "org.barfoo.remote.NEXT"
         private const val ACTION_STOP = "org.barfoo.remote.STOP"
+
+        /** Milliseconds between looks at the player's state, by whether the screen is on. */
+        private const val LOOK_ON = 500L
+        private const val LOOK_OFF = 2000L
 
         /** Whether the service is running, for the screen to know. */
         @Volatile var running = false
@@ -70,6 +77,8 @@ class PhonePlayback : Service() {
     private var player: Player? = null
     private var api: Api? = null
     private var loop: Job? = null
+    /** Has [follow] look again without waiting. */
+    private val look = Channel<Unit>(Channel.CONFLATED)
     private lateinit var me: String
 
     private var mp: MediaPlayer? = null
@@ -137,7 +146,10 @@ class PhonePlayback : Service() {
     /** Ask barfoo to do something (pause, next...), off the main thread. */
     private fun send(block: (Api) -> Unit) {
         val a = api ?: return
-        scope.launch { runCatching { withContext(Dispatchers.IO) { block(a) } } }
+        scope.launch {
+            runCatching { withContext(Dispatchers.IO) { block(a) } }
+            look.trySend(Unit)
+        }
     }
 
     private suspend fun follow() {
@@ -168,7 +180,8 @@ class PhonePlayback : Service() {
                 keepUp(s)
                 report(a)
             }
-            delay(500)
+            val on = getSystemService(PowerManager::class.java).isInteractive
+            withTimeoutOrNull(if (on) LOOK_ON else LOOK_OFF) { look.receive() }
         }
     }
 

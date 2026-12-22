@@ -65,6 +65,8 @@ struct Ui {
     notebook: gtk::Notebook,
     status: gtk::Label,
     progress: gtk::Label,
+    /// Files are being read for a window about to open (`actions::read_first`).
+    reading: Cell<bool>,
     /// Decode problems: a warning in the status bar while there are new ones.
     problems: problems::Indicator,
     /// What the playlist refresh says in the progress label (adds report beside it).
@@ -902,27 +904,26 @@ impl Ui {
         self.changed();
     }
 
-    /// Fresh information read back from a file after it was changed.
-    fn apply_reprobe(&self, path: &str, fresh: &[Track]) {
-        // Saved playlists too, each row by its track (disc images have one per track).
-        for new in fresh {
-            let _ = self.db.borrow().update_meta(new);
+    /// Fresh information read back from files after they were changed, by path.
+    fn apply_reprobe(&self, fresh: &std::collections::HashMap<String, Vec<Track>>) {
+        if fresh.is_empty() {
+            return;
         }
+        // Saved playlists too, each row by its track (disc images have one per track).
+        let mut save: Vec<Track> = fresh.values().flatten().cloned().collect();
         // Cue-sheet tracks of a file tagged in barfoo.xml (the file read alone is one
-        // whole-file track): their rows with the XML on top.
-        let mb = if crate::metabase::sidecar(path) { crate::metabase::load(path) } else { None };
-        let cue_saved = std::cell::RefCell::new(std::collections::HashSet::new());
+        // whole-file track): their rows with the XML on top, read once per file.
+        let cue = RefCell::new((std::collections::HashMap::new(), std::collections::HashMap::new()));
         self.update_tracks(|t| {
-            if t.path != path {
-                return None;
-            }
-            let Some(new) = fresh.iter().find(|n| n.subtrack == t.subtrack) else {
-                let mb = mb.as_ref().filter(|_| t.subtrack > 0)?;
+            let Some(new) = fresh.get(&t.path)?.iter().find(|n| n.subtrack == t.subtrack) else {
+                if t.subtrack == 0 || !crate::metabase::sidecar(&t.path) {
+                    return None;
+                }
+                let (xml, saved) = &mut *cue.borrow_mut();
+                let mb = xml.entry(t.path.clone()).or_insert_with(|| crate::metabase::load(&t.path)).as_ref()?;
                 let mut n = t.clone();
                 mb.apply(&mut n);
-                if cue_saved.borrow_mut().insert(n.subtrack) {
-                    let _ = self.db.borrow().update_meta(&n);
-                }
+                saved.entry((n.path.clone(), n.subtrack)).or_insert_with(|| n.clone());
                 return Some(n);
             };
             Some(Track {
@@ -945,6 +946,8 @@ impl Ui {
                 ..t.clone()
             })
         });
+        save.extend(cue.into_inner().1.into_values());
+        let _ = self.db.borrow_mut().update_meta_many(&save);
     }
 
     /// Enable or disable the commands that change existing files, by the playlist mode (so
@@ -1952,6 +1955,7 @@ fn build(app: &gtk::Application) {
         progress,
         problems,
         refresh_text: RefCell::new(String::new()),
+        reading: Cell::new(false),
         scans: RefCell::new(Vec::new()),
         seek: seek.clone(),
         tabs: RefCell::new(Vec::new()),
