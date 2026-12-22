@@ -363,6 +363,7 @@ fn use_v3(portable: bool) -> bool {
             && std::is_x86_feature_detected!("bmi1")
             && std::is_x86_feature_detected!("bmi2")
             && std::is_x86_feature_detected!("lzcnt")
+            && std::is_x86_feature_detected!("movbe")
         {
             return true;
         }
@@ -393,9 +394,9 @@ pub(super) fn read_subframes(
     #[cfg(target_arch = "x86_64")]
     {
         if use_v3(portable) {
-            // SAFETY: `read_subframes_v3` is ordinary safe code compiled with the AVX2, BMI1,
-            // BMI2 and LZCNT instruction sets enabled, and `use_v3` has just checked that this
-            // processor has all four.
+            // SAFETY: `read_subframes_v3` is ordinary code compiled with the AVX2, BMI1, BMI2,
+            // LZCNT and MOVBE instruction sets enabled, and `use_v3` has just checked that
+            // this processor has all five.
             return unsafe { read_subframes_v3(data, header, samples, wide) };
         }
     }
@@ -447,9 +448,9 @@ pub(super) fn undo_predictions(
 /// several at a time where that is faster.
 ///
 /// On x86-64 there are two copies. The second is compiled for processors of the last decade:
-/// the compiler may use `lzcnt` and the three-operand shifts in the Rice decoder, and the
-/// prediction pass uses the AVX2 kernels of `x86.rs`. It is chosen at run time, as libFLAC
-/// chooses the BMI2 build of its Rice reader.
+/// the compiler may use `lzcnt`, `movbe` and the three-operand shifts in the Rice decoder,
+/// and the prediction pass uses the AVX2 kernels of `x86.rs`. It is chosen at run time, as
+/// libFLAC chooses the BMI2 build of its Rice reader.
 macro_rules! subframe_decoder {
     ($(#[$feature:meta])? $read_all:ident, $read:ident, $rice:ident, $undo:ident, $undo_frames:ident) => {
         $(#[$feature])?
@@ -536,7 +537,7 @@ subframe_decoder!(
 );
 #[cfg(target_arch = "x86_64")]
 subframe_decoder!(
-    #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
+    #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt,movbe")]
     read_subframes_v3,
     read_subframe_v3,
     read_rice_v3,

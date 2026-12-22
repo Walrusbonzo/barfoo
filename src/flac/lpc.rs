@@ -264,14 +264,20 @@ macro_rules! autocorrelation_kernels {
 
 /// `(data, lag, autoc)`: fills `autoc[..lag]`. May leave the rest of `autoc` alone or not.
 pub type AutocorrelationFn = fn(&[f64], u32, &mut [f64]);
-/// `(a, b, lag, autoc_a, autoc_b)`: two autocorrelations at once, each as an
+/// `(a, b, lag, autoc_a, autoc_b, md5)`: two autocorrelations at once, each as an
 /// [`AutocorrelationFn`] would compute it from the signal of its [`Windowed`]. The signals
 /// need not have the same length.
 ///
 /// An autocorrelation is a chain of additions each of which has to wait for the one before,
 /// so a processor has time to spare while it computes one; two interleaved take less time
 /// than one after the other.
-pub type AutocorrelationPairFn = fn(&Windowed, &Windowed, u32, &mut [f64], &mut [f64]);
+///
+/// The same goes for the MD5 of the audio, which is a chain of another kind (integer
+/// registers, where these are floating-point ones). If `md5` holds bytes waiting to be
+/// hashed, the routine may hash some of their blocks between its own steps; what it leaves
+/// is for the caller. This changes neither result.
+pub type AutocorrelationPairFn =
+    fn(&Windowed, &Windowed, u32, &mut [f64], &mut [f64], Option<&mut super::md5::Deferred<'_>>);
 
 /// A windowed signal where the autocorrelation kernels want it in memory.
 ///

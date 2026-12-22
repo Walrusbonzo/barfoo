@@ -47,9 +47,8 @@ a narrower set than FFmpeg can decode.
 ## FLAC ([src/flac](src/flac/mod.rs))
 
 - Never use FFmpeg's FLAC codec, libFLAC, `flac` or `metaflac` for FLAC: barfoo has its own port of
-  libFLAC 1.5. `src/flac` is an unmodified copy of `crates/flac-codec/src` in the separate `flac`
-  repository (its `lib.rs` is `mod.rs` here): change it there, then copy it again. Keep the file
-  headers; the licence is `COPYING.Xiph`, which the Linux and Windows packages include.
+  libFLAC 1.5, in `src/flac`. Keep the file headers; the licence is `COPYING.Xiph`, which the
+  Linux and Windows packages include.
 - [src/flacsrc.rs](src/flacsrc.rs) joins it to barfoo: `Flac` for decoding, `info` for details, tags and
   pictures. A container's packets are put back together as a plain FLAC stream for the same
   decoder. A `.flac` file without a FLAC header is identified by FFmpeg, then decoded here.
@@ -65,6 +64,16 @@ a narrower set than FFmpeg can decode.
   (2026-12-22). Not run on a real ARM processor, and its speed there isn't known.
 - A stream cut from a longer one keeps that one's frame numbers: where the length isn't given,
   positions and seeks count from the first frame (`Flac::first`).
+- MD5 is in assembly on x86-64 ([src/flac/md5.rs](src/flac/md5.rs)), about 1,100 MB/s on the Zen 4, and
+  the encoder hashes each block while it computes that block's autocorrelations
+  (`md5::Deferred`, taken up in [src/flac/encoder/x86.rs](src/flac/encoder/x86.rs)): two chains at once
+  on one thread. Against the code before, encoding takes 10% fewer cycles at level 0, 24% at
+  level 5 and 9% at level 8. `barfoo verify` hashes with `flac::Md5` (40% fewer cycles); the
+  `md-5` crate remains for disc identities and `dstbench`.
+- The Rice reader and the LPC restore loops are at the processor's limit: a hand-scheduled
+  assembly copy of the LPC loop is no faster than the compiled one, 32 registers gain 2%, and an
+  AVX-512 MD5 is slower than the scalar one. Don't add those. (2026-12-22, Zen 4 only, with the
+  machine busy: differences under about 3% aren't certain.)
 
 ## Configuration
 

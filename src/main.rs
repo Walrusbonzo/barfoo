@@ -46,7 +46,6 @@ mod vfs;
 mod ui;
 
 use engine::{Cmd, Event, Player};
-use md5::{Digest, Md5};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -542,16 +541,31 @@ fn pcm_md5(track: &track::Track) -> anyhow::Result<([u8; 16], decode::PcmFormat)
     let fmt = dec.fmt.clone();
     let bytes = (fmt.bits / 8) as usize;
     let shift = 32 - fmt.bits as u32;
-    let mut h = Md5::new();
+    // The FLAC module's hasher: its MD5 is the fastest here, and hashing is most of this.
+    let mut h = flac::Md5::new();
     let mut buf = Vec::new();
     while let Some(chunk) = dec.next()? {
-        buf.clear();
-        for s in &chunk.data {
-            buf.extend_from_slice(&(s >> shift).to_le_bytes()[..bytes]);
+        buf.resize(chunk.data.len() * bytes, 0);
+        // The low `bytes` bytes of each sample. A loop for each width, so that the compiler
+        // sees fixed sizes: appending slices of a length it doesn't know took as long as the
+        // hash.
+        match bytes {
+            1 => pack::<1>(&mut buf, &chunk.data, shift),
+            2 => pack::<2>(&mut buf, &chunk.data, shift),
+            3 => pack::<3>(&mut buf, &chunk.data, shift),
+            4 => pack::<4>(&mut buf, &chunk.data, shift),
+            _ => {}
         }
         h.update(&buf);
     }
-    Ok((h.finalize().into(), fmt))
+    Ok((h.finalize(), fmt))
+}
+
+/// Writes the low `N` bytes of each sample, shifted right by `shift`, into `out`.
+fn pack<const N: usize>(out: &mut [u8], samples: &[i32], shift: u32) {
+    for (bytes, sample) in out.chunks_exact_mut(N).zip(samples) {
+        bytes.copy_from_slice(&(sample >> shift).to_le_bytes()[..N]);
+    }
 }
 
 /// (stored MD5, bits per sample) from the STREAMINFO block.

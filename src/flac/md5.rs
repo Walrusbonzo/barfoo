@@ -6,6 +6,14 @@
 //!
 //! The audio is hashed as interleaved little-endian samples, each `ceil(bits / 8)` bytes wide.
 //! The decoder and the encoder pack their samples into bytes themselves and call [`Md5::update`].
+//!
+//! MD5 is one long chain of additions and rotations: each of a block's 64 steps needs the
+//! result of the one before, so a processor that could run six instructions at a time runs
+//! about two. Two things here are for that. On x86-64 the steps are written in assembly
+//! ([`x86`]), in the order that keeps the chain shortest, which the compiler does not find.
+//! And a caller with other work that is just as chained, such as the encoder's
+//! autocorrelation, can take the hashing of a frame as a [`Deferred`] and do it a few steps
+//! at a time between its own: the processor then runs both chains at once.
 
 const K: [u32; 64] = [
     0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
@@ -46,8 +54,13 @@ impl Md5 {
     }
 
     /// Hashes more bytes.
-    pub fn update(&mut self, mut data: &[u8]) {
+    pub fn update(&mut self, data: &[u8]) {
         self.length = self.length.wrapping_add(data.len() as u64);
+        self.absorb(data);
+    }
+
+    /// Hashes bytes whose length has been counted already.
+    fn absorb(&mut self, mut data: &[u8]) {
         if self.pending_len > 0 {
             let take = (64 - self.pending_len).min(data.len());
             self.pending[self.pending_len..self.pending_len + take].copy_from_slice(&data[..take]);
@@ -69,6 +82,17 @@ impl Md5 {
         self.pending_len = rest.len();
     }
 
+    /// Takes `data` as the next bytes to hash, as [`update`](Md5::update) does, but leaves
+    /// the work to whoever holds the result: see [`Deferred`]. Whatever is still waiting when
+    /// that is dropped is hashed then, so the hash is the same either way.
+    pub fn defer<'a>(&'a mut self, data: &'a [u8]) -> Deferred<'a> {
+        self.length = self.length.wrapping_add(data.len() as u64);
+        // Finish the block the earlier bytes began, so that what waits starts on a block.
+        let head = if self.pending_len > 0 { (64 - self.pending_len).min(data.len()) } else { 0 };
+        self.absorb(&data[..head]);
+        Deferred { md5: self, rest: &data[head..] }
+    }
+
     /// Finishes the hash.
     pub fn finalize(mut self) -> [u8; 16] {
         let bits = self.length.wrapping_mul(8);
@@ -85,12 +109,83 @@ impl Md5 {
     }
 }
 
+/// Bytes that an [`Md5`] has been given but has not hashed yet ([`Md5::defer`]).
+///
+/// They start on a block boundary of the hash. Code that can run a block's steps between its
+/// own work takes blocks off the front with [`waiting`](Deferred::waiting) and
+/// [`taken`](Deferred::taken); dropping this hashes the rest.
+pub struct Deferred<'a> {
+    md5: &'a mut Md5,
+    /// Not hashed yet. If it is not empty, the hash has no partial block pending.
+    rest: &'a [u8],
+}
+
+impl<'a> Deferred<'a> {
+    /// How many whole blocks are waiting.
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    pub fn blocks(&self) -> usize {
+        self.rest.len() / 64
+    }
+
+    /// The whole blocks that are waiting, and the hash's four words as they stand before the
+    /// first of them: for a caller that runs the blocks' steps itself. For each block in
+    /// turn it runs the eight groups of [`x86`], in order, on a copy of the words, and adds
+    /// the outcome to the words. Then it says how far it got with [`taken`](Deferred::taken).
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    pub(super) fn waiting(&self) -> (&'a [[u8; 64]], [u32; 4]) {
+        debug_assert!(self.rest.len() < 64 || self.md5.pending_len == 0);
+        (self.rest.as_chunks::<64>().0, self.md5.state)
+    }
+
+    /// Takes the first `count` waiting blocks as hashed, with `words` what they made of the
+    /// hash's four words.
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    pub(super) fn taken(&mut self, count: usize, words: [u32; 4]) {
+        debug_assert!(count <= self.blocks());
+        self.md5.state = words;
+        self.rest = self.rest.get(64 * count..).unwrap_or_default();
+    }
+}
+
+impl Drop for Deferred<'_> {
+    fn drop(&mut self) {
+        self.md5.absorb(self.rest);
+    }
+}
+
 #[inline(always)]
 fn step(f: u32, a: u32, b: u32, m: u32, k: u32, s: u32) -> u32 {
     a.wrapping_add(f).wrapping_add(m).wrapping_add(k).rotate_left(s).wrapping_add(b)
 }
 
+/// One block, on x86-64: the eight groups of steps one after the other.
+#[cfg(target_arch = "x86_64")]
 fn transform(state: &mut [u32; 4], block: &[u8; 64]) {
+    let mut words = *state;
+    x86::group_0(&mut words, block);
+    x86::group_1(&mut words, block);
+    x86::group_2(&mut words, block);
+    x86::group_3(&mut words, block);
+    x86::group_4(&mut words, block);
+    x86::group_5(&mut words, block);
+    x86::group_6(&mut words, block);
+    x86::group_7(&mut words, block);
+    for (state, word) in state.iter_mut().zip(words) {
+        *state = state.wrapping_add(word);
+    }
+}
+
+/// One block, on any other processor.
+#[cfg(not(target_arch = "x86_64"))]
+fn transform(state: &mut [u32; 4], block: &[u8; 64]) {
+    transform_portable(state, block)
+}
+
+/// One block in plain Rust.
+#[cfg_attr(target_arch = "x86_64", allow(dead_code))]
+fn transform_portable(state: &mut [u32; 4], block: &[u8; 64]) {
     let mut m = [0u32; 16];
     for (w, b) in m.iter_mut().zip(block.chunks_exact(4)) {
         *w = u32::from_le_bytes(b.try_into().unwrap());
@@ -124,6 +219,140 @@ fn transform(state: &mut [u32; 4], block: &[u8; 64]) {
     state[1] = state[1].wrapping_add(b);
     state[2] = state[2].wrapping_add(c);
     state[3] = state[3].wrapping_add(d);
+}
+
+/// The 64 steps of a block in assembly, as eight groups of eight to be run in order.
+///
+/// A step is `a = b + rotl(a + f(b, c, d) + message word + constant, s)`, and `b` is the
+/// result of the step before, so what counts is how many instructions lie between `b` and
+/// the new `a`. Everything that does not need `b` is added to `a` first. The second round's
+/// function, `(b & d) | (c & !d)`, is two terms with no bits in common: they are added one
+/// after the other, and only the first waits for `b`. That leaves five instructions in the
+/// chain in the first and last rounds and four in the middle two, 288 cycles a block where
+/// the compiler's code takes about 346 (Zen 4).
+///
+/// The groups exist so that a caller can put work of its own between them; each begins and
+/// ends with the four words in their usual places.
+#[cfg(target_arch = "x86_64")]
+pub(super) mod x86 {
+    use std::arch::asm;
+
+    // One step of each round. The arguments are the names of the registers in the roles of
+    // a, b, c and d, the offset of the message word in the block, the constant and the
+    // rotation. `t` and `u` are scratch registers, `p` points at the block.
+    macro_rules! f {
+        ($a:literal $b:literal $c:literal $d:literal, $m:literal, $k:literal, $s:literal) => {
+            concat!(
+                "mov {t:e}, {", $c, ":e}\n",
+                "add {", $a, ":e}, dword ptr [{p} + ", $m, "]\n",
+                "xor {t:e}, {", $d, ":e}\n",
+                "add {", $a, ":e}, ", $k, "\n",
+                "and {t:e}, {", $b, ":e}\n",
+                "xor {t:e}, {", $d, ":e}\n",
+                "add {", $a, ":e}, {t:e}\n",
+                "rol {", $a, ":e}, ", $s, "\n",
+                "add {", $a, ":e}, {", $b, ":e}\n",
+            )
+        };
+    }
+    macro_rules! g {
+        ($a:literal $b:literal $c:literal $d:literal, $m:literal, $k:literal, $s:literal) => {
+            concat!(
+                "mov {t:e}, {", $d, ":e}\n",
+                "add {", $a, ":e}, dword ptr [{p} + ", $m, "]\n",
+                "not {t:e}\n",
+                "add {", $a, ":e}, ", $k, "\n",
+                "and {t:e}, {", $c, ":e}\n",
+                "mov {u:e}, {", $d, ":e}\n",
+                "add {", $a, ":e}, {t:e}\n",
+                "and {u:e}, {", $b, ":e}\n",
+                "add {", $a, ":e}, {u:e}\n",
+                "rol {", $a, ":e}, ", $s, "\n",
+                "add {", $a, ":e}, {", $b, ":e}\n",
+            )
+        };
+    }
+    macro_rules! h {
+        ($a:literal $b:literal $c:literal $d:literal, $m:literal, $k:literal, $s:literal) => {
+            concat!(
+                "mov {t:e}, {", $c, ":e}\n",
+                "add {", $a, ":e}, dword ptr [{p} + ", $m, "]\n",
+                "xor {t:e}, {", $d, ":e}\n",
+                "add {", $a, ":e}, ", $k, "\n",
+                "xor {t:e}, {", $b, ":e}\n",
+                "add {", $a, ":e}, {t:e}\n",
+                "rol {", $a, ":e}, ", $s, "\n",
+                "add {", $a, ":e}, {", $b, ":e}\n",
+            )
+        };
+    }
+    macro_rules! i {
+        ($a:literal $b:literal $c:literal $d:literal, $m:literal, $k:literal, $s:literal) => {
+            concat!(
+                "mov {t:e}, {", $d, ":e}\n",
+                "add {", $a, ":e}, dword ptr [{p} + ", $m, "]\n",
+                "not {t:e}\n",
+                "add {", $a, ":e}, ", $k, "\n",
+                "or {t:e}, {", $b, ":e}\n",
+                "xor {t:e}, {", $c, ":e}\n",
+                "add {", $a, ":e}, {t:e}\n",
+                "rol {", $a, ":e}, ", $s, "\n",
+                "add {", $a, ":e}, {", $b, ":e}\n",
+            )
+        };
+    }
+
+    // Four steps of one round: the four words take turns as `a`. Each step is given as the
+    // offset of its message word and its constant.
+    macro_rules! four {
+        ($round:ident, [$s0:literal, $s1:literal, $s2:literal, $s3:literal],
+         $m0:literal $k0:literal, $m1:literal $k1:literal, $m2:literal $k2:literal, $m3:literal $k3:literal) => {
+            concat!(
+                $round!("a" "b" "c" "d", $m0, $k0, $s0),
+                $round!("d" "a" "b" "c", $m1, $k1, $s1),
+                $round!("c" "d" "a" "b", $m2, $k2, $s2),
+                $round!("b" "c" "d" "a", $m3, $k3, $s3),
+            )
+        };
+    }
+
+    // Eight steps as a function over the four words.
+    macro_rules! group {
+        ($name:ident, $first:expr, $second:expr) => {
+            #[inline(always)]
+            pub fn $name(words: &mut [u32; 4], block: &[u8; 64]) {
+                let [mut a, mut b, mut c, mut d] = *words;
+                // SAFETY: the instructions read message words at offsets 0 to 60 from `p`,
+                // which points at 64 readable bytes, and otherwise touch only the registers
+                // named here. They are in the x86-64 baseline and use no stack.
+                unsafe {
+                    asm!(
+                        $first,
+                        $second,
+                        "/* {u} */",
+                        p = in(reg) block.as_ptr(),
+                        a = inout(reg) a,
+                        b = inout(reg) b,
+                        c = inout(reg) c,
+                        d = inout(reg) d,
+                        t = out(reg) _,
+                        u = out(reg) _,
+                        options(pure, readonly, nostack),
+                    );
+                }
+                *words = [a, b, c, d];
+            }
+        };
+    }
+
+    group!(group_0, four!(f, [7, 12, 17, 22], 0 0xd76aa478, 4 0xe8c7b756, 8 0x242070db, 12 0xc1bdceee), four!(f, [7, 12, 17, 22], 16 0xf57c0faf, 20 0x4787c62a, 24 0xa8304613, 28 0xfd469501));
+    group!(group_1, four!(f, [7, 12, 17, 22], 32 0x698098d8, 36 0x8b44f7af, 40 0xffff5bb1, 44 0x895cd7be), four!(f, [7, 12, 17, 22], 48 0x6b901122, 52 0xfd987193, 56 0xa679438e, 60 0x49b40821));
+    group!(group_2, four!(g, [5, 9, 14, 20], 4 0xf61e2562, 24 0xc040b340, 44 0x265e5a51, 0 0xe9b6c7aa), four!(g, [5, 9, 14, 20], 20 0xd62f105d, 40 0x02441453, 60 0xd8a1e681, 16 0xe7d3fbc8));
+    group!(group_3, four!(g, [5, 9, 14, 20], 36 0x21e1cde6, 56 0xc33707d6, 12 0xf4d50d87, 32 0x455a14ed), four!(g, [5, 9, 14, 20], 52 0xa9e3e905, 8 0xfcefa3f8, 28 0x676f02d9, 48 0x8d2a4c8a));
+    group!(group_4, four!(h, [4, 11, 16, 23], 20 0xfffa3942, 32 0x8771f681, 44 0x6d9d6122, 56 0xfde5380c), four!(h, [4, 11, 16, 23], 4 0xa4beea44, 16 0x4bdecfa9, 28 0xf6bb4b60, 40 0xbebfbc70));
+    group!(group_5, four!(h, [4, 11, 16, 23], 52 0x289b7ec6, 0 0xeaa127fa, 12 0xd4ef3085, 24 0x04881d05), four!(h, [4, 11, 16, 23], 36 0xd9d4d039, 48 0xe6db99e5, 60 0x1fa27cf8, 8 0xc4ac5665));
+    group!(group_6, four!(i, [6, 10, 15, 21], 0 0xf4292244, 28 0x432aff97, 56 0xab9423a7, 20 0xfc93a039), four!(i, [6, 10, 15, 21], 48 0x655b59c3, 12 0x8f0ccc92, 40 0xffeff47d, 4 0x85845dd1));
+    group!(group_7, four!(i, [6, 10, 15, 21], 32 0x6fa87e4f, 60 0xfe2ce6e0, 24 0xa3014314, 52 0x4e0811a1), four!(i, [6, 10, 15, 21], 16 0xf7537e82, 44 0xbd3af235, 8 0x2ad7d2bb, 36 0xeb86d391));
 }
 
 #[cfg(test)]
@@ -162,6 +391,70 @@ mod tests {
             h.update(&data[..cut]);
             h.update(&data[cut..]);
             assert_eq!(hex(h.finalize()), whole, "cut at {cut}");
+        }
+    }
+
+    /// The same blocks through the plain Rust and through whatever `transform` is here.
+    #[test]
+    fn the_portable_transform_agrees() {
+        let mut x = 0x2545_f491_4f6c_dd1du64;
+        let mut one = [0x67452301u32, 0xefcdab89, 0x98badcfe, 0x10325476];
+        let mut other = one;
+        for _ in 0..200 {
+            let mut block = [0u8; 64];
+            for b in block.iter_mut() {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                *b = x as u8;
+            }
+            transform(&mut one, &block);
+            transform_portable(&mut other, &block);
+            assert_eq!(one, other);
+        }
+    }
+
+    #[test]
+    fn deferred_bytes_give_the_same_hash() {
+        let data: Vec<u8> = (0..1000u32).map(|i| (i * 13 + 5) as u8).collect();
+        let whole = md5(&data);
+        for before in [0, 1, 63, 64, 65, 100] {
+            for len in [0, 1, 27, 63, 64, 65, 128, 300, 640] {
+                // Dropped at once.
+                let mut h = Md5::new();
+                h.update(&data[..before]);
+                drop(h.defer(&data[before..before + len]));
+                h.update(&data[before + len..]);
+                assert_eq!(hex(h.finalize()), whole, "{before} bytes, then {len} deferred");
+
+                // Some blocks taken one at a time first, as a kernel would.
+                #[cfg(target_arch = "x86_64")]
+                for taken in 0..3usize {
+                    let mut h = Md5::new();
+                    h.update(&data[..before]);
+                    let mut deferred = h.defer(&data[before..before + len]);
+                    let (blocks, mut state) = deferred.waiting();
+                    let taken = taken.min(blocks.len());
+                    for block in &blocks[..taken] {
+                        let mut words = state;
+                        x86::group_0(&mut words, block);
+                        x86::group_1(&mut words, block);
+                        x86::group_2(&mut words, block);
+                        x86::group_3(&mut words, block);
+                        x86::group_4(&mut words, block);
+                        x86::group_5(&mut words, block);
+                        x86::group_6(&mut words, block);
+                        x86::group_7(&mut words, block);
+                        for (state, word) in state.iter_mut().zip(words) {
+                            *state = state.wrapping_add(word);
+                        }
+                    }
+                    deferred.taken(taken, state);
+                    drop(deferred);
+                    h.update(&data[before + len..]);
+                    assert_eq!(hex(h.finalize()), whole, "{before} bytes, then {len} deferred, {taken} blocks taken");
+                }
+            }
         }
     }
 }

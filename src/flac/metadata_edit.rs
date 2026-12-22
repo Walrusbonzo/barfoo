@@ -17,8 +17,8 @@
 //! the new file.
 //!
 //! ```no_run
-//! use flac_codec::metadata_edit::{fits_in_place, write_copy, write_in_place, Metadata, Padding};
-//! # fn main() -> flac_codec::Result<()> {
+//! use crate::flac::metadata_edit::{fits_in_place, write_copy, write_in_place, Metadata, Padding};
+//! # fn main() -> crate::flac::Result<()> {
 //! let mut file = std::fs::OpenOptions::new().read(true).write(true).open("a.flac")?;
 //! let mut meta = Metadata::read(&mut file)?;
 //! meta.replace_tags(&["TITLE"], &[("TITLE", "A new title")])?;

@@ -29,6 +29,7 @@ use std::arch::x86_64::*;
 
 use super::super::fixed;
 use super::super::lpc::{self, SignalForms, MAX_LPC_ORDER};
+use super::super::md5;
 use super::frame::{self, Kernels};
 
 /// Puts the AVX2 kernels into `kernels` if this processor can run them.
@@ -776,6 +777,19 @@ fn twin_is_in_place(signal: &[f64], twin: &[f64]) -> bool {
     signal.as_ptr() as usize % 64 == 0 && twin.as_ptr() as usize % 64 == 32 && signal.len() == twin.len()
 }
 
+/// How many steps of a pair of autocorrelations go before each of the eight groups of an MD5
+/// block's steps, when `available` steps are left and `blocks` blocks are waiting.
+///
+/// A group takes about 36 cycles and a step of the pair 4 to 9, so with four steps to a group
+/// the hash sets the pace and the autocorrelation rides along, and with eight it is the
+/// other way round. Fewer than four would only slow the autocorrelation down; more than
+/// eight would leave the hash idle. Between the two, the blocks are spread over the steps
+/// there are.
+#[inline]
+fn steps_per_group(available: usize, blocks: usize) -> usize {
+    (available / (8 * blocks.max(1))).clamp(4, 8)
+}
+
 /// [`lpc::AutocorrelationPairFn`] with `V` vectors of four running sums for each signal.
 ///
 /// Each sum is a chain of additions that cannot go faster than one addition's latency per
@@ -788,6 +802,15 @@ fn twin_is_in_place(signal: &[f64], twin: &[f64]) -> bool {
 /// takes `P` samples a pass (`W` is `N + P - 1`, the samples a pass reads), 4 or 8: with 8
 /// the choice of copy is fixed for each load, with 4 it swaps from pass to pass. Which is
 /// faster depends on what the compiler makes of it, and was measured for each `V`.
+///
+/// All of this leaves the integer side of the processor with nothing to do, and that is
+/// where MD5 runs. While `md5` has whole blocks waiting, the loop puts the eight groups of a
+/// block's steps ([`md5::x86`]) between its own steps, a few to each group. The two then
+/// take about as long together as the longer takes alone (Zen 4: for a block of 16-bit
+/// stereo, the hash and the first call's autocorrelations in the time of the hash). The
+/// steps that go with the hash read the first copies only: choosing between the copies takes
+/// integer instructions, which is what the hash is short of, and with them a quarter of the
+/// gain went.
 #[target_feature(enable = "avx2")]
 fn autocorrelation_pair_vectors<const V: usize, const N: usize, const P: usize, const W: usize>(
     a: &lpc::Windowed,
@@ -795,6 +818,7 @@ fn autocorrelation_pair_vectors<const V: usize, const N: usize, const P: usize, 
     lag: u32,
     autoc_a: &mut [f64],
     autoc_b: &mut [f64],
+    mut md5: Option<&mut md5::Deferred<'_>>,
 ) {
     const { assert!(N == 4 * V && (P == 4 || P == 8) && W == N + P - 1) };
     let lag = lag as usize;
@@ -807,14 +831,17 @@ fn autocorrelation_pair_vectors<const V: usize, const N: usize, const P: usize, 
     let windows = |data: &[f64]| (data.len() + 1).saturating_sub(N);
     let common = windows(data_a).min(windows(data_b));
     let mut done = 0;
-    if let (Some(twin_a), Some(twin_b)) = (a.twin(), b.twin()) {
-        if twin_is_in_place(data_a, twin_a) && twin_is_in_place(data_b, twin_b) {
-            for pass in 0..common / P {
+
+    // Steps `$from..$to` of both signals from the twinned copies; both are multiples of P.
+    // (Macros, not closures: the sums must stay in registers through every copy of the loop.)
+    macro_rules! twinned_steps {
+        ($twin_a:ident, $twin_b:ident, $from:expr, $to:expr) => {
+            for pass in $from / P..$to / P {
                 let t = pass * P;
                 let first_a: &[f64; W] = data_a[t..t + W].try_into().unwrap();
                 let first_b: &[f64; W] = data_b[t..t + W].try_into().unwrap();
-                let twin_a: &[f64; W] = twin_a[t..t + W].try_into().unwrap();
-                let twin_b: &[f64; W] = twin_b[t..t + W].try_into().unwrap();
+                let twin_a: &[f64; W] = $twin_a[t..t + W].try_into().unwrap();
+                let twin_b: &[f64; W] = $twin_b[t..t + W].try_into().unwrap();
                 // A pass starts at a multiple of eight samples in the first copy, or (every
                 // other pass of four) four past one, where the two copies change roles.
                 let (low_a, high_a, low_b, high_b) =
@@ -824,15 +851,62 @@ fn autocorrelation_pair_vectors<const V: usize, const N: usize, const P: usize, 
                     autocorrelation_step_twinned::<V, N, W>(&mut acc_b, first_b, low_b, high_b, s);
                 }
             }
-            done = common / P * P;
+        };
+    }
+    // Steps `$from..$to` of both signals from their first copies.
+    macro_rules! plain_steps {
+        ($from:expr, $to:expr) => {
+            let both = data_a[$from..$to + N - 1].windows(N).zip(data_b[$from..$to + N - 1].windows(N));
+            for (window_a, window_b) in both {
+                autocorrelation_step::<V, N>(&mut acc_a, window_a.try_into().unwrap());
+                autocorrelation_step::<V, N>(&mut acc_b, window_b.try_into().unwrap());
+            }
+        };
+    }
+
+    // As many of the steps as there are MD5 blocks to go with them: before each group of a
+    // block's steps, `unit` steps of the autocorrelations. The hash's words stay in registers
+    // from block to block. This leaves `done` a multiple of eight, where a pass over the
+    // twinned copies can start.
+    if let Some(md5) = md5.as_deref_mut() {
+        let (blocks, mut state) = md5.waiting();
+        let unit = steps_per_group(common, blocks.len());
+        let mut taken = 0;
+        while done + 8 * unit <= common {
+            let Some(block) = blocks.get(taken) else { break };
+            let mut words = state;
+            macro_rules! then_group {
+                ($group:ident) => {{
+                    plain_steps!(done, done + unit);
+                    done += unit;
+                    md5::x86::$group(&mut words, block);
+                }};
+            }
+            then_group!(group_0);
+            then_group!(group_1);
+            then_group!(group_2);
+            then_group!(group_3);
+            then_group!(group_4);
+            then_group!(group_5);
+            then_group!(group_6);
+            then_group!(group_7);
+            for (state, word) in state.iter_mut().zip(words) {
+                *state = state.wrapping_add(word);
+            }
+            taken += 1;
+        }
+        md5.taken(taken, state);
+    }
+
+    if let (Some(twin_a), Some(twin_b)) = (a.twin(), b.twin()) {
+        if twin_is_in_place(data_a, twin_a) && twin_is_in_place(data_b, twin_b) {
+            let whole = common / P * P;
+            twinned_steps!(twin_a, twin_b, done, whole);
+            done = done.max(whole);
         }
     }
     if common > done {
-        let both = data_a[done..common + N - 1].windows(N).zip(data_b[done..common + N - 1].windows(N));
-        for (window_a, window_b) in both {
-            autocorrelation_step::<V, N>(&mut acc_a, window_a.try_into().unwrap());
-            autocorrelation_step::<V, N>(&mut acc_b, window_b.try_into().unwrap());
-        }
+        plain_steps!(done, common);
     }
     for window in data_a[common.min(data_a.len())..].windows(N) {
         autocorrelation_step::<V, N>(&mut acc_a, window.try_into().unwrap());
@@ -857,10 +931,17 @@ macro_rules! autocorrelation_entry {
     ($single:ident, $pair:ident = $v:literal, $n:literal, $p:literal, $w:literal) => {
         autocorrelation_entry!($single = $v, $n);
 
-        fn $pair(a: &lpc::Windowed, b: &lpc::Windowed, lag: u32, autoc_a: &mut [f64], autoc_b: &mut [f64]) {
+        fn $pair(
+            a: &lpc::Windowed,
+            b: &lpc::Windowed,
+            lag: u32,
+            autoc_a: &mut [f64],
+            autoc_b: &mut [f64],
+            md5: Option<&mut md5::Deferred<'_>>,
+        ) {
             // SAFETY: needs AVX2; reachable only through the table `install` fills after
             // detecting it.
-            unsafe { autocorrelation_pair_vectors::<$v, $n, $p, $w>(a, b, lag, autoc_a, autoc_b) }
+            unsafe { autocorrelation_pair_vectors::<$v, $n, $p, $w>(a, b, lag, autoc_a, autoc_b, md5) }
         }
     };
 }
@@ -1112,7 +1193,7 @@ mod tests {
                     for (twin_a, twin_b) in [(true, true), (false, false), (true, false)] {
                         let mut got_a = [f64::NAN; 36];
                         let mut got_b = [f64::NAN; 36];
-                        pair(&held(&a, twin_a), &held(&b, twin_b), lag, &mut got_a, &mut got_b);
+                        pair(&held(&a, twin_a), &held(&b, twin_b), lag, &mut got_a, &mut got_b, None);
                         assert_eq!(
                             bits(&got_a[..lag_len]),
                             bits(&want_a[..lag_len]),
@@ -1129,8 +1210,57 @@ mod tests {
         }
     }
 
-    /// Not a test: prints how long the pair kernels take with and without the twins.
-    /// `cargo test --release -p flac-codec --lib autocorrelation_timing -- --ignored --nocapture`
+    /// The pair kernels hash what they are given between their steps: the sums and the hash
+    /// must both come out as they do apart.
+    #[test]
+    fn autocorrelation_with_md5_changes_neither() {
+        if no_avx2() {
+            return;
+        }
+        let mut rng = Rng(11);
+        let bytes: Vec<u8> = (0..40_000).map(|_| rng.next() as u8).collect();
+        let hash = |data: &[u8]| {
+            let mut md5 = md5::Md5::new();
+            md5.update(data);
+            md5.finalize()
+        };
+        for max_lag in [3u32, 7, 9, 13, 16] {
+            let pair = autocorrelation_kernels(max_lag).1.unwrap();
+            for (len_a, len_b) in [(4096usize, 4096usize), (4096, 1365), (700, 2048), (40, 40), (16, 300)] {
+                let (a, b) = (windowed(len_a, len_a % 3, &mut rng), windowed(len_b, len_b % 3, &mut rng));
+                for twin in [false, true] {
+                    let (a, b) = (held(&a, twin), held(&b, twin));
+                    let mut want = ([0f64; 36], [0f64; 36]);
+                    pair(&a, &b, max_lag, &mut want.0, &mut want.1, None);
+                    // Few blocks, as many as the kernel can take, and more than that; with
+                    // and without a block already begun.
+                    for (before, len) in [(0usize, 0usize), (0, 64), (5, 1000), (0, 4096), (64, 16_384), (33, 39_000)] {
+                        let mut md5 = md5::Md5::new();
+                        md5.update(&bytes[..before]);
+                        let mut deferred = md5.defer(&bytes[before..before + len]);
+                        let waiting = deferred.blocks();
+                        let mut got = ([0f64; 36], [0f64; 36]);
+                        pair(&a, &b, max_lag, &mut got.0, &mut got.1, Some(&mut deferred));
+                        let left = deferred.blocks();
+                        drop(deferred);
+                        let what = format!("lag {max_lag}, lengths {len_a} and {len_b}, twins {twin}, {len} bytes after {before}");
+                        assert_eq!(got.0[..max_lag as usize], want.0[..max_lag as usize], "first signal: {what}");
+                        assert_eq!(got.1[..max_lag as usize], want.1[..max_lag as usize], "second signal: {what}");
+                        assert_eq!(md5.finalize(), hash(&bytes[..before + len]), "hash: {what}");
+                        // Signals this long have room for at least a block's worth of steps.
+                        if len_a.min(len_b) >= 700 && waiting > 0 {
+                            assert!(left < waiting, "nothing was hashed: {what}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Not a test: prints how long the pair kernels take with and without the twins, and
+    /// with the MD5 of a block of 16-bit stereo to hash alongside (16,384 bytes to 4,096
+    /// steps, as the encoder's first call of a frame has it).
+    /// `cargo test --release autocorrelation_timing -- --ignored --nocapture`
     #[test]
     #[ignore]
     fn autocorrelation_timing() {
@@ -1140,18 +1270,48 @@ mod tests {
         let mut rng = Rng(5);
         let (n, repeats) = (4096usize, 4000usize);
         let (a, b) = (windowed(n, 0, &mut rng), windowed(n, 0, &mut rng));
+        let bytes: Vec<u8> = (0..4 * n).map(|_| rng.next() as u8).collect();
+        let best = |run: &mut dyn FnMut()| {
+            let mut best = f64::INFINITY;
+            for _ in 0..7 {
+                let start = std::time::Instant::now();
+                for _ in 0..repeats / 7 {
+                    run();
+                }
+                best = best.min(start.elapsed().as_secs_f64() * 1e9 / (repeats / 7) as f64);
+            }
+            best
+        };
+        let hash_alone = best(&mut || {
+            let mut md5 = md5::Md5::new();
+            md5.update(std::hint::black_box(&bytes));
+            std::hint::black_box(md5.finalize());
+        });
+        println!("MD5 of {} bytes alone: {:.0} ns", bytes.len(), hash_alone);
         for max_lag in [7u32, 9, 13] {
             let (_, pair) = autocorrelation_kernels(max_lag);
             let pair = pair.unwrap();
             for twin in [false, true] {
                 let (a, b) = (held(&a, twin), held(&b, twin));
                 let mut out = ([0f64; 36], [0f64; 36]);
-                let start = std::time::Instant::now();
-                for _ in 0..repeats {
-                    pair(std::hint::black_box(&a), std::hint::black_box(&b), max_lag, &mut out.0, &mut out.1);
-                }
-                let ns = start.elapsed().as_secs_f64() * 1e9 / (2 * n * repeats) as f64;
-                println!("lag {max_lag:2} twins {twin:5}: {ns:.3} ns a sample");
+                let alone = best(&mut || {
+                    pair(std::hint::black_box(&a), std::hint::black_box(&b), max_lag, &mut out.0, &mut out.1, None);
+                });
+                let mut left = 0;
+                let together = best(&mut || {
+                    let mut md5 = md5::Md5::new();
+                    let mut deferred = md5.defer(std::hint::black_box(&bytes));
+                    pair(std::hint::black_box(&a), std::hint::black_box(&b), max_lag, &mut out.0, &mut out.1, Some(&mut deferred));
+                    left = deferred.blocks();
+                    drop(deferred);
+                    std::hint::black_box(md5.finalize());
+                });
+                println!(
+                    "lag {max_lag:2} twins {twin:5}: {:.3} ns a sample alone ({alone:.0} ns); with the MD5 {together:.0} ns against {:.0} ns apart: {:.0}% saved, {left} blocks left to the caller",
+                    alone / (2 * n) as f64,
+                    alone + hash_alone,
+                    100.0 * (1.0 - together / (alone + hash_alone)),
+                );
             }
         }
     }
@@ -1174,7 +1334,7 @@ mod tests {
                     let mut got = [f64::NAN; 36];
                     let mut twin = [f64::NAN; 36];
                     match pair {
-                        Some(pair) => pair(&held(&wide, true), &held(&wide, true), max_lag, &mut got, &mut twin),
+                        Some(pair) => pair(&held(&wide, true), &held(&wide, true), max_lag, &mut got, &mut twin, None),
                         None => single(&wide, max_lag, &mut got),
                     }
                     for k in 0..max_lag as usize {

@@ -18,6 +18,7 @@
 use super::super::bitwriter::{BitWriter, RiceKernel};
 use super::super::fixed;
 use super::super::lpc::{self, bitmath, MAX_LPC_ORDER};
+use super::super::md5::Deferred;
 use super::apodization::Apodization;
 use super::framing::{self, ChannelAssignment, FrameHeader};
 
@@ -415,7 +416,17 @@ pub fn get_max_rice_partition_order_from_blocksize_limited_max_and_predictor_ord
 /// subframes; the caller pads and adds the CRC). False on a framing error.
 ///
 /// The signal buffers are changed: wasted bits are shifted out in place.
-pub fn process_subframes(shared: &Shared, bufs: &mut Buffers, frame: &mut BitWriter, current_frame_number: u32) -> bool {
+///
+/// `md5` is the block's audio waiting to be hashed, if the caller has left that for later:
+/// the autocorrelation kernels hash what they can of it as they go (see
+/// [`lpc::AutocorrelationPairFn`]). It has no bearing on the frame.
+pub fn process_subframes(
+    shared: &Shared,
+    bufs: &mut Buffers,
+    frame: &mut BitWriter,
+    current_frame_number: u32,
+    mut md5: Option<&mut Deferred<'_>>,
+) -> bool {
     let s = &shared.s;
     let blocksize = s.blocksize;
     let n = blocksize as usize;
@@ -577,6 +588,7 @@ pub fn process_subframes(shared: &Shared, bufs: &mut Buffers, frame: &mut BitWri
                 &signals[..group.len()],
                 group,
                 disable_constant_subframes,
+                md5.as_deref_mut(),
             );
             for w in group.iter() {
                 if w.subframe[w.best_subframe].kind != SubframeType::Constant {
@@ -606,6 +618,7 @@ pub fn process_subframes(shared: &Shared, bufs: &mut Buffers, frame: &mut BitWri
             &signals,
             work_mid_side,
             disable_constant_subframes,
+            md5.as_deref_mut(),
         );
     }
 
@@ -710,6 +723,7 @@ fn process_subframe_group(
     signals: &[Signal<'_>],
     work: &mut [SubframeWork],
     disable_constant_subframes: bool,
+    md5: Option<&mut Deferred<'_>>,
 ) {
     debug_assert!(signals.len() == work.len() && work.len() <= 2);
     let mut try_lpc = [false; 2];
@@ -727,7 +741,7 @@ fn process_subframe_group(
     }
 
     if try_lpc[0] || try_lpc[1] {
-        compute_autocorrelations(shared, scratch, blocksize, signals, &try_lpc);
+        compute_autocorrelations(shared, scratch, blocksize, signals, &try_lpc, md5);
         for (i, (signal, work)) in signals.iter().zip(work.iter_mut()).enumerate() {
             if try_lpc[i] {
                 process_subframe_lpc(shared, scratch, i, min_partition_order, max_partition_order, blocksize, *signal, work);
@@ -1151,13 +1165,14 @@ fn window_for_task(
 /// Computes every autocorrelation that linear prediction will ask for, for the channels of
 /// `signals` marked in `wanted`, into the scratch rows of the same index. Two are computed at
 /// a time where the processor gains from that: the same task of two channels, or two tasks of
-/// one channel.
+/// one channel. The routine for two also hashes what it can of `md5` meanwhile.
 fn compute_autocorrelations(
     shared: &Shared,
     scratch: &mut Scratch,
     blocksize: u32,
     signals: &[Signal<'_>],
     wanted: &[bool; 2],
+    mut md5: Option<&mut Deferred<'_>>,
 ) {
     let s = &shared.s;
     let k = &shared.k;
@@ -1190,7 +1205,7 @@ fn compute_autocorrelations(
                     second.fill(twins, |out| window_for_task(shared, task, blocksize, signal, out));
                     let mut autoc0 = [0.0f64; MAX_LPC_ORDER + 1];
                     let mut autoc1 = [0.0f64; MAX_LPC_ORDER + 1];
-                    pair(first, second, lag, &mut autoc0, &mut autoc1);
+                    pair(first, second, lag, &mut autoc0, &mut autoc1, md5.as_deref_mut());
                     autoc[channel0][t0] = autoc0;
                     autoc[channel][t] = autoc1;
                 }

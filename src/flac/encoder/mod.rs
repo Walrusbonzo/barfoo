@@ -11,7 +11,7 @@
 //!
 //! ```ignore
 //! // (not compiled as a test: the path to these items depends on where this source lives)
-//! use flac_codec::encoder::{Config, Encoder};
+//! use crate::flac::encoder::{Config, Encoder};
 //!
 //! let file = std::fs::File::create("out.flac")?;
 //! let mut config = Config::new(44100, 2, 16);
@@ -57,7 +57,7 @@ use super::metadata_write;
 use frame::{Buffers, Kernels, Settings, Shared, OVERREAD, SIGNAL_PREFIX};
 
 /// The vendor string written when [`Config::vendor`] is not set.
-pub const VENDOR_STRING: &str = "flac-codec 0.1.0 (Rust port of reference libFLAC 1.5.0)";
+pub const VENDOR_STRING: &str = "barfoo (Rust port of reference libFLAC 1.5.0)";
 
 /// What one compression level sets (`compression_levels_` in stream_encoder.c).
 struct CompressionLevel {
@@ -675,15 +675,31 @@ impl<W: Write> Encoder<W> {
         let blocksize = self.shared.s.blocksize;
 
         // Accumulate raw signal to the MD5 signature
-        if let Some(md5) = &mut self.md5 {
-            let bytes_per_sample = (self.shared.s.bits_per_sample as usize + 7) / 8;
-            let len = pack_for_md5(&self.bufs.integer_signal, blocksize as usize, bytes_per_sample, &mut self.md5_buf);
-            md5.update(&self.md5_buf[..len]);
-        }
+        //
+        // (C hashes the block here. This packs its bytes here, before the encoding changes
+        // the buffers, and leaves the hashing to be done during the encoding where a kernel
+        // can fit it in; what is left over is hashed when `hashing` is dropped.)
+        let mut hashing = match &mut self.md5 {
+            Some(md5) => {
+                let bytes_per_sample = (self.shared.s.bits_per_sample as usize + 7) / 8;
+                let len =
+                    pack_for_md5(&self.bufs.integer_signal, blocksize as usize, bytes_per_sample, &mut self.md5_buf);
+                Some(md5.defer(&self.md5_buf[..len]))
+            }
+            None => None,
+        };
 
         // Process the frame header and subframes into the frame bitbuffer
         self.frame.clear();
-        if !frame::process_subframes(&self.shared, &mut self.bufs, &mut self.frame, self.current_frame_number) {
+        let framed = frame::process_subframes(
+            &self.shared,
+            &mut self.bufs,
+            &mut self.frame,
+            self.current_frame_number,
+            hashing.as_mut(),
+        );
+        drop(hashing);
+        if !framed {
             return Err(FRAMING_ERROR);
         }
 

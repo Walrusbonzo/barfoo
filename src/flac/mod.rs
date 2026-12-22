@@ -31,3 +31,6 @@ pub mod metadata_edit;
 
 pub use error::{Error, Result};
 pub use format::{MetadataBlock, Picture, SeekPoint, StreamInfo, VorbisComment};
+/// The MD5 hasher the decoder and the encoder use for the audio, for a caller that checks
+/// audio of its own against a stream's.
+pub use md5::Md5;

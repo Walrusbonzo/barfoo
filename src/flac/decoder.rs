@@ -10,7 +10,7 @@
 //! Decoding native FLAC streams.
 //!
 //! ```no_run
-//! use flac_codec::decoder::{Decoder, Justify};
+//! use crate::flac::decoder::{Decoder, Justify};
 //!
 //! let file = std::fs::File::open("music.flac")?;
 //! let mut decoder = Decoder::new(file)?;
@@ -21,7 +21,7 @@
 //!     # let _ = (block, &info);
 //!     samples.clear();
 //! }
-//! # Ok::<(), flac_codec::Error>(())
+//! # Ok::<(), crate::flac::Error>(())
 //! ```
 //!
 //! # How this follows libFLAC
