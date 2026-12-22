@@ -7,12 +7,12 @@ set -eu
 cd "$(dirname "$0")"
 home=${HOME%/}
 export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }--remap-path-prefix=$home=~"
-cargo build --release --locked "$@"
 
-# Where cargo put it, unless told otherwise by --target or --target-dir.
-out=${CARGO_TARGET_DIR:-target}/release/barfoo
-if grep -aqF "$home/" "$out"; then
-    echo "build.sh: $out still contains $home" >&2
-    exit 1
-fi
+# cargo says where it put the program, which --target, --target-dir and its settings change.
+log=$(mktemp)
+trap 'rm -f "$log"' EXIT
+cargo build --release --locked --message-format=json-render-diagnostics "$@" > "$log"
+out=$(sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' "$log" | tail -n 1)
+[ -f "$out" ] || { echo "build.sh: cargo built no program" >&2; exit 1; }
+./check-personal.sh "$out"
 echo "Built $out"

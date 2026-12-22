@@ -1,6 +1,6 @@
 #!/bin/sh
 # Signs the release APK (gradle assembleRelease, in android/) with barfoo's release key and
-# puts it in dist/barfoo-<version>.apk.
+# puts it in dist/barfoo-<version>.apk. Stops if the APK holds the path of a home folder.
 #
 #   android/native/sign-release.sh
 #
@@ -20,6 +20,7 @@ OUT=$REPO/dist/barfoo-$VERSION.apk
 
 [ -f "$IN" ] || { echo "No release build: run gradle assembleRelease in android/ first." >&2; exit 1; }
 [ -f "$KS" ] || { echo "No key at $KS" >&2; exit 1; }
+"$REPO/check-personal.sh" "$IN"
 mkdir -p "$REPO/dist"
 ALIGNED=$(mktemp --suffix=.apk)
 trap 'rm -f "$ALIGNED"' EXIT

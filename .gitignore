@@ -5,3 +5,4 @@
 /android/local.properties
 /dist
 /android/app/src/main/jniLibs
+/android/app/src/debug/jniLibs

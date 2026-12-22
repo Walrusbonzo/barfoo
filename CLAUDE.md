@@ -11,6 +11,8 @@ FFmpeg shared libraries (`libavcodec`, `libavformat`, `libavutil`, `libswresampl
 - The binary is not portable to systems without a compatible FFmpeg.
 - Make release builds with `./build.sh` (arguments go to cargo). A plain `cargo build --release`
   puts the home folder's path into the binary, in the crates' panic messages.
+- `./check-personal.sh <files>` fails when a file, or an APK's contents, names a home folder.
+  `build.sh`, `package.sh`, `build-engine.sh` (release) and `sign-release.sh` all run it.
 - `./package.sh` makes the archive to give away, with [linux/README.txt](linux/README.txt) inside.
 - Don't make FFmpeg static or add heavy crates without asking: keep the binary small. External tools (curl, ffmpeg, metaflac, flac, wavpack, lame) are run as subprocesses.
 
@@ -123,9 +125,11 @@ with `BARFOO_LISTEN=127.0.0.1` (no mDNS, and the API can't be reached from the n
 `BARFOO_OUTPUT=pipewire`; the app's usual screens drive it over the same API.
 
 - Build: `android/native/build-deps.sh <abi>` once (FFmpeg, libbluray, libsoxr, libsmb2 and
-  libnfs into `~/Android/barfoo-deps`), then `android/native/build-engine.sh <abi> [release]`,
+  libnfs into `~/Android/barfoo-deps`), then `android/native/build-engine.sh <abi> [debug]`,
   then Gradle. ABIs: `arm64-v8a` (devices), `x86_64` (emulator). Needs rustup's toolchain in
   `~/.cargo/bin`: the system Rust has no Android std.
+- The release engine goes to `src/main/jniLibs`, a debug one to `src/debug/jniLibs`, which only
+  debug APKs take, so a release APK never holds a debug engine.
 - Release APK: `gradle assembleRelease` in android/, then `android/native/sign-release.sh`, which
   signs it with `~/.android/barfoo-release.p12` into `dist/barfoo-<version>.apk`. apksigner asks
   for the key's password (the user types it; never ask for it). The Pixel runs release
