@@ -60,7 +60,11 @@ a narrower set than FFmpeg can decode.
   else a copy that replaces the file. The time of change is kept. Metadata that can't be read
   with certainty is an error before anything is written.
 - `barfoo verify <files>` checks decoding against the files' MD5s. SIMD is chosen at run time on
-  x86-64; ARM takes the portable path, which has only been compiled for it, not run.
+  x86-64; ARM takes the portable path. The arm64 Android build, run on the x86_64 emulator
+  (which translates ARM code), decodes, seeks, encodes and edits tags bit for bit as Linux does
+  (2026-12-22). Not run on a real ARM processor, and its speed there isn't known.
+- A stream cut from a longer one keeps that one's frame numbers: where the length isn't given,
+  positions and seeks count from the first frame (`Flac::first`).
 
 ## Configuration
 
@@ -207,5 +211,10 @@ with `BARFOO_LISTEN=127.0.0.1` (no mDNS, and the API can't be reached from the n
   colours, which can be too faint: keep white text on the primary blue at 4.5:1 or better.
 - Code that checks a track's file is there uses `vfs::exists`, not `Path::exists`, or every
   file on a share looks missing.
-- Not on Android yet: the helper programs (conversion, tag writing). FLAC needs none of them, but
-  converting to it and editing its tags haven't been tried there.
+- Not on Android yet: the helper programs (conversion, tag writing). FLAC needs none of them:
+  converting to it and editing its tags work there from the command line (`barfoo convert`, `tag`,
+  `util`), but the app has no screens for them.
+- Running the arm64 engine by hand on the x86_64 emulator: the translator ignores
+  `LD_LIBRARY_PATH`, so link a test build with `-C link-arg=-Wl,-rpath,<folder on the device>`.
+  `barfoo convert` often crashes there as it exits, in `libndk_translation.so`, after its files are
+  finished: that is the translator, not barfoo.
