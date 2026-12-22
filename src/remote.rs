@@ -8,11 +8,11 @@ use crate::db::Db;
 use crate::dlna::Device;
 use crate::engine::{Cmd, Event, Out, PhoneState, PhoneStream, Player};
 use crate::formattest;
-use crate::httpd::Quality;
+use crate::httpd::{head_line, Quality, MAX_HEADERS};
 use crate::profile::{Answer, Options};
 use crate::track::Track;
 use serde_json::{json, Value};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
@@ -176,20 +176,38 @@ fn advertise(port: u16) -> Result<mdns_sd::ServiceDaemon, mdns_sd::Error> {
     Ok(daemon)
 }
 
+/// Largest request body taken; a longer one is answered with 413.
+const MAX_BODY: usize = 1 << 20;
+
 fn serve(conn: TcpStream, tx: &Sender<Request>) {
     let _ = conn.set_read_timeout(Some(Duration::from_secs(10)));
     let mut rd = BufReader::new(&conn);
-    let mut line = String::new();
-    if rd.read_line(&mut line).is_err() {
-        return;
-    }
+    let reply = |code: &str, out: Value| {
+        let out = out.to_string();
+        let mut w = &conn;
+        let _ = write!(w, "HTTP/1.1 {code}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{out}", out.len());
+    };
+    // A line longer than httpd's MAX_LINE, or more than MAX_HEADERS header lines.
+    let too_large = || reply("431 Request Header Fields Too Large", json!({ "error": "request head too large" }));
+    let line = match head_line(&mut rd) {
+        Ok(Some(line)) => line,
+        Ok(None) => return too_large(),
+        Err(_) => return,
+    };
     let mut parts = line.split_whitespace();
     let (Some(method), Some(path)) = (parts.next().map(str::to_string), parts.next().map(str::to_string)) else { return };
     let mut len = 0usize;
-    loop {
-        let mut h = String::new();
-        if rd.read_line(&mut h).unwrap_or(0) == 0 || h.trim().is_empty() {
+    for n in 0.. {
+        let h = match head_line(&mut rd) {
+            Ok(Some(h)) => h,
+            Ok(None) => return too_large(),
+            Err(_) => break,
+        };
+        if h.trim().is_empty() {
             break;
+        }
+        if n == MAX_HEADERS {
+            return too_large();
         }
         if let Some((k, v)) = h.split_once(':') {
             if k.eq_ignore_ascii_case("content-length") {
@@ -197,7 +215,10 @@ fn serve(conn: TcpStream, tx: &Sender<Request>) {
             }
         }
     }
-    let mut body = vec![0u8; len.min(1 << 20)];
+    if len > MAX_BODY {
+        return reply("413 Content Too Large", json!({ "error": format!("request body over {MAX_BODY} bytes") }));
+    }
+    let mut body = vec![0u8; len];
     if rd.read_exact(&mut body).is_err() {
         return;
     }
@@ -206,9 +227,7 @@ fn serve(conn: TcpStream, tx: &Sender<Request>) {
         Ok(v) => ("200 OK", v),
         Err(e) => ("400 Bad Request", json!({ "error": e })),
     };
-    let out = out.to_string();
-    let mut w = &conn;
-    let _ = write!(w, "HTTP/1.1 {code}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{out}", out.len());
+    reply(code, out);
 }
 
 fn route(method: &str, path: &str, body: &Value, tx: &Sender<Request>) -> Reply {
@@ -393,14 +412,21 @@ fn allowed(path: &str) -> Result<PathBuf, String> {
         let path = path.trim_end_matches('/');
         let inside = crate::config::library().iter().any(|r| {
             let r = r.to_string_lossy();
-            let r = r.trim_end_matches('/');
-            path.eq_ignore_ascii_case(r) || (path.len() > r.len() && path[..r.len()].eq_ignore_ascii_case(r) && path.as_bytes()[r.len()] == b'/')
+            within(path, r.trim_end_matches('/'))
         });
         return if inside && !path.split('/').any(|c| c == "..") { Ok(PathBuf::from(path)) } else { Err(format!("{path} is outside the library")) };
     }
     let real = Path::new(path).canonicalize().map_err(|e| format!("{path}: {e}"))?;
     let inside = crate::config::library().iter().filter_map(|r| r.canonicalize().ok()).any(|r| real.starts_with(r));
     if inside { Ok(plain(real)) } else { Err(format!("{path} is outside the library")) }
+}
+
+/// A share path that is `root` or inside it, ignoring ASCII case. Compares bytes: the path
+/// comes from the app and can hold any characters, and slicing it at the root's length would
+/// panic inside a multi-byte one.
+fn within(path: &str, root: &str) -> bool {
+    let (p, r) = (path.as_bytes(), root.as_bytes());
+    p.eq_ignore_ascii_case(r) || (p.len() > r.len() && p[..r.len()].eq_ignore_ascii_case(r) && p[r.len()] == b'/')
 }
 
 /// Windows returns canonical paths in their `\\?\` form, which FFmpeg and libbluray may not open:
@@ -681,6 +707,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn share_roots() {
+        // In each pair the root's length falls inside a multi-byte character of the path.
+        for (path, root) in [("smb://nas/music/宇多田ヒカル", "smb://nas/classical/Bach"), ("smb://nas/muéé", "smb://nas/music")] {
+            assert!(!path.is_char_boundary(root.len()));
+            assert!(!within(path, root), "{path} in {root}");
+        }
+        assert!(within("smb://nas/music/宇多田ヒカル", "smb://nas/music"));
+        assert!(within("SMB://NAS/Music", "smb://nas/music"));
+        assert!(!within("smb://nas/musicals", "smb://nas/music"));
+        assert!(!within("smb://nas", "smb://nas/music"));
+    }
+
+    #[test]
     fn search_hits() {
         let t = |artist: &str, title: &str| Track { artist: artist.into(), title: title.into(), ..Default::default() };
         let mut hits = Hits::default();
@@ -695,5 +734,50 @@ mod tests {
         assert_eq!(v["hits"].as_array().unwrap().len(), SEARCH_SHOWN);
         assert_eq!((v["hits"][1]["playlist"].as_i64(), v["hits"][1]["index"].as_u64()), (Some(7), Some(2)));
         assert_eq!(v["hits"][0]["track"]["title"], "Time");
+    }
+
+    /// `serve` answering `request` over a socket on 127.0.0.1, with no player behind it.
+    fn exchange(request: &[u8]) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let conn = listener.accept().unwrap().0;
+        std::thread::spawn(move || {
+            let (tx, player) = channel();
+            drop(player);
+            serve(conn, &tx);
+        });
+        let _ = client.write_all(request);
+        client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut reply = Vec::new();
+        let _ = client.read_to_end(&mut reply);
+        String::from_utf8_lossy(&reply).into_owned()
+    }
+
+    #[test]
+    fn request_heads_over_the_limits_get_431() {
+        let long = "a".repeat(crate::httpd::MAX_LINE);
+        for request in [
+            format!("POST /api/stop HTTP/1.1\r\nX-Long: {long}\r\n\r\n"),
+            format!("POST /api/{long} HTTP/1.1\r\n\r\n"),
+            format!("POST /api/stop HTTP/1.1\r\n{}\r\n", "X-A: b\r\n".repeat(MAX_HEADERS + 1)),
+        ] {
+            let reply = exchange(request.as_bytes());
+            assert!(reply.starts_with("HTTP/1.1 431 "), "{reply}");
+        }
+        // Within them, the call is made (and finds no player).
+        let at = format!("POST /api/stop HTTP/1.1\r\nX-Long: {}\r\n{}\r\n", &long[10..], "X-A: b\r\n".repeat(MAX_HEADERS - 1));
+        let reply = exchange(at.as_bytes());
+        assert!(reply.starts_with("HTTP/1.1 400 ") && reply.contains("player has gone away"), "{reply}");
+    }
+
+    #[test]
+    fn bodies_over_the_limit_get_413() {
+        let reply = exchange(format!("POST /api/stop HTTP/1.1\r\nContent-Length: {}\r\n\r\n", MAX_BODY + 1).as_bytes());
+        assert!(reply.starts_with("HTTP/1.1 413 "), "{reply}");
+        // A body within it is read and the call made: a seek with its position gets as far as
+        // the player.
+        let body = r#"{"position": 1.5}"#;
+        let reply = exchange(format!("POST /api/seek HTTP/1.1\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes());
+        assert!(reply.starts_with("HTTP/1.1 400 ") && reply.contains("player has gone away"), "{reply}");
     }
 }

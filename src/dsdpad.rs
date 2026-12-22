@@ -54,10 +54,18 @@ fn be64(d: &[u8], o: usize) -> u64 {
     u64::from_be_bytes(d[o..o + 8].try_into().unwrap())
 }
 
+/// Where the DFF chunk after the one at `pos` with a body of `size` bytes starts (an odd
+/// body is followed by a pad byte); None when the body runs past `limit`.
+fn next_chunk(pos: u64, size: u64, limit: u64) -> Option<u64> {
+    let end = pos.checked_add(12)?.checked_add(size)?;
+    (end <= limit).then_some(end)?.checked_add(size & 1)
+}
+
 impl Dsd51 {
     /// Some only for uncompressed DSD64 with 3, 4 or 5 channels.
     pub fn open(path: &str) -> Result<Option<Self>> {
         let mut file = File::open(path)?;
+        let file_len = file.len()?;
         let mut head = vec![0u8; 4096];
         let n = file.read(&mut head)?;
         head.truncate(n);
@@ -69,38 +77,44 @@ impl Dsd51 {
             if !(3..=5).contains(&channels) || freq != 2_822_400 || bits != 1 || block as usize != BLOCK || &head[80..84] != b"data" {
                 return Ok(None);
             }
-            (Layout::Dsf, 92u64, (le64(&head, 84).saturating_sub(12)) / channels as u64, le64(&head, 64), channels as usize)
+            // The audio the file holds, whatever the data chunk's size and the sample count say.
+            let per_channel = le64(&head, 84).saturating_sub(12).min(file_len.saturating_sub(92)) / channels as u64;
+            (Layout::Dsf, 92u64, per_channel, le64(&head, 64).min(per_channel * 8), channels as usize)
         } else if &head[..4] == b"FRM8" && &head[12..16] == b"DSD " {
             let (mut pos, mut channels, mut freq, mut plain, mut data) = (16usize, 0u16, 0u32, false, None);
             while pos + 12 <= head.len() {
-                let (id, size) = (&head[pos..pos + 4], be64(&head, pos + 4) as usize);
+                let (id, size) = (&head[pos..pos + 4], be64(&head, pos + 4));
                 match id {
                     b"PROP" => {
-                        let end = (pos + 12 + size).min(head.len());
+                        let end = (pos as u64 + 12).saturating_add(size).min(head.len() as u64) as usize;
                         let mut p = pos + 16;
                         while p + 12 <= end {
-                            let (sid, ssize) = (&head[p..p + 4], be64(&head, p + 4) as usize);
+                            let (sid, ssize) = (&head[p..p + 4], be64(&head, p + 4));
                             match sid {
                                 b"FS  " if p + 16 <= end => freq = u32::from_be_bytes(head[p + 12..p + 16].try_into().unwrap()),
                                 b"CHNL" if p + 14 <= end => channels = u16::from_be_bytes([head[p + 12], head[p + 13]]),
                                 b"CMPR" if p + 16 <= end => plain = &head[p + 12..p + 16] == b"DSD ",
                                 _ => {}
                             }
-                            p += 12 + ssize + (ssize & 1);
+                            let Some(next) = next_chunk(p as u64, ssize, end as u64) else { break };
+                            p = next as usize;
                         }
                     }
                     b"DSD " => {
-                        data = Some((pos as u64 + 12, size as u64));
+                        data = Some((pos as u64 + 12, size));
                         break;
                     }
                     _ => {}
                 }
-                pos += 12 + size + (size & 1);
+                let Some(next) = next_chunk(pos as u64, size, head.len() as u64) else { break };
+                pos = next as usize;
             }
             let Some((off, size)) = data else { return Ok(None) };
             if !(3..=5).contains(&channels) || freq != 2_822_400 || !plain {
                 return Ok(None);
             }
+            // The audio the file holds, whatever the DSD chunk's size says.
+            let size = size.min(file_len.saturating_sub(off));
             (Layout::Dff, off, size / channels as u64, size / channels as u64 * 8, channels as usize)
         } else {
             return Ok(None);
@@ -194,6 +208,9 @@ impl Dsd51 {
 
 /// Bytes per channel in one 1/75 s frame of DSD64.
 const FRAME: usize = 4704;
+/// Longest DST frame read from a DFF: 37 times a frame of six channels unpacked. A longer one
+/// is damage, and goes out as silence without being read.
+const MAX_PACKED: usize = 1 << 20;
 
 fn dsf_header(channels: u32, samples: u64, data_len: u64) -> Vec<u8> {
     let mut h = Vec::with_capacity(HEADER);
@@ -243,7 +260,9 @@ pub fn span_offsets(path: &str, first: u32, last: u32) -> Result<Vec<(u32, f64)>
     for sub in first..=last {
         let (_, t) = disc.locate(sub)?;
         let (from, _) = sacd_span(area, t, t);
-        out.push((sub, (from - origin) as f64 * 8.0 / area.dsd_rate as f64));
+        // A damaged TOC can put a later track before the first: it has no place in the DSF.
+        let Some(at) = from.checked_sub(origin) else { bail!("SACD track {sub} starts before track {first}") };
+        out.push((sub, at as f64 * 8.0 / area.dsd_rate as f64));
     }
     Ok(out)
 }
@@ -364,12 +383,16 @@ impl DsfStream {
             },
             Frames::DffDst { file, index: table, dst } => {
                 if let Some((off, len)) = table.get(index as usize) {
-                    let mut packed = vec![0u8; *len as usize];
-                    file.seek(SeekFrom::Start(*off))?;
-                    file.read_exact(&mut packed)?;
-                    if dst.decode(&packed, &mut dsd).is_err() {
-                        dsd.fill(SILENCE);
+                    if *len as usize > MAX_PACKED {
                         self.bad.insert(index);
+                    } else {
+                        let mut packed = vec![0u8; *len as usize];
+                        file.seek(SeekFrom::Start(*off))?;
+                        file.read_exact(&mut packed)?;
+                        if dst.decode(&packed, &mut dsd).is_err() {
+                            dsd.fill(SILENCE);
+                            self.bad.insert(index);
+                        }
                     }
                 }
             }
@@ -451,42 +474,311 @@ fn dff_dst_index(path: &str) -> Result<Option<(File, Vec<(u64, u32)>, usize)>> {
                 file.read_exact(&mut prop)?;
                 let mut p = 4;
                 while p + 12 <= prop.len() {
-                    let (sid, slen) = (&prop[p..p + 4], be64(&prop, p + 4) as usize);
+                    let (sid, slen) = (&prop[p..p + 4], be64(&prop, p + 4));
                     match sid {
                         b"FS  " if p + 16 <= prop.len() => freq = u32::from_be_bytes(prop[p + 12..p + 16].try_into().unwrap()),
                         b"CHNL" if p + 14 <= prop.len() => channels = u16::from_be_bytes([prop[p + 12], prop[p + 13]]) as usize,
                         b"CMPR" if p + 16 <= prop.len() => is_dst = &prop[p + 12..p + 16] == b"DST ",
                         _ => {}
                     }
-                    p += 12 + slen + (slen & 1);
+                    let Some(next) = next_chunk(p as u64, slen, prop.len() as u64) else { break };
+                    p = next as usize;
                 }
             }
             b"DST " => dst_chunk = Some((pos + 12, len)),
-            b"DSTI" => {
+            // An index that runs past the end of the file is left unread, and the frames are
+            // found by walking them.
+            b"DSTI" if len <= size.saturating_sub(pos + 12) => {
                 let mut raw = vec![0u8; len as usize];
                 file.read_exact(&mut raw)?;
                 index = raw.chunks_exact(12).map(|e| (be64(e, 0), u32::from_be_bytes(e[8..12].try_into().unwrap()))).collect();
             }
             _ => {}
         }
-        pos += 12 + len + (len & 1);
-        if pos >= size {
-            break;
+        // The walk ends with a chunk that ends at or past the end of the file.
+        match next_chunk(pos, len, size) {
+            Some(next) if next < size => pos = next,
+            _ => break,
         }
     }
     let Some((start, len)) = dst_chunk else { return Ok(None) };
-    if !is_dst || freq != 2_822_400 {
+    // Two to six channels, as the DSF carries them; the decoder takes no more than six.
+    if !is_dst || freq != 2_822_400 || !(2..=6).contains(&channels) {
         return Ok(None);
     }
     if index.is_empty() {
-        let (mut p, end) = (start, start + len);
+        // The frames the file holds, whatever the DST chunk's length says; a frame cut off by
+        // the end of the chunk or the file ends the walk.
+        let (mut p, end) = (start, start + len.min(size.saturating_sub(start)));
         while p + 12 <= end {
             let Some((id, n)) = chunk(&mut file, p) else { break };
+            let Some(next) = next_chunk(p, n, end) else { break };
             if &id == b"DSTF" {
                 index.push((p + 12, n as u32));
             }
-            p += 12 + n + (n & 1);
+            p = next;
         }
     }
     Ok(Some((file, index, channels)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A chunk size that takes `12 + size` round to 0.
+    const WRAPS: u64 = u64::MAX - 11;
+
+    /// A file in the temp folder for one test, removed when the test ends.
+    struct Temp(std::path::PathBuf);
+
+    impl Temp {
+        fn new(name: &str, bytes: &[u8]) -> Self {
+            let path = std::env::temp_dir().join(format!("barfoo-dsdpad-{}-{name}", std::process::id()));
+            std::fs::write(&path, bytes).unwrap();
+            Temp(path)
+        }
+
+        fn path(&self) -> String {
+            self.0.to_string_lossy().into_owned()
+        }
+    }
+
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    /// A DFF chunk with `size` in its size field, whatever the length of `body`.
+    fn sized(id: &[u8; 4], size: u64, body: &[u8]) -> Vec<u8> {
+        [&id[..], &size.to_be_bytes(), body].concat()
+    }
+
+    /// A DFF chunk, padded to an even length.
+    fn chunk(id: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut c = sized(id, body.len() as u64, body);
+        if body.len() % 2 == 1 {
+            c.push(0);
+        }
+        c
+    }
+
+    /// The body of a DSD64 PROP chunk with `channels` and compression `cmpr`, then `extra`.
+    fn prop_body(channels: u16, cmpr: &[u8; 4], extra: &[u8]) -> Vec<u8> {
+        let ids: Vec<u8> = (0..channels).flat_map(|_| *b"C   ").collect();
+        [
+            &b"SND "[..],
+            &chunk(b"FS  ", &2_822_400u32.to_be_bytes()),
+            &chunk(b"CHNL", &[&channels.to_be_bytes()[..], &ids].concat()),
+            &chunk(b"CMPR", &[&cmpr[..], b"\x0bunspecified"].concat()),
+            extra,
+        ]
+        .concat()
+    }
+
+    fn prop(channels: u16, cmpr: &[u8; 4]) -> Vec<u8> {
+        chunk(b"PROP", &prop_body(channels, cmpr, &[]))
+    }
+
+    /// A DFF holding FVER and then `chunks`.
+    fn dff(chunks: &[Vec<u8>]) -> Vec<u8> {
+        let body = [b"DSD ".to_vec(), chunk(b"FVER", &[1, 5, 0, 0]), chunks.concat()].concat();
+        sized(b"FRM8", body.len() as u64, &body)
+    }
+
+    /// The byte channel `c` of the test audio is made of.
+    fn byte(c: usize) -> u8 {
+        0x11 * (c as u8 + 1)
+    }
+
+    /// `frames` bytes of each of `channels`, interleaved as in a DFF.
+    fn interleaved(channels: usize, frames: usize) -> Vec<u8> {
+        (0..frames * channels).map(|i| byte(i % channels)).collect()
+    }
+
+    /// The body of a stereo DST chunk: one frame, stored as plain DSD, then `extra`.
+    fn dst_body(extra: &[u8]) -> Vec<u8> {
+        let frame = [&[0u8][..], &interleaved(2, FRAME)].concat();
+        [chunk(b"FRTE", &[0, 0, 0, 1, 0, 75]), chunk(b"DSTF", &frame), extra.to_vec()].concat()
+    }
+
+    /// The audio of a stereo DSF made of one frame whose bytes in channel `c` are `b(c)`.
+    fn stereo_dsf(b: impl Fn(usize) -> u8) -> Vec<u8> {
+        let mut want = Vec::new();
+        for n in [BLOCK, FRAME - BLOCK] {
+            for c in 0..2 {
+                want.extend(vec![b(c).reverse_bits(); n]);
+                want.extend(vec![SILENCE; BLOCK - n]);
+            }
+        }
+        want
+    }
+
+    /// The stereo DST DFF at `path` goes out as a DSF of its one frame.
+    fn check_stereo(path: &str) {
+        let mut s = DsfStream::open(path, 0).unwrap().expect("sent as DSD");
+        assert_eq!((s.channels(), s.len()), ((2, 2), HEADER as u64 + 4 * BLOCK as u64));
+        let mut out = Vec::new();
+        s.write_range(0, s.len(), &mut out).unwrap();
+        assert!(out[HEADER..] == stereo_dsf(byte)[..], "the frame's audio");
+    }
+
+    #[test]
+    fn dsd51_dff_chunk_running_past_the_end_ends_the_walk() {
+        let f = Temp::new("chunk.dff", &dff(&[prop(3, b"DSD "), sized(b"COMT", WRAPS, &[]), chunk(b"DSD ", &interleaved(3, 100))]));
+        assert!(matches!(Dsd51::open(&f.path()), Ok(None)));
+    }
+
+    #[test]
+    fn dsd51_dff_property_running_past_the_end_ends_the_walk() {
+        let props = chunk(b"PROP", &prop_body(3, b"DSD ", &sized(b"ABSS", WRAPS, &[])));
+        let f = Temp::new("property.dff", &dff(&[props, chunk(b"DSD ", &interleaved(3, 100))]));
+        let d = Dsd51::open(&f.path()).unwrap().expect("3.0 DSD");
+        assert_eq!((d.per_channel, d.len()), (100, HEADER as u64 + 6 * BLOCK as u64));
+    }
+
+    #[test]
+    fn dsd51_dff_prop_running_past_the_end() {
+        let props = sized(b"PROP", WRAPS, &prop_body(3, b"DSD ", &[]));
+        let f = Temp::new("prop.dff", &dff(&[props, chunk(b"DSD ", &interleaved(3, 100))]));
+        assert!(matches!(Dsd51::open(&f.path()), Ok(None)));
+    }
+
+    /// A DSD chunk longer than the file: the audio is what the file holds.
+    #[test]
+    fn dsd51_dff_audio_is_what_the_file_holds() {
+        let f = Temp::new("long.dff", &dff(&[prop(3, b"DSD "), sized(b"DSD ", u64::MAX, &interleaved(3, 100))]));
+        let mut d = Dsd51::open(&f.path()).unwrap().expect("3.0 DSD");
+        assert_eq!(d.len(), HEADER as u64 + 6 * BLOCK as u64);
+        let mut out = Vec::new();
+        d.write_range(0, d.len(), &mut out).unwrap();
+        assert_eq!(le64(&out, 64), 800, "samples");
+        let mut want = Vec::new();
+        for slot in 0..6 {
+            let n = if slot < 3 { 100 } else { 0 };
+            want.extend(vec![byte(slot).reverse_bits(); n]);
+            want.extend(vec![SILENCE; BLOCK - n]);
+        }
+        assert!(out[HEADER..] == want[..], "the audio, then silence");
+    }
+
+    /// A DSF data chunk longer than the file: the audio is what the file holds.
+    #[test]
+    fn dsd51_dsf_audio_is_what_the_file_holds() {
+        let data: Vec<u8> = (0..3).flat_map(|c| vec![byte(c); BLOCK]).collect();
+        let mut dsf = b"DSD ".to_vec();
+        for v in [28, 92 + data.len() as u64, 0] {
+            dsf.extend(v.to_le_bytes());
+        }
+        dsf.extend(b"fmt ");
+        dsf.extend(52u64.to_le_bytes());
+        for v in [1u32, 0, 3, 3, 2_822_400, 1] {
+            dsf.extend(v.to_le_bytes());
+        }
+        dsf.extend(u64::MAX.to_le_bytes()); // samples
+        dsf.extend((BLOCK as u32).to_le_bytes());
+        dsf.extend(0u32.to_le_bytes());
+        dsf.extend(b"data");
+        dsf.extend(u64::MAX.to_le_bytes());
+        dsf.extend(&data);
+        let f = Temp::new("long.dsf", &dsf);
+        let mut d = Dsd51::open(&f.path()).unwrap().expect("3.0 DSD");
+        assert_eq!(d.len(), HEADER as u64 + 6 * BLOCK as u64);
+        let mut out = Vec::new();
+        d.write_range(0, d.len(), &mut out).unwrap();
+        assert_eq!(le64(&out, 64), 8 * BLOCK as u64, "samples");
+        let want: Vec<u8> = [byte(0), byte(1), byte(2), SILENCE, SILENCE, SILENCE].iter().flat_map(|b| vec![*b; BLOCK]).collect();
+        assert!(out[HEADER..] == want[..], "the three channels, then silence");
+    }
+
+    #[test]
+    fn dst_dff_chunk_running_past_the_end_ends_the_walk() {
+        let f = Temp::new("comt.dff", &dff(&[prop(2, b"DST "), chunk(b"DST ", &dst_body(&[])), sized(b"COMT", WRAPS, &[])]));
+        check_stereo(&f.path());
+    }
+
+    #[test]
+    fn dst_dff_property_running_past_the_end_ends_the_walk() {
+        let props = chunk(b"PROP", &prop_body(2, b"DST ", &sized(b"ABSS", WRAPS, &[])));
+        let f = Temp::new("dstprop.dff", &dff(&[props, chunk(b"DST ", &dst_body(&[]))]));
+        check_stereo(&f.path());
+    }
+
+    #[test]
+    fn dst_dff_frame_running_past_the_end_ends_the_walk() {
+        let f = Temp::new("frame.dff", &dff(&[prop(2, b"DST "), chunk(b"DST ", &dst_body(&sized(b"DSTF", WRAPS, &[])))]));
+        check_stereo(&f.path());
+    }
+
+    #[test]
+    fn dst_dff_chunk_longer_than_the_file() {
+        let f = Temp::new("dstlong.dff", &dff(&[prop(2, b"DST "), sized(b"DST ", u64::MAX, &dst_body(&[]))]));
+        check_stereo(&f.path());
+    }
+
+    /// An index chunk longer than the file is left unread: the frames are walked instead.
+    #[test]
+    fn dst_dff_index_running_past_the_end_is_not_read() {
+        let f = Temp::new("dsti.dff", &dff(&[prop(2, b"DST "), chunk(b"DST ", &dst_body(&[])), sized(b"DSTI", 1 << 40, &[])]));
+        check_stereo(&f.path());
+    }
+
+    #[test]
+    fn dst_dff_frame_too_long_to_read_goes_out_as_silence() {
+        let start = dff(&[prop(2, b"DST "), chunk(b"DST ", &dst_body(&[]))]);
+        let at = start.windows(4).position(|w| w == b"DSTF").unwrap() as u64 + 12;
+        let index = chunk(b"DSTI", &[&at.to_be_bytes()[..], &u32::MAX.to_be_bytes()].concat());
+        let f = Temp::new("dstilen.dff", &dff(&[prop(2, b"DST "), chunk(b"DST ", &dst_body(&[])), index]));
+        let mut s = DsfStream::open(&f.path(), 0).unwrap().expect("sent as DSD");
+        let mut out = Vec::new();
+        s.write_range(0, s.len(), &mut out).unwrap();
+        // Taken, so that dropping the stream doesn't report it.
+        let bad = std::mem::take(&mut s.bad);
+        assert_eq!(bad.into_iter().collect::<Vec<_>>(), [0]);
+        assert!(out[HEADER..] == stereo_dsf(|_| SILENCE)[..], "silence");
+    }
+
+    #[test]
+    fn dst_dff_with_seven_channels_is_not_sent_as_dsd() {
+        let f = Temp::new("seven.dff", &dff(&[prop(7, b"DST "), chunk(b"DST ", &dst_body(&[]))]));
+        assert!(matches!(DsfStream::open(&f.path(), 0), Ok(None)));
+    }
+
+    /// An SACD image with a stereo area of DSD64 whose tracks start at `starts` (minutes,
+    /// seconds, frames) and last 10 s.
+    fn sacd_iso(starts: &[[u8; 3]]) -> Vec<u8> {
+        const LSN: usize = 2048;
+        let mut iso = vec![0u8; 523 * LSN];
+        let toc = &mut iso[510 * LSN..];
+        toc[..8].copy_from_slice(b"SACDMTOC");
+        // The stereo area's TOC: 3 sectors from 520.
+        toc[64..68].copy_from_slice(&520u32.to_be_bytes());
+        toc[84..86].copy_from_slice(&3u16.to_be_bytes());
+        let area = &mut iso[520 * LSN..];
+        area[..8].copy_from_slice(b"TWOCHTOC");
+        area[10..12].copy_from_slice(&3u16.to_be_bytes());
+        area[21] = 2; // plain DSD
+        area[32] = 2; // channels
+        area[69] = starts.len() as u8;
+        iso[521 * LSN..][..8].copy_from_slice(b"SACDTRL1");
+        let times = &mut iso[522 * LSN..];
+        times[..8].copy_from_slice(b"SACDTRL2");
+        for (i, start) in starts.iter().enumerate() {
+            times[8 + 4 * i..11 + 4 * i].copy_from_slice(start);
+            times[1028 + 4 * i + 1] = 10;
+        }
+        iso
+    }
+
+    #[test]
+    fn span_offsets_of_a_track_before_the_first() {
+        let good = Temp::new("good.iso", &sacd_iso(&[[0, 2, 0], [0, 10, 0]]));
+        let o = span_offsets(&good.path(), 1, 2).unwrap();
+        assert!(o.len() == 2 && o[0] == (1, 0.0) && o[1].0 == 2 && (o[1].1 - 8.0).abs() < 0.01, "{o:?}");
+        // A damaged TOC that puts the second track before the first.
+        let bad = Temp::new("bad.iso", &sacd_iso(&[[0, 10, 0], [0, 2, 0]]));
+        let e = span_offsets(&bad.path(), 1, 2).unwrap_err();
+        assert!(e.to_string().contains("starts before"), "{e}");
+    }
 }

@@ -165,7 +165,8 @@ fn parse_pack(s: &[u8]) -> Option<Packet<'_>> {
             if p + 4 <= end && (s[p] == 0xa0 || s[p] == 0xa1) {
                 let hl = s[p + 3] as usize;
                 if p + 4 + hl <= end {
-                    let pts = (s[i + 7] & 0x80 != 0).then(|| {
+                    // The PTS is read only when its five bytes lie inside the packet.
+                    let pts = (s[i + 7] & 0x80 != 0 && i + 14 <= end).then(|| {
                         let b = &s[i + 9..i + 14];
                         ((b[0] as u64 >> 1) & 7) << 30
                             | (b[1] as u64) << 22
@@ -182,6 +183,11 @@ fn parse_pack(s: &[u8]) -> Option<Packet<'_>> {
     None
 }
 
+/// Most sectors of AUDIO_TS.IFO read (1 MiB): far more than a real one holds, so a real one
+/// is read whole and the disc's identity stays the same, while a damaged directory entry
+/// can't ask for gigabytes.
+const AUDIO_TS_IFO_SECTORS: usize = 512;
+
 /// The contents of AUDIO_TS/AUDIO_TS.IFO: identifies the disc for its metabase file.
 pub fn audio_ts_ifo(path: &str) -> Result<Vec<u8>> {
     let mut f = File::open(path)?;
@@ -196,7 +202,7 @@ pub fn audio_ts_ifo(path: &str) -> Result<Vec<u8>> {
         .ok_or_else(|| anyhow!("{path}: not a DVD-Audio image (no AUDIO_TS)"))?;
     let files = list_dir(&mut f, *ext, *size)?;
     let ifo = files.iter().find(|e| e.0 == "AUDIO_TS.IFO").ok_or_else(|| anyhow!("{path}: no AUDIO_TS.IFO"))?;
-    let mut d = read_at(&mut f, ifo.1 as u64, (ifo.2 as usize).div_ceil(SECTOR).max(1))?;
+    let mut d = read_at(&mut f, ifo.1 as u64, (ifo.2 as usize).div_ceil(SECTOR).clamp(1, AUDIO_TS_IFO_SECTORS))?;
     d.truncate(ifo.2 as usize);
     Ok(d)
 }
@@ -229,7 +235,8 @@ pub fn open_disc(path: &str) -> Result<Vec<Title>> {
             continue;
         }
         let t = &d[SECTOR..];
-        for n in 0..be16(t, 0) {
+        // The title count is trusted only as far as its search pointers fit in what was read.
+        for n in 0..be16(t, 0).min((t.len() - 8) / 8) {
             let off = be32(t, 8 + 8 * n + 4) as usize;
             if off + 16 > t.len() {
                 continue;
@@ -262,7 +269,7 @@ pub fn open_disc(path: &str) -> Result<Vec<Title>> {
                 Title { titleset: ts, title: n as u32 + 1, tracks, mlp: false, rate: 0, bits: 0, assignment: 0, extents: extents.clone() };
             // Stream parameters come from the first audio packet of the title.
             let first = title.tracks[0].first_sector;
-            for rel in first..(first + 64).min(title.total_sectors()) {
+            for rel in first..first.saturating_add(64).min(title.total_sectors()) {
                 let Some(lsn) = title.locate(rel) else { break };
                 let s = read_at(&mut f, lsn, 1)?;
                 let Some(p) = parse_pack(&s) else { continue };
@@ -360,11 +367,17 @@ const LEAD_SECTORS: u32 = 48;
 impl Reader {
     pub fn new(path: &str, title: &Title, track: usize) -> Result<Self> {
         let t = title.tracks.get(track).ok_or_else(|| anyhow!("track missing"))?;
+        let last = t.last_sector.min(title.total_sectors().saturating_sub(1));
+        // A track that starts past the AOB sectors there are (an AOB file missing from the rip)
+        // or past its own last sector (a damaged sector pointer) has no audio to read.
+        if t.first_sector > last {
+            bail!("{path}: the audio of title set {} title {} track {} is missing", title.titleset, title.title, track + 1);
+        }
         let mut r = Reader {
             file: File::open(path)?,
             title: title.clone(),
             first: t.first_sector,
-            last: t.last_sector.min(title.total_sectors().saturating_sub(1)),
+            last,
             next: t.first_sector,
             buf: Vec::new(),
             synced: false,
@@ -576,5 +589,201 @@ impl Reader {
             }
             self.fill()?;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A disc image in the temporary folder, removed when the test ends (also when it fails).
+    struct Temp(std::path::PathBuf);
+
+    impl Temp {
+        fn new(tag: &str, data: &[u8]) -> Self {
+            let p = std::env::temp_dir().join(format!("barfoo-dvda-{tag}-{}.iso", std::process::id()));
+            std::fs::write(&p, data).unwrap();
+            Temp(p)
+        }
+        fn path(&self) -> String {
+            self.0.to_string_lossy().into_owned()
+        }
+    }
+
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    /// An ISO 9660 directory record.
+    fn record(name: &str, extent: u32, size: u32, dir: bool) -> Vec<u8> {
+        let mut r = vec![0u8; 33];
+        r.extend(name.as_bytes());
+        if r.len() % 2 == 1 {
+            r.push(0);
+        }
+        r[0] = r.len() as u8;
+        r[2..6].copy_from_slice(&extent.to_le_bytes());
+        r[6..10].copy_from_slice(&extent.to_be_bytes());
+        r[10..14].copy_from_slice(&size.to_le_bytes());
+        r[14..18].copy_from_slice(&size.to_be_bytes());
+        r[25] = if dir { 2 } else { 0 };
+        r[32] = name.len() as u8;
+        r
+    }
+
+    /// An ISO image whose AUDIO_TS holds the files given as (name, size its directory entry
+    /// claims, contents), each from a sector of its own after the directories.
+    fn image(files: &[(&str, u32, Vec<u8>)]) -> Vec<u8> {
+        let (pvd, root, audio_ts) = (16 * SECTOR, 18u32, 19u32);
+        let mut img = vec![0u8; 20 * SECTOR];
+        img[pvd] = 1;
+        img[pvd + 1..pvd + 6].copy_from_slice(b"CD001");
+        img[pvd + 158..pvd + 162].copy_from_slice(&root.to_le_bytes());
+        img[pvd + 166..pvd + 170].copy_from_slice(&(SECTOR as u32).to_le_bytes());
+        let r = record("AUDIO_TS", audio_ts, SECTOR as u32, true);
+        img[root as usize * SECTOR..][..r.len()].copy_from_slice(&r);
+        let mut dir = Vec::new();
+        for (name, size, data) in files {
+            dir.extend(record(name, (img.len() / SECTOR) as u32, *size, false));
+            img.extend(data);
+            img.resize(img.len().div_ceil(SECTOR) * SECTOR, 0);
+        }
+        img[audio_ts as usize * SECTOR..][..dir.len()].copy_from_slice(&dir);
+        img
+    }
+
+    /// A pack holding one LPCM packet with a PTS: 16-bit stereo at 48 kHz.
+    fn lpcm_pack(pts: u64) -> Vec<u8> {
+        let mut s = vec![0u8; SECTOR];
+        s[..4].copy_from_slice(&[0, 0, 1, 0xba]);
+        let i = 14;
+        s[i..i + 4].copy_from_slice(&[0, 0, 1, 0xbd]);
+        s[i + 4..i + 6].copy_from_slice(&((SECTOR - i - 6) as u16).to_be_bytes());
+        s[i + 6] = 0x81;
+        s[i + 7] = 0x80;
+        s[i + 8] = 5;
+        s[i + 9..i + 14].copy_from_slice(&[
+            0x21 | ((pts >> 29) & 0x0e) as u8,
+            (pts >> 22) as u8,
+            0x01 | ((pts >> 14) & 0xfe) as u8,
+            (pts >> 7) as u8,
+            0x01 | ((pts << 1) & 0xfe) as u8,
+        ]);
+        let p = i + 14;
+        s[p] = 0xa0;
+        s[p + 3] = 8;
+        // Sub-header: 16-bit and 48 kHz for channel group 1, no group 2, channel assignment 1.
+        s[p + 7] = 0x0f;
+        s[p + 8] = 0x0f;
+        s[p + 10] = 1;
+        s
+    }
+
+    /// ATS_01_0.IFO of two sectors: the title count, then the titles as (offset in the title
+    /// table, their tracks as sector ranges of one index each).
+    fn ats_ifo(count: u16, titles: &[(usize, &[(u32, u32)])]) -> Vec<u8> {
+        let mut d = vec![0u8; 2 * SECTOR];
+        d[..12].copy_from_slice(b"DVDAUDIO-ATS");
+        let t = &mut d[SECTOR..];
+        t[..2].copy_from_slice(&count.to_be_bytes());
+        for (n, (off, tracks)) in titles.iter().enumerate() {
+            t[12 + 8 * n..16 + 8 * n].copy_from_slice(&(*off as u32).to_be_bytes());
+            let r = &mut t[*off..];
+            let so = 16 + 20 * tracks.len();
+            r[2] = tracks.len() as u8;
+            r[3] = tracks.len() as u8;
+            r[12..14].copy_from_slice(&(so as u16).to_be_bytes());
+            for (j, (first, last)) in tracks.iter().enumerate() {
+                let e = 16 + 20 * j;
+                r[e + 4] = j as u8 + 1;
+                r[e + 10..e + 14].copy_from_slice(&90_000u32.to_be_bytes());
+                let x = so + 12 * j;
+                r[x + 4..x + 8].copy_from_slice(&first.to_be_bytes());
+                r[x + 8..x + 12].copy_from_slice(&last.to_be_bytes());
+            }
+        }
+        d
+    }
+
+    /// A disc of one title set: its IFO and an AOB of `packs` LPCM packs.
+    fn disc(tag: &str, ifo: Vec<u8>, packs: u64) -> Temp {
+        let aob: Vec<u8> = (0..packs).flat_map(|n| lpcm_pack(90_000 * n)).collect();
+        Temp::new(tag, &image(&[("ATS_01_0.IFO", ifo.len() as u32, ifo), ("ATS_01_1.AOB", aob.len() as u32, aob)]))
+    }
+
+    /// A title count larger than the table's one sector holds: the search pointers stop at
+    /// the end of the sector, and the title that is there is still found.
+    #[test]
+    fn title_count_past_the_table() {
+        let d = disc("count", ats_ifo(0xffff, &[(1900, &[(0, 1)])]), 2);
+        let titles = open_disc(&d.path()).unwrap();
+        assert_eq!(titles.len(), 1);
+        assert_eq!((titles[0].title, titles[0].tracks.len(), titles[0].rate), (1, 1, 48_000));
+    }
+
+    /// A first sector at the top of the u32 range: the search for the title's stream
+    /// parameters finds no sectors there, and the title is left out.
+    #[test]
+    fn first_sector_at_the_top_of_the_range() {
+        let d = disc("top", ats_ifo(2, &[(256, &[(0, 1)]), (512, &[(0xffff_fff0, 0xffff_ffff)])]), 2);
+        let titles = open_disc(&d.path()).unwrap();
+        assert_eq!(titles.iter().map(|t| t.title).collect::<Vec<_>>(), [1]);
+    }
+
+    /// A track that starts past the AOB sectors there are (an AOB missing from the rip): no
+    /// reader, and an error saying its audio is missing. The track before it plays.
+    #[test]
+    fn track_past_the_aob_sectors() {
+        let d = disc("missing", ats_ifo(1, &[(256, &[(0, 1), (5, 9)])]), 2);
+        let titles = open_disc(&d.path()).unwrap();
+        assert_eq!(titles[0].tracks.len(), 2);
+        let mut r = Reader::new(&d.path(), &titles[0], 0).unwrap();
+        assert!(r.next().unwrap().is_some_and(|p| !p.is_empty()));
+        let e = Reader::new(&d.path(), &titles[0], 1).err().expect("a reader for a track with no audio");
+        assert!(e.to_string().contains("missing"), "{e}");
+    }
+
+    /// A track whose first sector comes after its last (a damaged sector pointer): no reader.
+    #[test]
+    fn track_ending_before_it_starts() {
+        let d = disc("backwards", ats_ifo(1, &[(256, &[(0, 1), (1, 0)])]), 2);
+        let titles = open_disc(&d.path()).unwrap();
+        assert_eq!(titles[0].tracks.len(), 2);
+        assert!(Reader::new(&d.path(), &titles[0], 1).is_err());
+    }
+
+    /// AUDIO_TS.IFO whose directory entry claims 4 GiB: only the first 1 MiB is read. One of
+    /// a real size is read whole.
+    #[test]
+    fn audio_ts_ifo_read_is_capped() {
+        let big: Vec<u8> = (0..AUDIO_TS_IFO_SECTORS * SECTOR).map(|n| (n % 251) as u8).collect();
+        let d = Temp::new("amg-big", &image(&[("AUDIO_TS.IFO", u32::MAX, big.clone())]));
+        let got = audio_ts_ifo(&d.path()).unwrap();
+        assert!(got == big, "read {} bytes", got.len());
+        let small: Vec<u8> = (0..5000).map(|n| (n % 251) as u8).collect();
+        let d = Temp::new("amg-small", &image(&[("AUDIO_TS.IFO", small.len() as u32, small.clone())]));
+        assert_eq!(audio_ts_ifo(&d.path()).unwrap(), small);
+    }
+
+    /// A PES header at the end of a pack, with the PTS flag set but no room for the PTS: the
+    /// packet is read without one. An ordinary packet's PTS is still read.
+    #[test]
+    fn pts_past_the_end_of_the_pack() {
+        assert_eq!(parse_pack(&lpcm_pack(123_456_789)).and_then(|p| p.pts), Some(123_456_789));
+        let mut s = vec![0u8; SECTOR];
+        s[..4].copy_from_slice(&[0, 0, 1, 0xba]);
+        // A padding packet up to 2035, then private stream 1 to the end of the sector: no
+        // header data, and an LPCM sub-header of length 0 at 2044.
+        let i = 2035;
+        s[14..18].copy_from_slice(&[0, 0, 1, 0xbe]);
+        s[18..20].copy_from_slice(&((i - 20) as u16).to_be_bytes());
+        s[i..i + 4].copy_from_slice(&[0, 0, 1, 0xbd]);
+        s[i + 4..i + 6].copy_from_slice(&((SECTOR - i - 6) as u16).to_be_bytes());
+        s[i + 7] = 0x80;
+        s[i + 9] = 0xa0;
+        let p = parse_pack(&s).expect("the packet");
+        assert_eq!((p.pts, p.header.len(), p.data.len()), (None, 0, 0));
     }
 }

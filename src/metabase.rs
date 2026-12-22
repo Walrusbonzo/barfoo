@@ -136,6 +136,15 @@ fn unescape_value(v: &str) -> String {
     v.to_string()
 }
 
+/// A character XML 1.0 allows: nothing below U+0020 other than tab, LF and CR, and not
+/// U+FFFE or U+FFFF. Not even a character reference may stand for the others.
+pub fn xml_char(c: char) -> bool {
+    !matches!(c, '\0'..='\x08' | '\x0B' | '\x0C' | '\x0E'..='\x1F' | '\u{FFFE}' | '\u{FFFF}')
+}
+
+/// An attribute value. Characters XML doesn't allow are left out: one of them (from a
+/// damaged tag, say) would make the whole file unreadable, and with it the tags of every file
+/// in the folder.
 fn escape(v: &str) -> String {
     let mut out = String::with_capacity(v.len());
     for c in v.chars() {
@@ -146,6 +155,7 @@ fn escape(v: &str) -> String {
             '"' => out.push_str("&quot;"),
             '\r' => out.push_str("&#13;"),
             '\n' => out.push_str("&#10;"),
+            c if !xml_char(c) => {}
             c => out.push(c),
         }
     }
@@ -158,7 +168,9 @@ impl Metabase {
     pub fn open(path: &str) -> Result<Self> {
         let mut bd_links = Vec::new();
         let (kind, store_id, areas) = if !is_iso(path) {
-            (Kind::File, file_name(path), (0, 0))
+            // The file's name as the XML holds it, without the characters `escape` leaves out,
+            // so that its store is found again.
+            (Kind::File, file_name(path).chars().filter(|c| xml_char(*c)).collect(), (0, 0))
         } else if crate::bluray::is_folder_disc(path) || (crate::sacd::Image::open(path).is_err() && crate::bluray::is_bluray(path)) {
             let (id, links) = bluray_identity(path)?;
             bd_links = links;
@@ -573,5 +585,37 @@ pub fn load(path: &str) -> Option<Metabase> {
 pub fn overlay(path: &str, tracks: &mut [Track]) {
     if let Some(mb) = load(path) {
         tracks.iter_mut().for_each(|t| mb.apply(t));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn control_characters_left_out() {
+        let dir = std::env::temp_dir().join(format!("barfoo-metabase-controls-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = |name: &str| dir.join(name).to_string_lossy().into_owned();
+        let track = |name: &str, title: &str| Track { path: path(name), title: title.into(), ..Default::default() };
+        let genre = |g: &str| Fields::from([("genre".to_string(), g.to_string())]);
+        let tags = |name: &str| {
+            let f = load(&path(name)).expect("barfoo.xml reads").fields(0);
+            (f.get("title").cloned(), f.get("genre").cloned())
+        };
+        let want = |title: &str, genre: &str| (Some(title.to_string()), Some(genre.to_string()));
+        // Another file's tags in the folder's barfoo.xml.
+        write(&track("one.dts", "One"), &genre("Jazz")).unwrap();
+        // A damaged title, copied in on the first edit, and a damaged value typed in.
+        write(&track("two.dts", "T\x01wo\u{FFFF}"), &genre("Ro\x1Fck")).unwrap();
+        // A file whose name holds a control character, edited twice.
+        write(&track("th\x02ree.dts", "Three"), &genre("Pop")).unwrap();
+        write(&track("th\x02ree.dts", "Three"), &genre("Folk")).unwrap();
+        assert_eq!(tags("one.dts"), want("One", "Jazz"));
+        assert_eq!(tags("two.dts"), want("Two", "Rock"));
+        assert_eq!(tags("th\x02ree.dts"), want("Three", "Folk"));
+        let xml = std::fs::read_to_string(dir.join("barfoo.xml")).unwrap();
+        assert_eq!(xml.matches("<store ").count(), 3, "one store for each file: {xml}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

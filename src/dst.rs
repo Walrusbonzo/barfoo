@@ -227,6 +227,12 @@ impl DstDecoder {
                 read_one(b, seg, 0, nr, &mut defined, &mut max_size)?;
                 nr += 1;
             }
+            // The list can end after `max_segs` lengths, and the segment that runs on from the
+            // last of them makes one more than `max_segs`, as in the reference decoder. The
+            // arrays hold `MAX_SEGS` segments.
+            if nr >= MAX_SEGS {
+                bail!("DST: too many segments");
+            }
             seg.count[0] = nr + 1;
             seg.length[0][nr] = 0;
             for ch in 1..self.channels {
@@ -1018,5 +1024,59 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A one-channel frame whose filter segmentation and probability table segmentation are
+    /// each written once for all channels, as `flens` and `plens` lengths of the shortest
+    /// segment allowed before the end of the list. Every segment uses the same filter and
+    /// table, and the code is empty.
+    fn segmented_frame(frame_len: u32, flens: usize, plens: usize) -> Vec<u8> {
+        let mut w = Writer::default();
+        w.put(1, 1); // DST, not plain DSD
+        w.put(0, 1); // probability tables are segmented by themselves
+        for (lens, min_len) in [(flens, MIN_FSEG_LEN), (plens, MIN_PSEG_LEN)] {
+            w.put(1, 1); // every channel is segmented alike
+            let limit = frame_len - min_len / 8;
+            let mut max_size = limit;
+            for nr in 0..lens {
+                w.put(0, 1); // a length follows
+                if nr == 0 {
+                    w.put(1, log2_round_up(limit)); // resolution: a byte
+                }
+                w.put(min_len / 8, log2_round_up(max_size));
+                max_size -= min_len / 8;
+            }
+            w.put(1, 1); // end of the list
+        }
+        w.put(0, 1); // probability tables are mapped by themselves
+        for lens in [flens, plens] {
+            w.put(1, 1); // every channel is mapped alike
+            w.put(0, lens as u32); // each segment after the first to table 0, a bit each
+        }
+        w.put(0, 1); // no half probability
+        w.put(0, SIZE_CODEDPREDORDER); // a filter of order 1
+        w.put(0, 1); // coefficients as they are
+        w.put(0, SIZE_PREDCOEF);
+        w.put(0, AC_HISBITS); // a probability table of one entry
+        w.put(0, 1); // the arithmetic code starts with a zero
+        w.bytes
+    }
+
+    /// A segmentation written once for all channels can give as many lengths as its kind's
+    /// limit, and the segment after the last length runs to the end of the frame: one more
+    /// than the limit. For probability tables that is nine, more than the arrays hold, so
+    /// the frame is refused with an error and the decoder goes on to the next frame. Frames
+    /// with the most segments that fit decode.
+    #[test]
+    fn too_many_segments_for_all_channels() {
+        let mut dst = DstDecoder::new(1, 4704);
+        let mut out = vec![0u8; dst.frame_bytes()];
+        let most = segmented_frame(4704, MAXNROF_FSEGS, MAX_SEGS - 1);
+        dst.decode(&most, &mut out).unwrap();
+        assert_eq!(dst.fseg.count[0], MAXNROF_FSEGS + 1);
+        assert_eq!(dst.pseg.count[0], MAX_SEGS);
+        let err = dst.decode(&segmented_frame(4704, 1, MAXNROF_PSEGS), &mut out).unwrap_err();
+        assert!(err.to_string().contains("too many segments"), "{err}");
+        dst.decode(&most, &mut out).unwrap();
     }
 }

@@ -141,10 +141,12 @@ fn call(name: &str, args: &[(String, bool, bool)]) -> (String, bool) {
     let arg = |n: usize| args.get(n).map(|a| a.0.clone()).unwrap_or_default();
     let truth = |n: usize| args.get(n).is_some_and(|a| a.1);
     let num = |n: usize| arg(n).trim().parse::<i64>().unwrap_or(0);
+    // A width for format!, cut to u16::MAX: format! panics on a larger one.
+    let width = |n: usize| num(n).clamp(0, u16::MAX as i64) as usize;
     let text = match name {
         "num" => {
             let digits: String = arg(0).chars().take_while(|c| c.is_ascii_digit()).collect();
-            format!("{:0width$}", digits.parse::<i64>().unwrap_or(0), width = num(1).max(0) as usize)
+            format!("{:0width$}", digits.parse::<i64>().unwrap_or(0), width = width(1))
         }
         "if" => if truth(0) { arg(1) } else { arg(2) },
         "if2" => if truth(0) { arg(0) } else { arg(1) },
@@ -158,7 +160,7 @@ fn call(name: &str, args: &[(String, bool, bool)]) -> (String, bool) {
             let s: Vec<char> = arg(0).chars().collect();
             s[s.len().saturating_sub(num(1).max(0) as usize)..].iter().collect()
         }
-        "pad" => format!("{:<width$}", arg(0), width = num(1).max(0) as usize),
+        "pad" => format!("{:<width$}", arg(0), width = width(1)),
         "trim" => arg(0).trim().to_string(),
         "lower" => arg(0).to_lowercase(),
         "upper" => arg(0).to_uppercase(),
@@ -195,13 +197,15 @@ pub fn sanitize(path: &str) -> String {
         .map(|p| {
             let p = p.replace('\0', "");
             let p = if cfg!(windows) { p.replace(['<', '>', ':', '"', '\\', '|', '?', '*'], "-") } else { p };
-            let p = p.trim().to_string();
-            let p = if p.is_empty() || p == "." || p == ".." { "_".to_string() } else { p };
+            let p = p.trim();
             let mut cut = p.len().min(200);
             while !p.is_char_boundary(cut) {
                 cut -= 1;
             }
-            p[..cut].trim_end_matches('.').to_string()
+            // Trailing dots go before the check: a part of dots only (".", "..", "...") is then
+            // empty.
+            let p = p[..cut].trim_end_matches('.');
+            if p.is_empty() { "_".to_string() } else { p.to_string() }
         })
         .collect::<Vec<_>>()
         .join("/")
@@ -229,5 +233,30 @@ mod tests {
         assert_eq!(sanitize(" a/../b./"), "a/_/b/_");
         let odd = if cfg!(windows) { "A- B-/C-D" } else { "A: B?/C\\D" };
         assert_eq!(sanitize("A: B?/C\\D"), odd);
+    }
+
+    #[test]
+    fn dots_only_parts() {
+        assert_eq!(sanitize("..."), "_");
+        assert_eq!(sanitize("Band/..../ . /."), "Band/_/_/_");
+        assert_eq!(sanitize(&".".repeat(300)), "_");
+        // An album and a title of dots, named as the converter and the file mover name files.
+        let f = Fields::from([("album".to_string(), "...".to_string()), ("title".to_string(), "...".to_string())]);
+        assert_eq!(sanitize(&format("%album%/%title%", &f)), "_/_");
+        assert_eq!(sanitize("...And Justice/Vol. 2..."), "...And Justice/Vol. 2");
+    }
+
+    #[test]
+    fn widths_beyond_format() {
+        // A width above u16::MAX, which format! refuses with a panic, counts as u16::MAX.
+        let f = Fields::from([("title".to_string(), "Hells Bells".to_string()), ("tracknumber".to_string(), "3".to_string())]);
+        assert_eq!(format("$pad(%title%,70000)", &f).len(), 65535);
+        assert_eq!(format("$num(%title%,70000)", &f).len(), 65535);
+        assert_eq!(format("$num(%tracknumber%,9223372036854775807)", &f).len(), 65535);
+        // As the converter and the file mover name files.
+        assert_eq!(sanitize(&format("%tracknumber%. $pad(%title%,70000)", &f)), "03. Hells Bells");
+        // Other widths work as they did.
+        assert_eq!(format("$pad(%title%,13)|$num(%tracknumber%,4)|$pad(x,-5)|$num(7,-1)", &f), "Hells Bells  |0003|x|7");
+        assert_eq!(format("$pad(x,65535)", &f).len(), 65535);
     }
 }

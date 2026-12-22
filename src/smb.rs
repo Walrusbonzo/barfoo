@@ -55,7 +55,7 @@ extern "C" {
 pub const PREFIX: &str = "smb://";
 
 pub fn is_smb(path: &str) -> bool {
-    path.len() > PREFIX.len() && path[..PREFIX.len()].eq_ignore_ascii_case(PREFIX)
+    crate::vfs::has_scheme(path, PREFIX)
 }
 
 /// `smb://server/share/a/b` → ("server", "share", "a/b").

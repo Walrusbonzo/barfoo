@@ -47,6 +47,8 @@ pub struct Area {
     pub dst: bool,
     /// DSD sample rate in Hz (2822400 for standard SACD).
     pub dsd_rate: u32,
+    /// The area's sectors, `first_lsn..=last_lsn`: at least one, and none past the end of the
+    /// image, so `last_lsn + 1` fits in a u32.
     pub first_lsn: u32,
     pub last_lsn: u32,
     pub tracks: Vec<SacdTrack>,
@@ -114,12 +116,15 @@ impl Image {
         if year > 0 {
             disc.year = year.to_string();
         }
+        // Whole sectors in the image, at most as many as a sector number counts. Seeking to
+        // the end gives the size of a block device too.
+        let sectors = (self.file.seek(SeekFrom::End(0))? / self.sector_size).min(u32::MAX as u64) as u32;
         for (start, size) in [(be32(&m, 64), be16(&m, 84)), (be32(&m, 72), be16(&m, 86))] {
             if start == 0 || size == 0 {
                 continue;
             }
             let Ok(data) = self.read(start, size.min(96)) else { continue };
-            if let Ok((area, stereo)) = parse_area(&data) {
+            if let Ok((area, stereo)) = parse_area(&data, sectors) {
                 if stereo {
                     disc.stereo = Some(area);
                 } else {
@@ -134,7 +139,8 @@ impl Image {
     }
 }
 
-fn parse_area(d: &[u8]) -> Result<(Area, bool)> {
+/// An area TOC, in an image of `sectors` sectors: the area is cut at the image's last sector.
+fn parse_area(d: &[u8], sectors: u32) -> Result<(Area, bool)> {
     if &d[..8] != b"TWOCHTOC" && &d[..8] != b"MULCHTOC" {
         bail!("bad area TOC");
     }
@@ -142,6 +148,13 @@ fn parse_area(d: &[u8]) -> Result<(Area, bool)> {
     if !(1..=6).contains(&channels) {
         bail!("bad channel count");
     }
+    let (first_lsn, last_lsn) = (be32(d, 72), be32(d, 76));
+    // An area that ends before it starts, or starts past the end of the image, has nothing to
+    // read. One that runs past the end of the image is cut there.
+    if first_lsn > last_lsn || first_lsn >= sectors {
+        bail!("bad area TOC");
+    }
+    let last_lsn = last_lsn.min(sectors - 1);
     let count = d[69] as usize;
     let charset = d[90] & 7;
     let mut area = Area {
@@ -152,8 +165,8 @@ fn parse_area(d: &[u8]) -> Result<(Area, bool)> {
             6 => 256 * 44100,
             _ => 64 * 44100,
         },
-        first_lsn: be32(d, 72),
-        last_lsn: be32(d, 76),
+        first_lsn,
+        last_lsn,
         tracks: vec![SacdTrack::default(); count],
     };
     let stereo = channels == 2 && d[33] & 0x1f == 0;
@@ -229,6 +242,10 @@ pub struct Frame {
     pub time: u32,
     pub data: Vec<u8>,
 }
+
+/// More data than a frame holds, with room to spare: six channels of DSD256 take 112,896
+/// bytes a frame. A frame that grows past this is damage.
+const MAX_FRAME: usize = 1 << 20;
 
 /// Sequential frame reader over an audio area.
 pub struct FrameReader {
@@ -309,6 +326,9 @@ impl FrameReader {
                     }
                     if let Some(f) = self.cur.as_mut() {
                         f.data.extend_from_slice(&s[off..off + len]);
+                        if f.data.len() > MAX_FRAME {
+                            self.cur = None; // a frame that never ends: drop it
+                        }
                     }
                 }
                 off += len;
@@ -379,5 +399,121 @@ impl TrackFrames {
         let f = self.reader.next()?;
         self.upcoming = f.as_ref().map(|f| f.time + 1);
         Ok(f.filter(|f| f.time == want))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Where the test images keep their stereo area's TOC.
+    const AREA_TOC: u32 = 544;
+
+    /// A test image's file, removed when dropped.
+    struct TestImage(String);
+
+    impl Drop for TestImage {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    /// An image of `sectors` sectors of 2048 bytes: a master TOC, a stereo area TOC that
+    /// gives the area as sectors `first..=last` and one track starting at `first`, and the
+    /// sectors in `audio`, by number.
+    fn image(name: &str, sectors: u32, first: u32, last: u32, audio: &[(u32, Vec<u8>)]) -> TestImage {
+        let mut img = vec![0u8; sectors as usize * LSN];
+        let mut put = |lsn: u32, at: usize, bytes: &[u8]| {
+            let o = lsn as usize * LSN + at;
+            img[o..o + bytes.len()].copy_from_slice(bytes);
+        };
+        put(MASTER_TOC, 0, b"SACDMTOC");
+        put(MASTER_TOC, 64, &AREA_TOC.to_be_bytes()); // the stereo area's TOC
+        put(MASTER_TOC, 84, &3u16.to_be_bytes()); // and its sectors
+        put(AREA_TOC, 0, b"TWOCHTOC");
+        put(AREA_TOC, 10, &3u16.to_be_bytes());
+        put(AREA_TOC, 21, &[1]); // plain DSD
+        put(AREA_TOC, 32, &[2]); // two channels
+        put(AREA_TOC, 69, &[1]); // one track
+        put(AREA_TOC, 72, &first.to_be_bytes());
+        put(AREA_TOC, 76, &last.to_be_bytes());
+        put(AREA_TOC + 1, 0, b"SACDTRL1");
+        put(AREA_TOC + 1, 8, &first.to_be_bytes()); // the track's first sector
+        put(AREA_TOC + 1, 8 + 1020, &100u32.to_be_bytes()); // and how many it has
+        put(AREA_TOC + 2, 0, b"SACDTRL2");
+        put(AREA_TOC + 2, 8 + 1020, &[0, 10, 0]); // the track is 10 s long, from 0
+        for (lsn, sector) in audio {
+            put(*lsn, 0, sector);
+        }
+        let path = std::env::temp_dir().join(format!("barfoo-sacd-{name}-{}.iso", std::process::id()));
+        std::fs::write(&path, img).unwrap();
+        TestImage(path.to_string_lossy().into_owned())
+    }
+
+    /// An audio sector of plain DSD with one packet of `len` bytes: the start of a frame at
+    /// area time `start` (in 1/75 s), or more of the frame in progress.
+    fn audio(start: Option<u32>, len: usize) -> Vec<u8> {
+        let mut s = vec![0u8; LSN];
+        let infos = start.is_some() as usize;
+        s[0] = ((1 << 5) | (infos << 2)) as u8; // one packet, and a frame's time if one starts
+        s[1] = ((infos << 7) | (2 << 3) | (len >> 8)) as u8; // audio, a frame's start or not
+        s[2] = len as u8;
+        if let Some(t) = start {
+            s[3..6].copy_from_slice(&[(t / 75 / 60) as u8, (t / 75 % 60) as u8, (t % 75) as u8]);
+        }
+        let off = 3 + 3 * infos;
+        s[off..off + len].fill(0x69);
+        s
+    }
+
+    /// Track 1 read as decode.rs and dsdpad.rs read it: its frames from its start to the end
+    /// of the area as (time, bytes), and the time of the frame found by seeking to `want`.
+    fn play(path: &str, want: u32) -> Result<(Vec<(u32, usize)>, Option<u32>)> {
+        let disc = open_disc(path)?;
+        let (area, track) = disc.locate(1)?;
+        let mut reader = FrameReader::new(path, area, track.start_lsn)?;
+        let mut frames = Vec::new();
+        while let Some(f) = reader.next()? {
+            frames.push((f.time, f.data.len()));
+        }
+        let found = TrackFrames::new(path, area, track)?.frame_at(want)?;
+        Ok((frames, found.map(|f| f.time)))
+    }
+
+    /// An area that ends before it starts, or starts past the end of the image, is refused:
+    /// there is nothing in it to read.
+    #[test]
+    fn area_ending_before_its_start() {
+        for (first, last) in [(700, 600), (5000, 6000), (u32::MAX, u32::MAX)] {
+            let img = image("backwards", 1000, first, last, &[]);
+            let err = play(&img.0, 0).unwrap_err();
+            assert!(err.to_string().contains("no readable audio area"), "{first}..={last}: {err}");
+        }
+    }
+
+    /// An area that runs to the last sector number there is: read to the end of the image,
+    /// the frame in its last sector included, and no further.
+    #[test]
+    fn area_running_past_the_image() {
+        let img = image("long-area", 1000, 0, u32::MAX, &[(999, audio(Some(150), 1000))]);
+        let (frames, found) = play(&img.0, 150).unwrap();
+        assert_eq!(frames, [(150, 1000)]);
+        assert_eq!(found, Some(150));
+    }
+
+    /// A frame whose data runs on past the most a frame holds is dropped, and the frame after
+    /// it is read as usual.
+    #[test]
+    fn frame_that_never_ends() {
+        let first = 600;
+        let more = (MAX_FRAME / 2045 + 1) as u32;
+        let mut sectors = vec![(first, audio(Some(75), 2042))];
+        sectors.extend((1..=more).map(|i| (first + i, audio(None, 2045))));
+        let last = first + more + 1;
+        sectors.push((last, audio(Some(76), 1000)));
+        let img = image("long-frame", last + 1, first, last, &sectors);
+        let (frames, found) = play(&img.0, 76).unwrap();
+        assert_eq!(frames, [(76, 1000)]);
+        assert_eq!(found, Some(76));
     }
 }

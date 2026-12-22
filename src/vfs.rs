@@ -5,6 +5,14 @@
 use anyhow::Result;
 use std::io::{Read, Seek, SeekFrom};
 
+/// A path that starts with `scheme` (`smb://`, `nfs://`; any case) and has more after it.
+/// Compares bytes: a path from the API can start with any characters, and slicing the text at
+/// the scheme's length would panic inside a multi-byte one.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub fn has_scheme(path: &str, scheme: &str) -> bool {
+    path.len() > scheme.len() && path.as_bytes()[..scheme.len()].eq_ignore_ascii_case(scheme.as_bytes())
+}
+
 /// A path on a share that barfoo reads itself.
 pub fn is_remote(path: &str) -> bool {
     #[cfg(target_os = "android")]
@@ -412,5 +420,24 @@ pub fn ffmpeg_input(path: &str) -> Result<ffmpeg_next::format::context::Input> {
             anyhow::bail!("open {path}: {}", ffmpeg_next::Error::from(r));
         }
         Ok(ffmpeg_next::format::context::Input::wrap(ctx))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::has_scheme;
+
+    #[test]
+    fn scheme_of_any_path() {
+        assert!(has_scheme("smb://nas/music", "smb://"));
+        assert!(has_scheme("NFS://nas/export", "nfs://"));
+        assert!(!has_scheme("smb://", "smb://"), "the scheme alone is no path");
+        assert!(!has_scheme("/music/a.flac", "smb://"));
+        // Byte 6, the scheme's length, falls inside a multi-byte character in each of these.
+        for path in ["/aaaaé/b.flac", "smb:/é", "a€€€", "/aa🎵/x"] {
+            assert!(!path.is_char_boundary(6));
+            assert!(!has_scheme(path, "smb://"), "{path}");
+            assert!(!has_scheme(path, "nfs://"), "{path}");
+        }
     }
 }

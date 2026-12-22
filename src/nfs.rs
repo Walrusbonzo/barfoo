@@ -70,7 +70,7 @@ extern "C" {
 pub const PREFIX: &str = "nfs://";
 
 pub fn is_nfs(path: &str) -> bool {
-    path.len() > PREFIX.len() && path[..PREFIX.len()].eq_ignore_ascii_case(PREFIX)
+    crate::vfs::has_scheme(path, PREFIX)
 }
 
 /// `nfs://server/export/a/b` → ("server", "/export", "/a/b"), by the exports in the settings.

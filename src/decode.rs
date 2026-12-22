@@ -180,6 +180,11 @@ fn pcm16_bytes(samples: &[i32], out: &mut Vec<u8>) {
 const SACD_PREROLL: u32 = 8;
 const SACD_BACKOFF_LSN: u32 = 160;
 
+/// How many times in a row, with no good frame between, the decoder may fail to give a frame
+/// before the track is given up. Damaged data fails a frame here and there; a decoder that
+/// can't go on fails every time it is asked.
+const FAILURES_IN_A_ROW: u32 = 1000;
+
 /// What a decoder notices going wrong, for the decode-problem log (see `errlog`).
 #[derive(Default)]
 struct Diag {
@@ -570,6 +575,9 @@ impl Decoder {
     /// Decode until `self.frame` holds a frame. Returns false at end of stream.
     fn pull(&mut self) -> Result<bool> {
         let mut pkt = ff::Packet::empty();
+        // Times the decoder failed to give a frame since the last good one (a good frame
+        // returns from here).
+        let mut failures = 0u32;
         loop {
             match self.dec.receive_frame(&mut self.frame) {
                 Ok(()) => {
@@ -578,7 +586,16 @@ impl Decoder {
                 }
                 Err(ff::Error::Eof) => return Ok(false),
                 Err(ff::Error::Other { errno }) if errno == libc::EAGAIN => {}
-                Err(_) => {
+                Err(e) => {
+                    failures += 1;
+                    if failures >= FAILURES_IN_A_ROW {
+                        // The decoder can't go on: the track ends here and the log gives this
+                        // as the reason, so the failures counted as damage before it come off.
+                        if !self.diag.settling {
+                            self.diag.bad = self.diag.bad.saturating_sub(u64::from(failures - 1));
+                        }
+                        bail!("the decoder failed {failures} times in a row: {e}");
+                    }
                     // A damaged frame: passed over, and counted for the log.
                     self.diag.damaged(self.pos);
                     continue;
@@ -1440,5 +1457,48 @@ mod tests {
         let c = d.next().unwrap().expect("audio after the seek");
         std::fs::remove_dir_all(&dir).unwrap();
         assert!((c.pos - 1.0).abs() < 0.1, "position after the seek: {}", c.pos);
+    }
+
+    /// A decoder that fails every time it is asked ends the track with an error instead of being
+    /// asked for ever. The one here was never opened, which FFmpeg answers with EINVAL each time.
+    #[test]
+    fn a_decoder_that_keeps_failing_ends_the_track() {
+        init();
+        let dir = std::env::temp_dir().join(format!("barfoo-decode-failing-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("mono.wav");
+        // Half a second of 16-bit mono at 44.1 kHz.
+        let (rate, frames) = (44_100u32, 22_050u32);
+        let mut w = b"RIFF".to_vec();
+        w.extend((36 + frames * 2).to_le_bytes());
+        w.extend(b"WAVEfmt ");
+        for v in [16u32, 1 | 1 << 16, rate, rate * 2, 2 | 16 << 16] {
+            w.extend(v.to_le_bytes());
+        }
+        w.extend(b"data");
+        w.extend((frames * 2).to_le_bytes());
+        for i in 0..frames {
+            w.extend((((i % 200) as i16 - 100) * 100).to_le_bytes());
+        }
+        std::fs::write(&p, w).unwrap();
+        let path = p.to_string_lossy().into_owned();
+        // Decoded on a thread of its own, so that a decoder asked for ever fails the test
+        // instead of hanging it.
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut d = Decoder::open(&path, 0).unwrap();
+            let codec = ff::decoder::find(ff::codec::Id::PCM_S16LE).unwrap();
+            d.dec = ff::decoder::Audio(ff::decoder::Opened(ff::codec::context::Context::new_with_codec(codec).decoder()));
+            d.pending = None;
+            let r = d.next().map(|c| c.is_some()).map_err(|e| format!("{e:#}"));
+            let _ = tx.send((r, d.diag.bad));
+        });
+        let got = rx.recv_timeout(std::time::Duration::from_secs(20));
+        std::fs::remove_dir_all(&dir).unwrap();
+        let (r, bad) = got.expect("the failing decoder was still being asked after 20 s");
+        let e = r.expect_err("the track ends with an error");
+        assert!(e.contains("times in a row"), "{e}");
+        // Said once, as the reason decoding stopped, and not also as damage passed over.
+        assert_eq!(bad, 0);
     }
 }

@@ -120,18 +120,19 @@ pub fn convert(ui: &Rc<Ui>) {
 
     let codec_names: Vec<&str> = convert::CODECS.iter().map(|c| c.1).collect();
     let codec = gtk::DropDown::from_strings(&codec_names);
-    codec.set_selected(mem.num("codec", 0).min(3));
+    codec.set_selected(mem.num("codec", 0).min(codec_names.len() as u32 - 1));
     let quality = gtk::DropDown::from_strings(&[]);
     let set_qualities = {
         let (quality, mem_q) = (quality.clone(), Rc::new(RefCell::new(BTreeMap::<u32, u32>::new())));
         let mem = Remember(ui, "convert");
-        for i in 0..4 {
+        for i in 0..convert::CODECS.len() as u32 {
             if let Some(v) = mem.get(&format!("qual{i}")).and_then(|v| v.parse().ok()) {
                 mem_q.borrow_mut().insert(i, v);
             }
         }
         move |c: u32| {
-            let (names, default) = convert::CODECS[c as usize].0.qualities();
+            // A codec beyond the list (none chosen) counts as the first, as `settings` takes it.
+            let (names, default) = convert::CODECS.get(c as usize).unwrap_or(&convert::CODECS[0]).0.qualities();
             quality.set_model(Some(&gtk::StringList::new(names)));
             quality.set_selected(mem_q.borrow().get(&c).copied().unwrap_or(default as u32).min(names.len() as u32 - 1));
         }
@@ -141,15 +142,15 @@ pub fn convert(ui: &Rc<Ui>) {
     let mut bit_names = vec!["As source".to_string()];
     bit_names.extend(convert::BITS.iter().map(|b| format!("{b}-bit")));
     let bits = gtk::DropDown::from_strings(&bit_names.iter().map(String::as_str).collect::<Vec<_>>());
-    bits.set_selected(mem.num("bits", 0));
+    bits.set_selected(mem.num("bits", 0).min(bit_names.len() as u32 - 1));
     let mut rate_names = vec!["As source".to_string()];
     rate_names.extend(convert::RATES.iter().map(|r| format!("{} kHz", *r as f64 / 1000.0)));
     let rate = gtk::DropDown::from_strings(&rate_names.iter().map(String::as_str).collect::<Vec<_>>());
-    rate.set_selected(mem.num("rate", 0));
+    rate.set_selected(mem.num("rate", 0).min(rate_names.len() as u32 - 1));
     let mut layout_names = vec!["As source"];
     layout_names.extend(convert::LAYOUTS.iter().map(|l| l.0));
     let layout = gtk::DropDown::from_strings(&layout_names);
-    layout.set_selected(mem.num("layout", 0));
+    layout.set_selected(mem.num("layout", 0).min(layout_names.len() as u32 - 1));
 
     let downmix = gtk::DropDown::from_strings(&["Normalised, no clipping (ITU coefficients)", "foobar2000 (unnormalised, LFE mixed in)"]);
     downmix.set_selected(mem.num("downmix", 0).min(1));
@@ -168,7 +169,7 @@ pub fn convert(ui: &Rc<Ui>) {
         "After converting, measure the new files and write ReplayGain tags into them, as the ReplayGain scan does.",
     ));
     let dest_kind = gtk::DropDown::from_strings(&["Specify folder", "Source track folder"]);
-    dest_kind.set_selected(mem.num("dest", 0));
+    dest_kind.set_selected(mem.num("dest", 0).min(1));
     let folder = gtk::Entry::new();
     folder.set_text(&mem.get("folder").unwrap_or_else(|| home().join("Music/Converted").to_string_lossy().into_owned()));
     let choose = gtk::Button::with_label("Choose…");
@@ -179,7 +180,7 @@ pub fn convert(ui: &Rc<Ui>) {
     preview.buffer().set_text("Reading tags…");
     let preview_scroll = gtk::ScrolledWindow::builder().child(&preview).vexpand(true).hexpand(true).min_content_height(160).build();
     let exists = gtk::DropDown::from_strings(&["Skip existing files", "Overwrite existing files"]);
-    exists.set_selected(mem.num("overwrite", 0));
+    exists.set_selected(mem.num("overwrite", 0).min(1));
 
     row(&g, 0, "Output format", &codec);
     row(&g, 1, "Quality", &quality);
@@ -216,12 +217,14 @@ pub fn convert(ui: &Rc<Ui>) {
         let (codec, quality, bits, rate, layout, downmix, dest_kind, folder, pattern, exists) =
             (codec.clone(), quality.clone(), bits.clone(), rate.clone(), layout.clone(), downmix.clone(), dest_kind.clone(), folder.clone(), pattern.clone(), exists.clone());
         let (in_gain, clip, scan) = (in_gain.clone(), clip.clone(), scan.clone());
+        // A codec, bit depth, rate or layout beyond its list (none chosen) counts as the
+        // list's first entry: FLAC, or "As source".
         Rc::new(move || Settings {
-            codec: convert::CODECS[codec.selected() as usize].0,
+            codec: convert::CODECS.get(codec.selected() as usize).unwrap_or(&convert::CODECS[0]).0,
             quality: quality.selected() as usize,
-            bits: (bits.selected() > 0).then(|| convert::BITS[bits.selected() as usize - 1]),
-            rate: (rate.selected() > 0).then(|| convert::RATES[rate.selected() as usize - 1]),
-            layout: (layout.selected() > 0).then(|| layout.selected() as usize - 1),
+            bits: (bits.selected() as usize).checked_sub(1).and_then(|i| convert::BITS.get(i).copied()),
+            rate: (rate.selected() as usize).checked_sub(1).and_then(|i| convert::RATES.get(i).copied()),
+            layout: (layout.selected() as usize).checked_sub(1).filter(|i| *i < convert::LAYOUTS.len()),
             foobar_downmix: downmix.selected() == 1,
             folder: (dest_kind.selected() == 0).then(|| PathBuf::from(folder.text().as_str())),
             pattern: pattern.text().to_string(),

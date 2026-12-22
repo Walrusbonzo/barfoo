@@ -111,12 +111,17 @@ pub fn compare(key: Key, a: &Track, b: &Track) -> Ordering {
         Key::Title => natural(&a.display_title(), &b.display_title()),
         Key::Path => natural(&a.path, &b.path).then_with(|| a.subtrack.cmp(&b.subtrack)),
         Key::Year => natural(&a.year, &b.year).then_with(|| natural(&a.artist, &b.artist)),
-        Key::Column(id) => match (crate::columns::number(id, a), crate::columns::number(id, b)) {
-            (Some(x), Some(y)) => x.partial_cmp(&y).unwrap_or(Ordering::Equal),
-            (Some(_), None) => Ordering::Less,
-            (None, Some(_)) => Ordering::Greater,
-            (None, None) => natural(&crate::columns::text(id, a), &crate::columns::text(id, b)),
-        },
+        Key::Column(id) => {
+            // NaN (a tag of "nan" parses as one) counts as no number: it compares with nothing,
+            // and the sort needs a consistent order.
+            let number = |t: &Track| crate::columns::number(id, t).filter(|x| !x.is_nan());
+            match (number(a), number(b)) {
+                (Some(x), Some(y)) => x.partial_cmp(&y).unwrap_or(Ordering::Equal),
+                (Some(_), None) => Ordering::Less,
+                (None, Some(_)) => Ordering::Greater,
+                (None, None) => natural(&crate::columns::text(id, a), &crate::columns::text(id, b)),
+            }
+        }
     };
     first.then_with(|| album_order(a, b))
 }
@@ -159,5 +164,21 @@ mod tests {
         d[0].disc = "2".into();
         d.sort_by(|a, b| compare(Key::ArtistYearAlbumDiscTrack, a, b));
         assert_eq!((d[0].track_no.as_str(), d[1].disc.as_str()), ("9", "2"));
+    }
+
+    #[test]
+    fn nan_sorts_as_no_number() {
+        // "nan" in a peak tag parses as a float; the rest are numbers, or no tag.
+        let peaks = ["0.5", "nan", "0.25", "", "1.0", "NaN", "0.75", "-0.0", "0.125", "inf", "0.0", "-1"];
+        let key = Key::Column("track_peak");
+        let mut v: Vec<Track> = (0..64)
+            .map(|i| Track { path: format!("{:02}.flac", (i * 37) % 64), track_peak: peaks[(i * 5) % peaks.len()].into(), ..Default::default() })
+            .collect();
+        v.sort_by(|a, b| compare(key, a, b));
+        let number = |t: &Track| t.track_peak.parse::<f64>().ok().filter(|x| !x.is_nan());
+        let numbered = v.iter().take_while(|t| number(t).is_some()).count();
+        assert_eq!(numbered, v.iter().filter(|t| number(t).is_some()).count(), "numbers first, then the rest");
+        assert!(v[..numbered].windows(2).all(|w| number(&w[0]) <= number(&w[1])));
+        assert!(v.windows(2).all(|w| compare(key, &w[0], &w[1]) != Ordering::Greater));
     }
 }

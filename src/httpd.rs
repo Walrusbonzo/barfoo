@@ -17,8 +17,28 @@ use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 const DLNA_FEATURES: &str = "DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000";
+
+/// How long a client may take over each read of its request head (a second in tests).
+const HEAD_TIMEOUT: Duration = if cfg!(test) { Duration::from_secs(1) } else { Duration::from_secs(30) };
+
+/// Longest line in a request head, and most header lines; a head beyond them is answered with
+/// 431. The companion app's API (remote.rs) has the same limits.
+pub const MAX_LINE: usize = 8192;
+pub const MAX_HEADERS: usize = 100;
+
+/// One line of a request head, with its line ending; empty once the connection has closed. None
+/// when the line runs on past `MAX_LINE` bytes.
+pub fn head_line(reader: &mut impl BufRead) -> std::io::Result<Option<String>> {
+    let mut line = Vec::new();
+    reader.take(MAX_LINE as u64).read_until(b'\n', &mut line)?;
+    if line.len() == MAX_LINE && !line.ends_with(b"\n") {
+        return Ok(None);
+    }
+    Ok(Some(String::from_utf8_lossy(&line).into_owned()))
+}
 
 /// For a renderer without a profile: MIME type when it can take the file as it is. Both the container and the codec
 /// inside it must be ones the renderer plays (an .m4a holding E-AC3 is not).
@@ -486,16 +506,24 @@ fn layout_name(fmt: &crate::decode::PcmFormat) -> String {
 }
 
 fn serve(mut conn: TcpStream, items: &Items, fetched: &Ids, unreadable: &Ids) -> Result<()> {
+    // A client that sends nothing, or stops part-way through its request, is let go. Writes
+    // have no timeout: a renderer pauses by not reading, for as long as it likes. When one has
+    // gone, nothing answers TCP's retransmissions or window probes any more, and the system
+    // ends the connection (Linux after net.ipv4.tcp_retries2, 16 to 18 minutes by default),
+    // which ends the write and this thread.
+    conn.set_read_timeout(Some(HEAD_TIMEOUT))?;
     let mut reader = BufReader::new(conn.try_clone()?);
-    let mut line = String::new();
-    reader.read_line(&mut line)?;
+    let Some(line) = head_line(&mut reader)? else { return too_large(&mut conn) };
     let mut parts = line.split_whitespace();
     let (method, target) = (parts.next().unwrap_or("").to_string(), parts.next().unwrap_or("").to_string());
     let mut range: Option<(u64, Option<u64>)> = None;
-    loop {
-        line.clear();
-        if reader.read_line(&mut line)? == 0 || line.trim().is_empty() {
+    for n in 0.. {
+        let Some(line) = head_line(&mut reader)? else { return too_large(&mut conn) };
+        if line.trim().is_empty() {
             break;
+        }
+        if n == MAX_HEADERS {
+            return too_large(&mut conn);
         }
         if let Some(v) = line.to_ascii_lowercase().strip_prefix("range:") {
             if let Some((a, b)) = v.trim().strip_prefix("bytes=").and_then(|r| r.split_once('-')) {
@@ -533,7 +561,7 @@ fn serve(mut conn: TcpStream, items: &Items, fetched: &Ids, unreadable: &Ids) ->
         Delivery::Dsd51 => {
             let mut dsd = crate::dsdpad::Dsd51::open(&track.path).map_err(failed)?.ok_or_else(|| failed(anyhow::anyhow!("not 5.0 DSD")))?;
             let len = dsd.len();
-            let (start, end) = span(range, len);
+            let Some((start, end)) = span(range, len) else { return unsatisfiable(&mut conn, len) };
             respond(&mut conn, "audio/dsd", range.is_some(), start, end, len)?;
             if !head && end > start {
                 let mut out = std::io::BufWriter::with_capacity(1 << 16, &mut conn);
@@ -546,7 +574,7 @@ fn serve(mut conn: TcpStream, items: &Items, fetched: &Ids, unreadable: &Ids) ->
                 .map_err(failed)?
                 .ok_or_else(|| failed(anyhow::anyhow!("not a native DSD source")))?;
             let len = dsd.len();
-            let (start, end) = span(range, len);
+            let Some((start, end)) = span(range, len) else { return unsatisfiable(&mut conn, len) };
             respond(&mut conn, "audio/dsd", range.is_some(), start, end, len)?;
             if !head && end > start {
                 let mut out = std::io::BufWriter::with_capacity(1 << 16, &mut conn);
@@ -557,7 +585,7 @@ fn serve(mut conn: TcpStream, items: &Items, fetched: &Ids, unreadable: &Ids) ->
         Delivery::Original(mime) => {
             let mut file = File::open(&track.path).map_err(|e| failed(e.into()))?;
             let len = file.len().map_err(|e| failed(e.into()))?;
-            let (start, end) = span(range, len);
+            let Some((start, end)) = span(range, len) else { return unsatisfiable(&mut conn, len) };
             respond(&mut conn, mime, range.is_some(), start, end, len)?;
             if !head && end > start {
                 file.seek(SeekFrom::Start(start))?;
@@ -587,10 +615,12 @@ fn serve(mut conn: TcpStream, items: &Items, fetched: &Ids, unreadable: &Ids) ->
             let mut dither = 0x9e37_79b9_7f4a_7c15u64;
             let width = (bits / 8) as usize;
             let frame = ch * width;
+            // The duration comes from the file, and can be far beyond any real one.
             let frames = (track.duration * fmt.rate as f64).round() as u64;
-            let header = wav_header(fmt.rate, ch as u16, bits as u16, mix.mask, frames * frame as u64);
-            let len = header.len() as u64 + frames * frame as u64;
-            let (start, end) = span(range, len);
+            let data_len = frames.saturating_mul(frame as u64);
+            let header = wav_header(fmt.rate, ch as u16, bits as u16, mix.mask, data_len);
+            let len = (header.len() as u64).saturating_add(data_len);
+            let Some((start, end)) = span(range, len) else { return unsatisfiable(&mut conn, len) };
             respond(&mut conn, "audio/wav", range.is_some(), start, end, len)?;
             if head || end <= start {
                 return Ok(());
@@ -644,12 +674,28 @@ fn serve(mut conn: TcpStream, items: &Items, fetched: &Ids, unreadable: &Ids) ->
     Ok(())
 }
 
-/// Byte span [start, end) for an optional Range header over a body of `len` bytes.
-fn span(range: Option<(u64, Option<u64>)>, len: u64) -> (u64, u64) {
+/// Byte span [start, end) for an optional Range header over a body of `len` bytes. None when
+/// the range starts at or past the end of the body, or ends before it starts.
+fn span(range: Option<(u64, Option<u64>)>, len: u64) -> Option<(u64, u64)> {
     match range {
-        Some((a, b)) => (a.min(len), b.map(|b| b + 1).unwrap_or(len).min(len)),
-        None => (0, len),
+        Some((a, b)) if a >= len || b.is_some_and(|b| b < a) => None,
+        Some((a, b)) => Some((a, b.map_or(len, |b| b.saturating_add(1)).min(len))),
+        None => Some((0, len)),
     }
+}
+
+/// The answer to a Range that `span` can't satisfy.
+fn unsatisfiable(conn: &mut TcpStream, len: u64) -> Result<()> {
+    let h = format!("HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{len}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    conn.write_all(h.as_bytes())?;
+    Ok(())
+}
+
+/// The answer to a request head with a line longer than `MAX_LINE`, or more than `MAX_HEADERS`
+/// header lines.
+fn too_large(conn: &mut TcpStream) -> Result<()> {
+    conn.write_all(b"HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?;
+    Ok(())
 }
 
 fn respond(conn: &mut TcpStream, mime: &str, partial: bool, start: u64, end: u64, len: u64) -> Result<()> {
@@ -728,5 +774,123 @@ mod tests {
             assert_eq!(r & 0xffff, 0);
             assert!((r as i64 - v as i64).abs() <= 2 << 16, "{v} became {r}");
         }
+    }
+
+    #[test]
+    fn spans() {
+        assert_eq!(span(None, 1000), Some((0, 1000)));
+        assert_eq!(span(Some((0, None)), 1000), Some((0, 1000)));
+        assert_eq!(span(Some((10, Some(19))), 1000), Some((10, 20)));
+        assert_eq!(span(Some((999, Some(999))), 1000), Some((999, 1000)));
+        assert_eq!(span(Some((990, Some(5000))), 1000), Some((990, 1000)));
+        assert_eq!(span(Some((0, Some(u64::MAX))), 1000), Some((0, 1000)));
+        // Reversed, or starting at or past the end.
+        assert_eq!(span(Some((500, Some(100))), 1000), None);
+        assert_eq!(span(Some((1000, None)), 1000), None);
+        assert_eq!(span(Some((5000, Some(6000))), 1000), None);
+        assert_eq!(span(Some((0, None)), 0), None);
+    }
+
+    /// `serve` answering `request` over a socket on 127.0.0.1: what came back, and whether
+    /// `serve` was done within a few seconds.
+    fn exchange(items: &Items, request: &[u8]) -> (String, bool) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let conn = listener.accept().unwrap().0;
+        let (items, (done, finished)) = (items.clone(), std::sync::mpsc::channel());
+        std::thread::spawn(move || {
+            let _ = serve(conn, &items, &Ids::default(), &Ids::default());
+            let _ = done.send(());
+        });
+        let _ = client.write_all(request);
+        client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut reply = Vec::new();
+        let _ = client.read_to_end(&mut reply);
+        (String::from_utf8_lossy(&reply).into_owned(), finished.recv_timeout(Duration::from_secs(5)).is_ok())
+    }
+
+    /// A temporary file published as track 1, sent as it is.
+    fn published(name: &str, bytes: &[u8]) -> (Items, std::path::PathBuf) {
+        let path = std::env::temp_dir().join(format!("barfoo-httpd-{name}-{}.flac", std::process::id()));
+        std::fs::write(&path, bytes).unwrap();
+        let track = Arc::new(Track { path: path.to_string_lossy().into_owned(), ..Default::default() });
+        let items = Items::default();
+        items.lock().unwrap().insert(1, (track, Delivery::Original("audio/flac")));
+        (items, path)
+    }
+
+    #[test]
+    fn ranges_outside_the_body_get_416() {
+        let bytes: Vec<u8> = (0..1000).map(|i| b'a' + (i % 26) as u8).collect();
+        let (items, path) = published("range", &bytes);
+        let get = |range: &str| exchange(&items, format!("GET /t/1.flac HTTP/1.1\r\nRange: {range}\r\n\r\n").as_bytes());
+        let mut replies = Vec::new();
+        for range in ["bytes=1000-", "bytes=5000-6000", "bytes=500-100", "bytes=10-19", "bytes=0-18446744073709551615"] {
+            replies.push(get(range));
+        }
+        std::fs::remove_file(&path).unwrap();
+        for (reply, finished) in &replies[..3] {
+            assert!(reply.starts_with("HTTP/1.1 416 ") && reply.contains("\r\nContent-Range: bytes */1000\r\n"), "{reply}");
+            assert!(reply.ends_with("\r\n\r\n") && *finished, "{reply}");
+        }
+        // Ranges within the body get their bytes.
+        let (reply, _) = &replies[3];
+        assert!(reply.starts_with("HTTP/1.1 206 ") && reply.contains("\r\nContent-Range: bytes 10-19/1000\r\n"), "{reply}");
+        assert!(reply.contains("\r\nContent-Length: 10\r\n") && reply.ends_with("\r\n\r\nklmnopqrst"), "{reply}");
+        let (reply, _) = &replies[4];
+        assert!(reply.starts_with("HTTP/1.1 206 ") && reply.contains("\r\nContent-Range: bytes 0-999/1000\r\n"), "{reply}");
+        assert!(reply.ends_with(&String::from_utf8(bytes).unwrap()), "{reply}");
+    }
+
+    #[test]
+    fn request_heads_over_the_limits_get_431() {
+        let items = Items::default();
+        let long = "a".repeat(MAX_LINE);
+        for request in [
+            format!("GET /t/1.flac HTTP/1.1\r\nX-Long: {long}\r\n\r\n"),
+            format!("GET /{long} HTTP/1.1\r\n\r\n"),
+            format!("GET /t/1.flac HTTP/1.1\r\n{}\r\n", "X-A: b\r\n".repeat(MAX_HEADERS + 1)),
+        ] {
+            let (reply, finished) = exchange(&items, request.as_bytes());
+            assert!(reply.starts_with("HTTP/1.1 431 ") && finished, "{reply}");
+        }
+        // A head at the limits is answered as usual: nothing is published here.
+        let at = format!("GET /t/1.flac HTTP/1.1\r\nX-Long: {}\r\n{}\r\n", &long[10..], "X-A: b\r\n".repeat(MAX_HEADERS - 1));
+        let (reply, finished) = exchange(&items, at.as_bytes());
+        assert!(reply.starts_with("HTTP/1.1 404 ") && finished, "{reply}");
+    }
+
+    #[test]
+    fn a_client_that_stops_sending_is_let_go() {
+        for request in [&b""[..], b"GET /t/1.flac HTTP/1.1\r\nHost: x\r\n"] {
+            let (reply, finished) = exchange(&Items::default(), request);
+            assert!(reply.is_empty() && finished, "{reply}");
+        }
+    }
+
+    /// A duration as long as FFmpeg can give (i64::MAX microseconds) on 7.1 24-bit 192 kHz
+    /// is a WAV of more bytes than a u64 holds.
+    #[test]
+    fn a_wav_beyond_u64_bytes_is_cut_to_u64_max() {
+        let path = std::env::temp_dir().join(format!("barfoo-httpd-long-{}.wav", std::process::id()));
+        let (rate, ch, frames) = (192_000u32, 8u32, 100u32);
+        let block = ch * 3;
+        let mut w = b"RIFF".to_vec();
+        w.extend((36 + frames * block).to_le_bytes());
+        w.extend(b"WAVEfmt ");
+        for v in [16u32, 1 | ch << 16, rate, rate * block, block | 24 << 16] {
+            w.extend(v.to_le_bytes());
+        }
+        w.extend(b"data");
+        w.extend((frames * block).to_le_bytes());
+        w.resize(w.len() + (frames * block) as usize, 0);
+        std::fs::write(&path, w).unwrap();
+        let track = Track { path: path.to_string_lossy().into_owned(), duration: i64::MAX as f64 / 1e6, ..Default::default() };
+        let items = Items::default();
+        items.lock().unwrap().insert(1, (Arc::new(track), Delivery::Wav(WavSpec { max_rate: rate, bits: 0, channels: 0 })));
+        let (reply, finished) = exchange(&items, b"HEAD /t/1.wav HTTP/1.1\r\n\r\n");
+        std::fs::remove_file(&path).unwrap();
+        assert!(reply.starts_with("HTTP/1.1 200 ") && reply.contains(&format!("\r\nContent-Length: {}\r\n", u64::MAX)), "{reply}");
+        assert!(finished);
     }
 }
