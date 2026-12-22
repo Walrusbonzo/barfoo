@@ -247,6 +247,10 @@ pub(super) fn parse_header(data: &[u8], context: &HeaderContext) -> HeaderOutcom
         0
     } else {
         // No stream info and not the first frame: assume this is not the short last frame.
+        // libFLAC assumes it again for every frame, and so gives the last one, when it is
+        // short, a wrong number, on which a seek near the end fails. Here the first good
+        // frame settles the block size.
+        next_fixed_block_size = blocksize;
         u64::from(blocksize) * number
     };
 
@@ -1066,6 +1070,8 @@ mod tests {
         // Without stream info the frame's own block size is used.
         let bare = HeaderContext::default();
         assert_eq!(parsed(&data, &bare).sample_number, 128 * 4096);
+        // It then holds for the frames that follow, whichever number the stream starts at.
+        assert_eq!(parsed(&data, &bare).next_fixed_block_size, 4096);
         let first = with_crc(vec![0xff, 0xf8, 0xc9, 0x08, 0x00]);
         assert_eq!(parsed(&first, &bare).next_fixed_block_size, 4096);
     }

@@ -1745,4 +1745,35 @@ mod tests {
         let _ = std::fs::remove_file(&p);
         assert!(both == samples);
     }
+
+    /// A stream cut from a longer one keeps that one's frame numbers. It starts at 0 all the
+    /// same and seeks to the sample, without a header and behind one that gives no length.
+    #[test]
+    fn a_cut_flac_starts_at_nought_and_seeks() {
+        let (p, samples) = flac("cut", 44_100, 2, 100_000);
+        let whole = std::fs::read(&p).unwrap();
+        let audio = crate::flac::metadata_edit::Metadata::read(&mut std::io::Cursor::new(&whole)).unwrap().audio_offset() as usize;
+        // Frame 5, by its header: the sync code, two bytes of format, the number.
+        let start = &whole[audio..audio + 4];
+        let at = audio + whole[audio..].windows(5).position(|w| w[..4] == *start && w[4] == 5).unwrap();
+        let rest_of = &samples[5 * 4096 * 2..];
+        let mut header = whole[..42].to_vec();
+        header[4] = 0x80;
+        // The low 36 bits of these are the length; then comes the MD5.
+        header[21] &= 0xf0;
+        header[22..42].fill(0);
+        for head in [&[][..], &header] {
+            std::fs::write(&p, [head, &whole[at..]].concat()).unwrap();
+            let mut d = Decoder::open(&p.to_string_lossy(), 0).unwrap();
+            let first = d.next().unwrap().unwrap();
+            assert_eq!(first.pos, 0.0);
+            assert!(first.data == rest_of[..first.data.len()]);
+            let n = rest_of.len() / 2;
+            for to in [n - 1, 0, n / 2, 3, n - 5000, 4096] {
+                d.seek(to as f64 / 44_100.0).unwrap();
+                assert!(rest(&mut d) == rest_of[to * 2..], "from {to} of {n}, header of {}", head.len());
+            }
+        }
+        let _ = std::fs::remove_file(&p);
+    }
 }

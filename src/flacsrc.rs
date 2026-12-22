@@ -87,7 +87,7 @@ pub struct Flac {
     total: u64,
     /// A container's own length, in seconds.
     length: Option<f64>,
-    /// The number the stream's first sample has: not 0 in a container cut from a longer one.
+    /// The number the stream's first sample has: not 0 in a stream cut from a longer one.
     first: Option<u64>,
     /// The block last read, interleaved and left-justified, and where it starts.
     pub data: Vec<i32>,
@@ -199,7 +199,8 @@ impl Flac {
         self.damage.append(&mut errors);
         let Some(block) = got? else { return Ok(false) };
         if self.first.is_none() {
-            self.first = Some(if matches!(self.stream, Stream::File(_)) { 0 } else { block.first_sample });
+            // A stream that doesn't give its length may be cut from a longer one.
+            self.first = Some(if self.total > 0 { 0 } else { block.first_sample });
             self.fmt = format(block.sample_rate, block.channels, block.bits_per_sample, self.mask);
         }
         self.at = block.first_sample;
@@ -237,7 +238,7 @@ impl Flac {
             return Ok(());
         }
         match &mut self.stream {
-            Stream::File(d) => d.seek(sample)?,
+            Stream::File(d) => d.seek(sample + self.first.unwrap_or(0))?,
             Stream::Packets(slot) => {
                 let mut p = slot.take().context("the stream was lost in a seek")?.into_inner();
                 let (tb, start) = p.ictx.stream(p.stream).map_or((0.0, 0), |s| (f64::from(s.time_base()), s.start_time()));
