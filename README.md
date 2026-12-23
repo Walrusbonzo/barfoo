@@ -223,7 +223,7 @@ barfoo's SACD support stands on earlier open work:
   (Direct Stream Transfer) decoder derived from the reference decoder of ISO/IEC 14496-3
   (MPEG-4 Audio, Subpart 10, lossless coding of oversampled audio), as distributed with
   [sacd-ripper](https://github.com/sacd-ripper/sacd-ripper) and Maxim V. Anisiutkin's
-  foo_input_sacd. The vectorised prediction and the AVX2 build are barfoo's own; the bit
+  foo_input_sacd. The vectorised prediction and the assembly version are barfoo's own; the bit
   stream handling, filter and probability tables follow libdstdec.
 - **SACD disc layout.** The reading of the master TOC, area TOCs, disc text and audio
   sectors in [`src/sacd.rs`](src/sacd.rs) follows sacd-ripper and foo_input_sacd.

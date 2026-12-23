@@ -124,18 +124,32 @@ Any x86-only fast path needs a portable path beside it that stays correct and re
 
 ## DST decoder ([src/dst.rs](src/dst.rs))
 
-- Two builds of the bit loop, chosen at run time: AVX2 (+BMI/LZCNT) and a portable one.
-  `BARFOO_DST=plain` forces the portable one, which is how to test it on an x86 machine.
+- Two versions of the bit loop, chosen at run time: assembly for x86-64 with AVX2 (+BMI/LZCNT),
+  [src/dst/x86.rs](src/dst/x86.rs), and portable Rust (`stretch`), which ARM and Android use.
+  `BARFOO_DST=plain` forces the portable one, which is how to test it on an x86 machine. They
+  share one layout (`Work`, `ChanWork`) and must do the same steps: change both together.
 - `barfoo dstbench <sacd.iso> [frames] [stereo|multi]` times the decoder on frames held in
   memory and prints an MD5 of the output. The MD5 must not change when the decoder does.
-- `cargo test dst::` checks that every build decodes the same bits, against fixed checksums.
-- Measured on a Zen 4 desktop, stereo / 5.1, as multiples of real time: AVX2 about 41 / 15 to 17,
-  portable about 27 / 9 to 11. A table-lookup decoder does 24 / 7 to 9.
+- `cargo test dst::` checks that both versions decode the same bits, against fixed checksums that
+  came from the decoder before the assembly (frames in several segments included).
+- Measured on a Zen 4 desktop with made-up frames of 128-coefficient filters, stereo / 5.1, as
+  multiples of real time (2026-12-23, idle): assembly 50 / 19, portable 29.5 / 9.4. Before, the
+  AVX2 loop did 41 / 14.4 and the portable one 24.7 / 9.1. Not timed on a real disc since.
+- The gain comes from where the far predictions are worked out: one channel's after every fourth
+  bit, filling the time spent waiting for the arithmetic decoder (about 11 of the 15 to 18
+  cycles a bit takes). In one lump at the start of a group they save little, and intrinsics in
+  the same order gain less than assembly, as the compiler reorders them and spills registers.
+- Neither cache limits the assembly, nor did they the AVX2 loop before it: under 0.02 first-level
+  data misses a bit in 5.1, over 99% of operations from the op cache. The reorder buffer never
+  fills either. (The portable version's weren't counted.)
 - An AVX-512 (VNNI) build of the sums is slower than AVX2 on Zen 4: don't add one.
-- The loop is limited by instructions per bit and by the arithmetic decoder's serial chain.
-  Calls or panics inside the loop push its state onto the stack and cost a lot.
-- Not checked on ARM: the portable path is plain Rust and has only been compiled and run
-  on x86.
+- Calls or panics inside the Rust loop push its state onto the stack and cost a lot.
+- FFmpeg's `dst` decoder gives the same bits on frames in one segment, which is all it supports.
+  It differs where a probability table has a single entry: it reads that entry from the frame,
+  barfoo takes 128 without reading, as libdstdec does.
+- The portable version passes its tests built for ARM and run under qemu (2026-12-23). Not run on
+  a real ARM processor, and its speed there isn't known. The assembly hasn't been built on
+  Windows or run on a Zen 2.
 
 ## DLNA device profiles ([src/profile.rs](src/profile.rs))
 
