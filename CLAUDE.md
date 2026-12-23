@@ -112,9 +112,9 @@ a narrower set than FFmpeg can decode.
 - Extra mode's search: which preset is tried next depends on whether the last one won (about three
   in ten do), so `Step::ahead` picks the likeliest and `Pass::train_abreast` trains up to eight at once.
   Those not needed are dropped: the choice stays WavPack's. A delta of 0 trains on the whole block
-  and can't join them. Half the time left is `wave::fan`, a fifth the trials' `steps`. On a Cortex-A76 it
-  gains only 2 to 4% at the highest quality (2026-12-23), with the same files. The plain loops, which small ARM
-  cores take, need 25% less time than before on the Zen 4; not yet timed on such a core.
+  and can't join them. Half the time left is `wave::fan`, a fifth the trials' `steps`. At the highest quality
+  an A76 takes 2 to 6% less time than before and an A55, with the plain loops, 7 to 9% less (2026-12-23), with
+  the same files. On the A76 the plain loops take 15 to 22% longer than NEON.
 - An AVX-512 version of `fan` is 6% slower on Zen 4: don't add one. The decoder mostly waits for its own
   last results, so wider vectors don't help it.
 - On ARM the encoder's MD5 isn't woven into the prediction loop. Not run on a Zen 2 or Windows, and
