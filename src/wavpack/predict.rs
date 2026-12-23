@@ -160,13 +160,7 @@ impl Pass {
         let mut fan = Fan::default();
         let mut data = if COST { vec![[0; 2]; frames.len()] } else { Vec::new() };
         for (i, p) in passes.iter_mut().enumerate() {
-            if COST {
-                p.clone().apart::<false>(frames, &mut data, n);
-            }
-            let sums = p.apart::<true>(frames, &mut [], n);
-            if SUM {
-                fan.sums[i] = sums;
-            }
+            fan.sums[i] = p.apart::<SUM, COST>(frames, &mut data, n);
             if COST {
                 fan.costs[i] = super::search::cost(&data, n, limit);
             }
@@ -174,10 +168,11 @@ impl Pass {
         fan
     }
 
-    /// `process::<true>` from `data` to `out`, or with `SUM` only the sums of the weights after
-    /// every frame, and `out` may be empty. What a predictor looks back at is still there in
-    /// `data`, so nothing is kept but the weights.
-    pub fn apart<const SUM: bool>(&mut self, data: &[[i32; 2]], out: &mut [[i32; 2]], n: usize) -> [i64; 2] {
+    /// `process::<true>` over `data`, which stays as it is: with `STORE` the residuals go to `out`,
+    /// which may be empty otherwise, and with `SUM` it gives the sums of the weights after every
+    /// frame. What a predictor looks back at is still there in `data`, so nothing is kept but the
+    /// weights.
+    pub fn apart<const SUM: bool, const STORE: bool>(&mut self, data: &[[i32; 2]], out: &mut [[i32; 2]], n: usize) -> [i64; 2] {
         let begun = data.len().min(8);
         let mut head = [[0; 2]; 8];
         head[..begun].copy_from_slice(&data[..begun]);
@@ -186,19 +181,21 @@ impl Pass {
             sums = self.sums(&mut head[..begun], n);
         } else {
             self.process::<true>(&mut head[..begun], n, 0);
+        }
+        if STORE {
             out[..begun].copy_from_slice(&head[..begun]);
         }
         if data.len() <= 8 {
             return sums;
         }
-        let still = !SUM && self.delta == 0 && self.w.iter().all(|w| w.unsigned_abs() < 1 << 20);
+        let still = STORE && !SUM && self.delta == 0 && self.w.iter().all(|w| w.unsigned_abs() < 1 << 20);
         macro_rules! each {
             ($($term:pat => $as:literal)*) => {
                 match (self.term, n) {
                     $(($term, 1) if still => self.still::<1, $as>(data, out),
                       ($term, _) if still => self.still::<2, $as>(data, out),
-                      ($term, 1) => self.rest::<SUM, 1, $as>(data, out, &mut sums),
-                      ($term, _) => self.rest::<SUM, 2, $as>(data, out, &mut sums),)*
+                      ($term, 1) => self.rest::<SUM, STORE, 1, $as>(data, out, &mut sums),
+                      ($term, _) => self.rest::<SUM, STORE, 2, $as>(data, out, &mut sums),)*
                     _ => unreachable!("validated predictor term"),
                 }
             };
@@ -233,7 +230,7 @@ impl Pass {
         from(0).zip(from(1)).zip(from(2)).zip(from(far)).map(|(((x, a), b), far)| [x, a, b, far])
     }
     #[inline(never)]
-    fn rest<const SUM: bool, const N: usize, const TERM: i32>(&mut self, data: &[[i32; 2]], out: &mut [[i32; 2]], sums: &mut [i64; 2]) {
+    fn rest<const SUM: bool, const STORE: bool, const N: usize, const TERM: i32>(&mut self, data: &[[i32; 2]], out: &mut [[i32; 2]], sums: &mut [i64; 2]) {
         let (mut w, delta, mut sum) = (self.w, self.delta, *sums);
         let mut step = |[x, a, b, far]: [&[i32; 2]; 4]| {
             let mut y = *x;
@@ -251,13 +248,13 @@ impl Pass {
             }
             y
         };
-        if SUM {
-            for at in self.from_ninth(data) {
-                step(at);
-            }
-        } else {
+        if STORE {
             for (at, y) in self.from_ninth(data).zip(&mut out[8..]) {
                 *y = step(at);
+            }
+        } else {
+            for at in self.from_ninth(data) {
+                step(at);
             }
         }
         (self.w, *sums) = (w, sum);
@@ -447,7 +444,7 @@ impl Pass {
     }
     pub fn forward(&mut self, data: &[[i32; 2]], out: &mut [[i32; 2]], n: usize) {
         self.round();
-        self.apart::<false>(data, out, n);
+        self.apart::<false, true>(data, out, n);
         self.rotate(data.len());
     }
     /// `forward` for all of them, one after another.
