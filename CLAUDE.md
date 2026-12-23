@@ -85,9 +85,17 @@ a narrower set than FFmpeg can decode.
   at CBR 320, V2 and V4, and AAC files are the same bytes, 4.0 and 5.1 included.
 - MP3 tags come from `tags::ffmpeg_pairs`, as the tag editor writes them: every field is kept,
   and the comment is a TXXX frame, not COMM.
-- The FFmpeg must have `libmp3lame`. The Android and Windows build scripts ask for it
-  (`build-deps.sh`: LAME 3.100 static into libavcodec; `setup-deps.ps1`: vcpkg's `mp3lame`),
-  but neither has been run since (2026-12-22): the libraries there need rebuilding first.
+- The FFmpeg must have `libmp3lame`. Android and Windows have LAME 4.1, static inside libavcodec:
+  - Android: `build-deps.sh`. A new version in its `LAME=` line rebuilds LAME and FFmpeg.
+  - Windows: barfoo's own vcpkg port ([windows/ports/mp3lame](windows/ports/mp3lame/portfile.cmake)),
+    as vcpkg's is still 3.100; `setup-deps.ps1` puts it before vcpkg's. For a new version, change
+    `version` in its `vcpkg.json` and the `SHA512` in its `portfile.cmake`. Not run on Windows yet
+    (2026-12-23), so the libraries there need rebuilding first. From Linux, vcpkg's scripts
+    accept the port, and LAME's Windows file list builds with MinGW and encodes under Wine.
+- On the Android emulator (2026-12-23), as x86_64 and as arm64 under translation: the tests pass,
+  and files are as close to the original as Linux's with the same LAME. They aren't always the same
+  bytes, probably because other vector code rounds differently. The app plays the
+  Low quality stream, with pause, seek and the next track. Not tried on a real phone.
 
 ## Configuration
 
@@ -248,9 +256,9 @@ with `BARFOO_LISTEN=127.0.0.1` (no mDNS, and the API can't be reached from the n
   colours, which can be too faint: keep white text on the primary blue at 4.5:1 or better.
 - Code that checks a track's file is there uses `vfs::exists`, not `Path::exists`, or every
   file on a share looks missing.
-- Not on Android yet: the helper programs (conversion, tag writing). FLAC needs none of them:
-  converting to it and editing its tags work there from the command line (`barfoo convert`, `tag`,
-  `util`), but the app has no screens for them.
+- Not on Android yet: the helper programs (WavPack conversion, writing tags other than FLAC's).
+  Converting to FLAC, MP3 and AAC and editing FLAC tags need none of them and work there from
+  the command line (`barfoo convert`, `tag`, `util`), but the app has no screens for them.
 - Running the arm64 engine by hand on the x86_64 emulator: the translator ignores
   `LD_LIBRARY_PATH`, so link a test build with `-C link-arg=-Wl,-rpath,<folder on the device>`.
   `barfoo convert` often crashes there as it exits, in `libndk_translation.so`, after its files are

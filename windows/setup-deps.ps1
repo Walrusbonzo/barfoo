@@ -4,7 +4,8 @@
 # -DaemonOnly leaves GTK out.
 #
 # vcpkg's ffmpeg port has no libbluray option, and barfoo reads Blu-ray discs through FFmpeg's
-# `bluray:` protocol, so the port is copied and given a `bluray` feature.
+# `bluray:` protocol, so the port is copied and given a `bluray` feature. Its LAME is still 3.100,
+# so barfoo has its own port of 4.1, in windows\ports.
 
 param([switch]$DaemonOnly)
 
@@ -18,6 +19,10 @@ $port = "$overlay\ffmpeg"
 if (Test-Path $port) { Remove-Item -Recurse -Force $port }
 New-Item -ItemType Directory -Force $overlay | Out-Null
 Copy-Item -Recurse "$vcpkg\ports\ffmpeg" $port
+# Copied as well: used from here, vcpkg's records would name this folder.
+$lame = "$overlay\mp3lame"
+if (Test-Path $lame) { Remove-Item -Recurse -Force $lame }
+Copy-Item -Recurse "$PSScriptRoot\ports\mp3lame" $lame
 
 # Edited as text: files are written without a BOM, which vcpkg requires.
 $utf8 = New-Object System.Text.UTF8Encoding $false

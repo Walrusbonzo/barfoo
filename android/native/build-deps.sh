@@ -20,9 +20,9 @@ NFS=libnfs-libnfs-8.1.0
 BLURAY=libbluray-1.5.0
 UDFREAD=libudfread-1.2.0
 SOXR=soxr-0.1.3-Source
-LAME=lame-3.100
-# What FFmpeg is built with: a change rebuilds it.
-FFMPEG_WITH="libbluray libsoxr libmp3lame aac"
+LAME=lame-4.1
+# What FFmpeg is built with: a change rebuilds it. A new LAME does too.
+FFMPEG_WITH="libbluray libsoxr $LAME aac"
 MESON=${MESON:-$DEPS/venv/bin/meson}
 
 case $ABI in
@@ -87,16 +87,19 @@ make install >/dev/null
 fi
 
 # LAME, the MP3 encoder: static, into libavcodec, where barfoo reaches it as FFmpeg's
-# libmp3lame encoder. The library only: no program, and no MP3 decoder of its own.
-if [ ! -e "$OUT/lib/libmp3lame.a" ]; then
+# libmp3lame encoder. The library only: no program, and no MP3 decoder of its own. Its
+# assertions name the source files, which without the prefix map would hold this folder's path.
+if [ "$(cat "$OUT/lib/.lame-version" 2>/dev/null)" != "$LAME" ]; then
 rm -rf "$BUILD/lame"
 mkdir -p "$BUILD/lame"
 cd "$BUILD/lame"
-CC=$TRIPLE$API-clang AR=llvm-ar RANLIB=llvm-ranlib "$DEPS/src/$LAME/configure" \
+CC=$TRIPLE$API-clang AR=llvm-ar RANLIB=llvm-ranlib CPPFLAGS="-fmacro-prefix-map=$DEPS/src/=" \
+"$DEPS/src/$LAME/configure" \
     --host=$TRIPLE --prefix="$OUT" --disable-shared --enable-static --with-pic \
-    --disable-frontend --disable-decoder --disable-gtktest >/dev/null
+    --disable-frontend --disable-decoder >/dev/null
 make -j"$JOBS" >/dev/null
 make install >/dev/null
+echo "$LAME" > "$OUT/lib/.lame-version"
 rm -f "$OUT/lib/.ffmpeg-with"
 fi
 

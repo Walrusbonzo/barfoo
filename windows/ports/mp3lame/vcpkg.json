@@ -1,0 +1,14 @@
+{
+  "name": "mp3lame",
+  "version": "4.1",
+  "description": "LAME, the MP3 encoder: barfoo's port, for FFmpeg's libmp3lame encoder",
+  "homepage": "https://lame.sourceforge.io",
+  "license": "LGPL-2.0-or-later",
+  "supports": "windows & x64 & !uwp & !mingw",
+  "dependencies": [
+    {
+      "name": "vcpkg-msbuild",
+      "host": true
+    }
+  ]
+}
