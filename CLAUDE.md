@@ -77,6 +77,15 @@ a narrower set than FFmpeg can decode.
   on one thread. Against the code before, encoding takes 10% fewer cycles at level 0, 24% at
   level 5 and 9% at level 8. `barfoo verify` hashes with `flac::Md5` (40% fewer cycles); the
   `md-5` crate remains for disc identities and `dstbench`.
+- On x86-64 left, right, mid and side go through the encoder together: their autocorrelations
+  (`autocorrelation_four_lags`: a register per lag, a lane per signal, windowed on the way) and
+  predictors (`compute_lp_coefficients_of_four`) are worked out side by side, up to order 12. What
+  doesn't make up a four goes by pairs, as on ARM. Levels differ in what helps: at level 5 the MD5 alone sets the
+  pace, so the windowing rides along with it (`along`); at 13 lags there are no registers left for
+  that and it costs time. Two steps to a group of MD5 (`unit`) is best; eight is 5 to 8% slower at level 5.
+- Zen 4 (2026-12-23), time against the version before: level 8 23% less at 16-bit and 20% at 24-bit, level 5 7
+  and 5%, level 0 the same. AVX-512 is used for the 24-bit residuals (VNNI, 2%) and the fixed
+  predictors' estimate (2% at level 5). VNNI for 16-bit residuals gains nothing. Not timed on a Zen 2.
 - The Rice reader and the LPC restore loops are at the processor's limit: a hand-scheduled
   assembly copy of the LPC loop is no faster than the compiled one, 32 registers gain 2%, and an
   AVX-512 MD5 is slower than the scalar one. Don't add those. (2026-12-22, Zen 4 only, with the
@@ -109,6 +118,9 @@ a narrower set than FFmpeg can decode.
 - On AVX2 the encoder's MD5 runs in the prediction loop (`Hashing` in x86.rs), 8 to 16% faster in the
   normal modes. MD5 is the straight line there and calls the frame: a jump from the frame to the next MD5
   steps is mispredicted nearly every time. In the loop that writes the numbers it gains nothing.
+- The sums in `sum_words` and `sum_frames` take eight values at a time, and a stream's sample buffer is
+  kept from block to block (new memory costs page faults). With these, encoding takes 6 to 8% less time than
+  the figures above and decoding 3%.
 - Extra mode's search: which preset is tried next depends on whether the last one won (about three
   in ten do), so `Step::ahead` picks the likeliest and `Pass::train_abreast` trains up to eight at once.
   Those not needed are dropped: the choice stays WavPack's. A delta of 0 trains on the whole block

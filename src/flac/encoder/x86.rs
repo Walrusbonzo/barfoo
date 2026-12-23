@@ -44,7 +44,9 @@ pub fn install(kernels: &mut Kernels, max_lpc_order: u32) {
     let (single, pair) = autocorrelation_kernels(max_lpc_order + 1);
     kernels.lpc_compute_autocorrelation = single;
     kernels.lpc_compute_autocorrelation_pair = pair;
+    kernels.lpc_compute_autocorrelation_four = autocorrelation_four(max_lpc_order + 1);
     kernels.lpc_autocorrelation_pair_wants_twins = autocorrelation_pair_wants_twins(max_lpc_order + 1);
+    kernels.lpc_compute_lp_coefficients_four = Some(lp_coefficients_of_four);
     kernels.sample_range = sample_range;
     kernels.deinterleave_stereo = deinterleave_stereo;
     kernels.lpc_window_data = window_data;
@@ -57,7 +59,185 @@ pub fn install(kernels: &mut Kernels, max_lpc_order: u32) {
     kernels.lpc_compute_residual_from_qlp_coefficients_64bit = residual_wide;
     kernels.lpc_compute_residual_from_qlp_coefficients_limit_residual = residual_limit;
     kernels.precompute_partition_info_sums = precompute_partition_info_sums;
+    kernels.set_partitioned_rice = set_partitioned_rice;
     kernels.write_rice = Some(write_rice);
+}
+
+/// [`frame::precompute_partition_info_sums`]. Eight sums in 32 bits run through a partition, which
+/// is less work than 64 bits for each residual; where they could overflow, the portable routine's
+/// copy does it.
+fn precompute_partition_info_sums(
+    residual: &[i32],
+    sums: &mut [u64],
+    residual_samples: u32,
+    predictor_order: u32,
+    min_partition_order: u32,
+    max_partition_order: u32,
+    bps: u32,
+) {
+    let step = ((residual_samples + predictor_order) >> max_partition_order) as usize;
+    let partitions = 1usize << max_partition_order;
+    let fits = partitions >= 4 && step >= 16 && step % 8 == 0 && predictor_order as usize <= step;
+    // SAFETY: the kernels are only installed where there is AVX2.
+    let done = fits && unsafe {
+        let (sums, order) = (&mut sums[..partitions], predictor_order as usize);
+        if bps + frame::MAX_EXTRA_RESIDUAL_BPS < 32 - (step as u32).ilog2() {
+            partition_sums::<true>(residual, sums, step, order)
+        } else {
+            partition_sums::<false>(residual, sums, step, order)
+        }
+    };
+    if !done {
+        partition_info_sums_compiled(
+            residual,
+            sums,
+            residual_samples,
+            predictor_order,
+            min_partition_order,
+            max_partition_order,
+            bps,
+        );
+        return;
+    }
+    // SAFETY: as above.
+    unsafe { merge_sums(sums, partitions, max_partition_order.saturating_sub(min_partition_order)) };
+}
+
+/// The sums of `orders` lower orders, each from pairs of the one before it.
+#[target_feature(enable = "avx2")]
+fn merge_sums(mut sums: &mut [u64], mut partitions: usize, orders: u32) {
+    for _ in 0..orders {
+        let (above, below) = sums.split_at_mut(partitions);
+        partitions /= 2;
+        for (sum, pair) in below[..partitions].iter_mut().zip(above.as_chunks::<2>().0) {
+            *sum = pair[0].wrapping_add(pair[1]);
+        }
+        sums = below;
+    }
+}
+
+/// The sums of the partitions of `step` samples, the first of which is `order` short. False if
+/// one didn't fit. With `WRAP` they are added in 32 bits, as the portable routine does with small
+/// numbers.
+#[target_feature(enable = "avx2")]
+fn partition_sums<const WRAP: bool>(residual: &[i32], sums: &mut [u64], step: usize, order: usize) -> bool {
+    let low = _mm256_set1_epi64x(0xffff_ffff);
+    let mut any = _mm256_setzero_si256();
+    assert!(residual.len() + order >= sums.len() * step && order <= step);
+    for (group, sums) in sums.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let mut wide = [_mm256_setzero_si256(); 4];
+        for (i, wide) in wide.iter_mut().enumerate() {
+            let partition = 4 * group + i;
+            let mut sum = _mm256_setzero_si256();
+            let end = (partition + 1) * step - order;
+            let mut at = (partition * step).saturating_sub(order);
+            if partition == 0 {
+                // What is over eight, one by one.
+                let mut first = 0u32;
+                while (end - at) % 8 != 0 {
+                    let x = residual[at].unsigned_abs();
+                    any = _mm256_or_si256(any, _mm256_set1_epi32(x as i32));
+                    first = first.wrapping_add(x);
+                    at += 1;
+                }
+                // Up to seven of them: `any` covers these in the lane they are in.
+                sum = _mm256_castsi128_si256(_mm_cvtsi32_si128(first as i32));
+            }
+            let mut other = _mm256_setzero_si256();
+            let (twos, one) = residual[at..end].as_chunks::<8>().0.as_chunks::<2>();
+            for [a, b] in twos {
+                let (a, b) = (_mm256_abs_epi32(load_epi32(a)), _mm256_abs_epi32(load_epi32(b)));
+                if !WRAP {
+                    any = _mm256_or_si256(any, _mm256_or_si256(a, b));
+                }
+                sum = _mm256_add_epi32(sum, a);
+                other = _mm256_add_epi32(other, b);
+            }
+            if let [a] = one {
+                let a = _mm256_abs_epi32(load_epi32(a));
+                any = _mm256_or_si256(any, a);
+                sum = _mm256_add_epi32(sum, a);
+            }
+            sum = _mm256_add_epi32(sum, other);
+            *wide = _mm256_add_epi64(_mm256_and_si256(sum, low), _mm256_srli_epi64::<32>(sum));
+        }
+        let a = _mm256_add_epi64(_mm256_unpacklo_epi64(wide[0], wide[1]), _mm256_unpackhi_epi64(wide[0], wide[1]));
+        let b = _mm256_add_epi64(_mm256_unpacklo_epi64(wide[2], wide[3]), _mm256_unpackhi_epi64(wide[2], wide[3]));
+        let all = _mm256_add_epi64(_mm256_permute2x128_si256::<0x20>(a, b), _mm256_permute2x128_si256::<0x31>(a, b));
+        let all = if WRAP { _mm256_and_si256(all, low) } else { all };
+        // SAFETY: there is room for four.
+        unsafe { _mm256_storeu_si256(sums.as_mut_ptr().cast(), all) };
+    }
+    let mut lanes = [0i32; 8];
+    store_epi32(&mut lanes, any);
+    let largest = lanes.iter().fold(0, |all, &x| all | x as u32);
+    // The first partition has up to seven more in one lane.
+    WRAP || u64::from(largest) * (step as u64 / 8 + 7) <= u64::from(u32::MAX)
+}
+
+/// [`frame::set_partitioned_rice`], four partitions at a time.
+fn set_partitioned_rice(
+    sums: &[u64],
+    residual_samples: u32,
+    predictor_order: u32,
+    rice_parameter_limit: u32,
+    partition_order: u32,
+    parameters: &mut [u32],
+    bits: &mut u32,
+) -> bool {
+    let partitions = 1usize << partition_order;
+    let samples = (residual_samples + predictor_order) >> partition_order;
+    if partitions >= 4 && samples > predictor_order && samples > 1 {
+        let first = samples - predictor_order;
+        // SAFETY: the kernels are only installed where there is AVX2.
+        let total = unsafe { rice_parameters(&sums[..partitions], samples, first, rice_parameter_limit, &mut parameters[..partitions]) };
+        if let Some(total) = total {
+            *bits = total;
+            return true;
+        }
+    }
+    frame::set_partitioned_rice(sums, residual_samples, predictor_order, rice_parameter_limit, partition_order, parameters, bits)
+}
+
+/// None if a sum has more than 32 bits.
+#[target_feature(enable = "avx2")]
+fn rice_parameters(sums: &[u64], samples: u32, first: u32, limit: u32, parameters: &mut [u32]) -> Option<u32> {
+    let set = |x: u32| i64::from(x);
+    let one = _mm256_set1_epi64x(1);
+    let most = _mm256_set1_epi64x(set(limit - 1));
+    // 2^52: with these bits a whole number below it is the lower half of a float.
+    let float = _mm256_set1_epi64x(1023 + 52 << 52);
+    let mut divisor = _mm256_setr_epi64x(set(0x40000 / first), set(0x40000 / samples), set(0x40000 / samples), set(0x40000 / samples));
+    let mut count = _mm256_setr_epi64x(set(first), set(samples), set(samples), set(samples));
+    let (mut total, mut all) = (_mm256_setzero_si256(), _mm256_setzero_si256());
+    for (sums, parameters) in sums.as_chunks::<4>().0.iter().zip(parameters.as_chunks_mut::<4>().0) {
+        // SAFETY: there are four.
+        let sum = unsafe { _mm256_loadu_si256(sums.as_ptr().cast()) };
+        all = _mm256_or_si256(all, sum);
+        // One less, but not less than 0.
+        let less = _mm256_sub_epi64(sum, _mm256_andnot_si256(_mm256_cmpeq_epi64(sum, _mm256_setzero_si256()), one));
+        let scaled = _mm256_srli_epi64::<18>(_mm256_mul_epu32(less, divisor));
+        // How many bits that has: from the exponent, which is 0 for 0.
+        let x = _mm256_sub_pd(_mm256_castsi256_pd(_mm256_or_si256(scaled, float)), _mm256_castsi256_pd(float));
+        let exponent = _mm256_srli_epi64::<52>(_mm256_castpd_si256(x));
+        // No more than 32 bits are in use, so the narrower instructions will do.
+        let parameter = _mm256_max_epi32(_mm256_sub_epi32(exponent, _mm256_set1_epi64x(1022)), _mm256_setzero_si256());
+        let parameter = _mm256_min_epi32(parameter, most);
+        let fixed = _mm256_mul_epu32(_mm256_add_epi64(parameter, one), count);
+        let variable = _mm256_srlv_epi64(_mm256_add_epi64(sum, sum), parameter);
+        let part = _mm256_sub_epi64(_mm256_add_epi64(fixed, variable), _mm256_srli_epi64::<1>(count));
+        total = _mm256_add_epi64(total, part);
+        let narrow = _mm256_permutevar8x32_epi32(parameter, _mm256_setr_epi32(0, 2, 4, 6, 0, 0, 0, 0));
+        // SAFETY: there is room for four.
+        unsafe { _mm_storeu_si128(parameters.as_mut_ptr().cast(), _mm256_castsi256_si128(narrow)) };
+        divisor = _mm256_set1_epi64x(set(0x40000 / samples));
+        count = _mm256_set1_epi64x(set(samples));
+    }
+    if sum_lanes_64(_mm256_srli_epi64::<32>(all)) != 0 {
+        return None;
+    }
+    let total = sum_lanes_64(total) + u64::from(frame::ENTROPY_CODING_METHOD_TYPE_LEN + frame::PARTITIONED_RICE_ORDER_LEN) + sums.len() as u64 * u64::from(frame::PARTITIONED_RICE_PARAMETER_LEN);
+    Some(total.min(u64::from(u32::MAX)) as u32)
 }
 
 /// Defines a kernel that is a portable routine compiled again with AVX2 (and the other
@@ -96,6 +276,16 @@ compiled_for_avx2! {
 }
 
 compiled_for_avx2! {
+    /// [`lpc::compute_lp_coefficients_of_four`].
+    fn lp_coefficients_of_four(
+        autoc: &[[f64; MAX_LPC_ORDER + 1]; 4],
+        max_order: usize,
+        lpc: &mut [[[f64; 4]; MAX_LPC_ORDER]; MAX_LPC_ORDER],
+        error: &mut [[f64; 4]; MAX_LPC_ORDER],
+    ) -> bool = lpc::compute_lp_coefficients_of_four;
+}
+
+compiled_for_avx2! {
     /// [`fixed::compute_best_predictor_limit_residual`].
     fn fixed_compute_best_predictor_limit_residual(signal: &[i32], at: usize, data_len: u32, bits: &mut [f32; 5]) -> u32 =
         fixed::compute_best_predictor_limit_residual_inline;
@@ -109,7 +299,7 @@ compiled_for_avx2! {
 
 compiled_for_avx2! {
     /// [`frame::precompute_partition_info_sums`].
-    fn precompute_partition_info_sums(
+    fn partition_info_sums_compiled(
         residual: &[i32],
         abs_residual_partition_sums: &mut [u64],
         residual_samples: u32,
@@ -218,49 +408,102 @@ fn sum_lanes_64(v: __m256i) -> u64 {
     lanes.iter().map(|&lane| u64::from(lane as u32)).sum()
 }
 
-#[target_feature(enable = "avx2")]
-fn fixed_best_predictor_32(signal: &[i32], at: usize, data_len: u32, bits: &mut [f32; 5]) -> u32 {
-    let data = &signal[at - 4..at + data_len as usize];
-    let (sums, done) = fixed_error_sums(data);
-    let rest = fixed::total_errors_32(&data[done..]);
-    let errors: [u64; 5] = std::array::from_fn(|k| u64::from(sum_lanes_32(sums[k]).wrapping_add(rest[k])));
-    fixed::best_predictor_for_errors(errors, data_len, bits)
+/// [`fixed_error_sums`] with AVX-512's shift across a whole vector: the differences one sample
+/// back come from the step before, so that each is worked out once.
+#[target_feature(enable = "avx2,avx512f,avx512vl")]
+#[inline]
+fn fixed_error_sums_512(data: &[i32]) -> ([__m256i; 5], usize) {
+    let mut sums = [_mm256_setzero_si256(); 5];
+    let mut steps = 0;
+    let last = |x: i32| _mm256_set1_epi32(x);
+    let (d3, d2, d1, d0) = (data[3], data[2], data[1], data[0]);
+    let (a, a1, a2) = (d3.wrapping_sub(d2), d2.wrapping_sub(d1), d1.wrapping_sub(d0));
+    let (b, b1) = (a.wrapping_sub(a1), a1.wrapping_sub(a2));
+    // the differences of the step before; only the last lane is used
+    let (mut a_before, mut b_before, mut c_before) = (last(a), last(b), last(b.wrapping_sub(b1)));
+    for (d, d_back) in data[4..].as_chunks::<8>().0.iter().zip(data[3..].as_chunks::<8>().0) {
+        let d = load_epi32(d);
+        let a = _mm256_sub_epi32(d, load_epi32(d_back));
+        let b = _mm256_sub_epi32(a, _mm256_alignr_epi32::<7>(a, a_before));
+        let c = _mm256_sub_epi32(b, _mm256_alignr_epi32::<7>(b, b_before));
+        let e = _mm256_sub_epi32(c, _mm256_alignr_epi32::<7>(c, c_before));
+        (a_before, b_before, c_before) = (a, b, c);
+        sums[0] = _mm256_add_epi32(sums[0], _mm256_abs_epi32(d));
+        sums[1] = _mm256_add_epi32(sums[1], _mm256_abs_epi32(a));
+        sums[2] = _mm256_add_epi32(sums[2], _mm256_abs_epi32(b));
+        sums[3] = _mm256_add_epi32(sums[3], _mm256_abs_epi32(c));
+        sums[4] = _mm256_add_epi32(sums[4], _mm256_abs_epi32(e));
+        steps += 1;
+    }
+    (sums, steps * 8)
 }
 
-#[target_feature(enable = "avx2")]
-fn fixed_best_predictor_64(signal: &[i32], at: usize, data_len: u32, bits: &mut [f32; 5]) -> u32 {
-    let data = &signal[at - 4..at + data_len as usize];
-    // A residual is below 2^(bits + 4) in magnitude where that is below 2^31, and at most
-    // 2^31 anyway (the residuals are 32-bit). So a 32-bit partial sum can take this many
-    // steps before it could overflow: 2^(27 - bits) of them, or one.
-    let steps = 1usize << 27u32.saturating_sub(fixed::magnitude_bits(data)).min(16);
-    let mut errors = [0u64; 5];
-    let mut done = 0;
-    while data.len() - done >= 12 {
-        let run = &data[done..(done + 8 * steps + 4).min(data.len())];
-        let (sums, len) = fixed_error_sums(run);
-        for (error, sum) in errors.iter_mut().zip(sums) {
-            *error += sum_lanes_64(sum);
+/// The two estimators, with one of the two routines above.
+macro_rules! fixed_kernels {
+    ($module:ident, $features:literal, $sums:ident) => {
+        mod $module {
+            use super::*;
+
+            #[target_feature(enable = $features)]
+            pub fn fixed_best_predictor_32(signal: &[i32], at: usize, data_len: u32, bits: &mut [f32; 5]) -> u32 {
+                let data = &signal[at - 4..at + data_len as usize];
+                let (sums, done) = $sums(data);
+                let rest = fixed::total_errors_32(&data[done..]);
+                let errors: [u64; 5] = std::array::from_fn(|k| u64::from(sum_lanes_32(sums[k]).wrapping_add(rest[k])));
+                fixed::best_predictor_for_errors(errors, data_len, bits)
+            }
+
+            #[target_feature(enable = $features)]
+            pub fn fixed_best_predictor_64(signal: &[i32], at: usize, data_len: u32, bits: &mut [f32; 5]) -> u32 {
+                let data = &signal[at - 4..at + data_len as usize];
+                // A residual is below 2^(bits + 4) in magnitude where that is below 2^31, and at most
+                // 2^31 anyway (the residuals are 32-bit). So a 32-bit partial sum can take this many
+                // steps before it could overflow: 2^(27 - bits) of them, or one.
+                let steps = 1usize << 27u32.saturating_sub(fixed::magnitude_bits(data)).min(16);
+                let mut errors = [0u64; 5];
+                let mut done = 0;
+                while data.len() - done >= 12 {
+                    let run = &data[done..(done + 8 * steps + 4).min(data.len())];
+                    let (sums, len) = $sums(run);
+                    for (error, sum) in errors.iter_mut().zip(sums) {
+                        *error += sum_lanes_64(sum);
+                    }
+                    done += len;
+                }
+                let rest = fixed::total_errors_64(&data[done..]);
+                for (error, rest) in errors.iter_mut().zip(rest) {
+                    *error = error.wrapping_add(rest);
+                }
+                fixed::best_predictor_for_errors(errors, data_len, bits)
+            }
         }
-        done += len;
-    }
-    let rest = fixed::total_errors_64(&data[done..]);
-    for (error, rest) in errors.iter_mut().zip(rest) {
-        *error = error.wrapping_add(rest);
-    }
-    fixed::best_predictor_for_errors(errors, data_len, bits)
+    };
 }
+fixed_kernels!(fixed_avx2, "avx2", fixed_error_sums);
+fixed_kernels!(fixed_avx512, "avx2,avx512f,avx512vl", fixed_error_sums_512);
 
 /// [`fixed::compute_best_predictor`].
 fn fixed_compute_best_predictor(signal: &[i32], at: usize, data_len: u32, bits: &mut [f32; 5]) -> u32 {
     // SAFETY: needs AVX2; reachable only through the table `install` fills after detecting it.
-    unsafe { fixed_best_predictor_32(signal, at, data_len, bits) }
+    unsafe {
+        if avx512vl() {
+            fixed_avx512::fixed_best_predictor_32(signal, at, data_len, bits)
+        } else {
+            fixed_avx2::fixed_best_predictor_32(signal, at, data_len, bits)
+        }
+    }
 }
 
 /// [`fixed::compute_best_predictor_wide`].
 fn fixed_compute_best_predictor_wide(signal: &[i32], at: usize, data_len: u32, bits: &mut [f32; 5]) -> u32 {
     // SAFETY: as above.
-    unsafe { fixed_best_predictor_64(signal, at, data_len, bits) }
+    unsafe {
+        if avx512vl() {
+            fixed_avx512::fixed_best_predictor_64(signal, at, data_len, bits)
+        } else {
+            fixed_avx2::fixed_best_predictor_64(signal, at, data_len, bits)
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------------------
@@ -404,21 +647,6 @@ fn coefficient_pairs<const K: usize>(qlp_coeff: &[i32; MAX_LPC_ORDER], order: us
     })
 }
 
-/// The sum over `K` pairs of samples times coefficients, for eight consecutive predictions:
-/// `pairs` starts at the oldest pair of the first prediction.
-#[target_feature(enable = "avx2")]
-#[inline]
-fn pair_sums<const K: usize>(pairs: &[i32], coefficients: &[__m256i; K]) -> __m256i {
-    let pairs = &pairs[..2 * K + 6];
-    let mut sum = _mm256_setzero_si256();
-    for j in 0..K {
-        // SAFETY: the eight values from 2 * j are inside the 2 * K + 6 of `pairs`, as j is
-        // below K; the load needs no alignment.
-        let samples = unsafe { _mm256_loadu_si256(pairs.as_ptr().add(2 * j).cast()) };
-        sum = _mm256_add_epi32(sum, _mm256_madd_epi16(samples, coefficients[j]));
-    }
-    sum
-}
 
 /// Calls `group(t)` for the start `t` of each group of eight residuals out of `n`, `n` at
 /// least 8: every eighth, and a last group that ends at the end, overlapping the one before
@@ -435,6 +663,106 @@ fn for_groups_of_eight(n: usize, mut group: impl FnMut(usize)) {
         group(n - 8);
     }
 }
+
+/// The two routines below for one kind of processor each. `$add!(sum, samples, coefficients)`
+/// adds the products.
+macro_rules! pair_kernels {
+    ($module:ident, $features:literal, $add:ident) => {
+        mod $module {
+            use super::*;
+
+            /// The sum over `K` pairs of samples times coefficients, for eight consecutive predictions:
+            /// `pairs` starts at the oldest pair of the first prediction.
+            #[target_feature(enable = $features)]
+            #[inline]
+            pub fn pair_sums<const K: usize>(pairs: &[i32], coefficients: &[__m256i; K]) -> __m256i {
+                let pairs = &pairs[..2 * K + 6];
+                let mut sum = _mm256_setzero_si256();
+                for j in 0..K {
+                    // SAFETY: the eight values from 2 * j are inside the 2 * K + 6 of `pairs`, as j is
+                    // below K; the load needs no alignment.
+                    let samples = unsafe { _mm256_loadu_si256(pairs.as_ptr().add(2 * j).cast()) };
+                    sum = $add!(sum, samples, coefficients[j]);
+                }
+                sum
+            }
+
+            /// The residual with the prediction summed in 64 bits, for samples cut in two parts, with
+            /// `K` pairs of coefficients. The residuals are written as the low 32 bits of their values.
+            /// With `CHECK`, returns false if a residual may be outside the range the encoder accepts
+            /// (above `i32::MIN`, up to `i32::MAX`), and true only if all are certainly inside; without,
+            /// returns true.
+            ///
+            /// The caller has checked ([`split_is_exact`]) that the sums below fit in 32 bits. With `H`
+            /// and `L` the sums over the high and the low parts, the prediction sum is `4096 * H + L`,
+            /// which is `4096 * T + l` with `T = H + (L >> 12)` and `l` the low 12 bits of `L`. Shifted
+            /// right by `q` that is `T >> (q - 12)` if `q` is at least 12, since `l` is less than 4096,
+            /// and `(T << (12 - q)) + (l >> q)` otherwise.
+            #[target_feature(enable = $features)]
+            pub fn residual_split<const K: usize, const CHECK: bool>(
+                pairs_high: &[i32],
+                pairs_low: &[i32],
+                data: &[i32],
+                qlp_coeff: &[i32; MAX_LPC_ORDER],
+                order: usize,
+                shift: u32,
+                residual: &mut [i32],
+            ) -> bool {
+                const SPLIT: u32 = SignalForms::SPLIT_BITS;
+                let n = residual.len();
+                let (pairs_high, pairs_low, data) = (&pairs_high[..n + 2 * K - 2], &pairs_low[..n + 2 * K - 2], &data[..n]);
+                let coefficients = coefficient_pairs::<K>(qlp_coeff, order);
+                // The three shifts that make the prediction from T and l, for either case; a count of
+                // 32 clears the lane.
+                let (left, right, low_right) = if shift >= SPLIT { (0, shift - SPLIT, 32) } else { (SPLIT - shift, 0, shift) };
+                let left = _mm_cvtsi32_si128(left as i32);
+                let right = _mm_cvtsi32_si128(right as i32);
+                let low_right = _mm_cvtsi32_si128(low_right as i32);
+                let low_mask = _mm256_set1_epi32((1 << SPLIT) - 1);
+                let minimum = _mm256_set1_epi32(i32::MIN);
+                // Lanes whose sign bit is set mark a residual that may be out of range.
+                let mut doubt = _mm256_setzero_si256();
+                for_groups_of_eight(n, |t| {
+                    let high = pair_sums::<K>(&pairs_high[t..t + 2 * K + 6], &coefficients);
+                    let low = pair_sums::<K>(&pairs_low[t..t + 2 * K + 6], &coefficients);
+                    let top = _mm256_add_epi32(high, _mm256_srai_epi32::<{ SPLIT as i32 }>(low));
+                    let shifted = _mm256_sll_epi32(top, left);
+                    let prediction = _mm256_add_epi32(
+                        _mm256_sra_epi32(shifted, right),
+                        _mm256_srl_epi32(_mm256_and_si256(low, low_mask), low_right),
+                    );
+                    let samples = load_epi32(data[t..t + 8].try_into().unwrap());
+                    let difference = _mm256_sub_epi32(samples, prediction);
+                    store_epi32((&mut residual[t..t + 8]).try_into().unwrap(), difference);
+                    if CHECK {
+                        // The prediction itself is outside 32 bits if the left shift lost bits of T: then
+                        // shifting back does not give T, and the comparison leaves the lane clear.
+                        let kept = _mm256_cmpeq_epi32(_mm256_sra_epi32(shifted, left), top);
+                        let lost = _mm256_xor_si256(kept, _mm256_set1_epi32(-1));
+                        // The subtraction overflowed if the operands differ in sign and the result has
+                        // the sign of the prediction.
+                        let overflow = _mm256_and_si256(_mm256_xor_si256(samples, prediction), _mm256_xor_si256(samples, difference));
+                        let is_minimum = _mm256_cmpeq_epi32(difference, minimum);
+                        doubt = _mm256_or_si256(doubt, _mm256_or_si256(_mm256_or_si256(overflow, is_minimum), lost));
+                    }
+                });
+                !any_sign_bit(doubt)
+            }
+        }
+    };
+}
+macro_rules! add_products_avx2 {
+    ($sum:expr, $samples:expr, $coefficients:expr) => {
+        _mm256_add_epi32($sum, _mm256_madd_epi16($samples, $coefficients))
+    };
+}
+macro_rules! add_products_vnni {
+    ($sum:expr, $samples:expr, $coefficients:expr) => {
+        _mm256_dpwssd_epi32($sum, $samples, $coefficients)
+    };
+}
+pair_kernels!(pairs_avx2, "avx2", add_products_avx2);
+pair_kernels!(pairs_vnni, "avx2,avx512f,avx512vl,avx512vnni", add_products_vnni);
 
 /// [`lpc::compute_residual_from_qlp_coefficients`] for samples and coefficients that fit in
 /// 16 bits, with `K` pairs of coefficients (an order of `2 * K - 1` or `2 * K`). `data` is
@@ -456,95 +784,43 @@ fn residual_pairs<const K: usize>(
     let coefficients = coefficient_pairs::<K>(qlp_coeff, order);
     let shift = _mm_cvtsi32_si128(shift as i32);
     for_groups_of_eight(n, |t| {
-        let sum = pair_sums::<K>(&pairs[t..t + 2 * K + 6], &coefficients);
+        let sum = pairs_avx2::pair_sums::<K>(&pairs[t..t + 2 * K + 6], &coefficients);
         let prediction = _mm256_sra_epi32(sum, shift);
         let samples = load_epi32(data[t..t + 8].try_into().unwrap());
         store_epi32((&mut residual[t..t + 8]).try_into().unwrap(), _mm256_sub_epi32(samples, prediction));
     });
 }
 
-/// The residual with the prediction summed in 64 bits, for samples cut in two parts, with
-/// `K` pairs of coefficients. The residuals are written as the low 32 bits of their values.
-/// With `CHECK`, returns false if a residual may be outside the range the encoder accepts
-/// (above `i32::MIN`, up to `i32::MAX`), and true only if all are certainly inside; without,
-/// returns true.
-///
-/// The caller has checked ([`split_is_exact`]) that the sums below fit in 32 bits. With `H`
-/// and `L` the sums over the high and the low parts, the prediction sum is `4096 * H + L`,
-/// which is `4096 * T + l` with `T = H + (L >> 12)` and `l` the low 12 bits of `L`. Shifted
-/// right by `q` that is `T >> (q - 12)` if `q` is at least 12, since `l` is less than 4096,
-/// and `(T << (12 - q)) + (l >> q)` otherwise.
-#[target_feature(enable = "avx2")]
-fn residual_split<const K: usize, const CHECK: bool>(
-    pairs_high: &[i32],
-    pairs_low: &[i32],
-    data: &[i32],
-    qlp_coeff: &[i32; MAX_LPC_ORDER],
-    order: usize,
-    shift: u32,
-    residual: &mut [i32],
-) -> bool {
-    const SPLIT: u32 = SignalForms::SPLIT_BITS;
-    let n = residual.len();
-    let (pairs_high, pairs_low, data) = (&pairs_high[..n + 2 * K - 2], &pairs_low[..n + 2 * K - 2], &data[..n]);
-    let coefficients = coefficient_pairs::<K>(qlp_coeff, order);
-    // The three shifts that make the prediction from T and l, for either case; a count of
-    // 32 clears the lane.
-    let (left, right, low_right) = if shift >= SPLIT { (0, shift - SPLIT, 32) } else { (SPLIT - shift, 0, shift) };
-    let left = _mm_cvtsi32_si128(left as i32);
-    let right = _mm_cvtsi32_si128(right as i32);
-    let low_right = _mm_cvtsi32_si128(low_right as i32);
-    let low_mask = _mm256_set1_epi32((1 << SPLIT) - 1);
-    let minimum = _mm256_set1_epi32(i32::MIN);
-    // Lanes whose sign bit is set mark a residual that may be out of range.
-    let mut doubt = _mm256_setzero_si256();
-    for_groups_of_eight(n, |t| {
-        let high = pair_sums::<K>(&pairs_high[t..t + 2 * K + 6], &coefficients);
-        let low = pair_sums::<K>(&pairs_low[t..t + 2 * K + 6], &coefficients);
-        let top = _mm256_add_epi32(high, _mm256_srai_epi32::<{ SPLIT as i32 }>(low));
-        let shifted = _mm256_sll_epi32(top, left);
-        let prediction = _mm256_add_epi32(
-            _mm256_sra_epi32(shifted, right),
-            _mm256_srl_epi32(_mm256_and_si256(low, low_mask), low_right),
-        );
-        let samples = load_epi32(data[t..t + 8].try_into().unwrap());
-        let difference = _mm256_sub_epi32(samples, prediction);
-        store_epi32((&mut residual[t..t + 8]).try_into().unwrap(), difference);
-        if CHECK {
-            // The prediction itself is outside 32 bits if the left shift lost bits of T: then
-            // shifting back does not give T, and the comparison leaves the lane clear.
-            let kept = _mm256_cmpeq_epi32(_mm256_sra_epi32(shifted, left), top);
-            let lost = _mm256_xor_si256(kept, _mm256_set1_epi32(-1));
-            // The subtraction overflowed if the operands differ in sign and the result has
-            // the sign of the prediction.
-            let overflow = _mm256_and_si256(_mm256_xor_si256(samples, prediction), _mm256_xor_si256(samples, difference));
-            let is_minimum = _mm256_cmpeq_epi32(difference, minimum);
-            doubt = _mm256_or_si256(doubt, _mm256_or_si256(_mm256_or_si256(overflow, is_minimum), lost));
-        }
-    });
-    !any_sign_bit(doubt)
+/// Whether the processor has AVX-512's instructions for 256-bit vectors.
+fn avx512vl() -> bool {
+    is_x86_feature_detected!("avx512f") && is_x86_feature_detected!("avx512vl")
 }
 
-/// Calls `$f::<K, ..>` for the number of coefficient pairs of the run-time `$order` (1 to 32).
+/// Whether the processor has what `pairs_vnni` needs. For samples in one part it gains nothing.
+fn vnni() -> bool {
+    is_x86_feature_detected!("avx512f") && is_x86_feature_detected!("avx512vl") && is_x86_feature_detected!("avx512vnni")
+}
+
+/// Calls `$m::$f::<K, ..>` for the number of coefficient pairs of the run-time `$order` (1 to 32).
 macro_rules! by_pairs {
-    ($f:ident, [$($extra:tt)*], $order:expr, $($arg:expr),*) => {
+    ($m:tt, $f:ident, [$($extra:tt)*], $order:expr, $($arg:expr),*) => {
         match ($order + 1) / 2 {
-            1 => $f::<1 $($extra)*>($($arg),*),
-            2 => $f::<2 $($extra)*>($($arg),*),
-            3 => $f::<3 $($extra)*>($($arg),*),
-            4 => $f::<4 $($extra)*>($($arg),*),
-            5 => $f::<5 $($extra)*>($($arg),*),
-            6 => $f::<6 $($extra)*>($($arg),*),
-            7 => $f::<7 $($extra)*>($($arg),*),
-            8 => $f::<8 $($extra)*>($($arg),*),
-            9 => $f::<9 $($extra)*>($($arg),*),
-            10 => $f::<10 $($extra)*>($($arg),*),
-            11 => $f::<11 $($extra)*>($($arg),*),
-            12 => $f::<12 $($extra)*>($($arg),*),
-            13 => $f::<13 $($extra)*>($($arg),*),
-            14 => $f::<14 $($extra)*>($($arg),*),
-            15 => $f::<15 $($extra)*>($($arg),*),
-            _ => $f::<16 $($extra)*>($($arg),*),
+            1 => $m::$f::<1 $($extra)*>($($arg),*),
+            2 => $m::$f::<2 $($extra)*>($($arg),*),
+            3 => $m::$f::<3 $($extra)*>($($arg),*),
+            4 => $m::$f::<4 $($extra)*>($($arg),*),
+            5 => $m::$f::<5 $($extra)*>($($arg),*),
+            6 => $m::$f::<6 $($extra)*>($($arg),*),
+            7 => $m::$f::<7 $($extra)*>($($arg),*),
+            8 => $m::$f::<8 $($extra)*>($($arg),*),
+            9 => $m::$f::<9 $($extra)*>($($arg),*),
+            10 => $m::$f::<10 $($extra)*>($($arg),*),
+            11 => $m::$f::<11 $($extra)*>($($arg),*),
+            12 => $m::$f::<12 $($extra)*>($($arg),*),
+            13 => $m::$f::<13 $($extra)*>($($arg),*),
+            14 => $m::$f::<14 $($extra)*>($($arg),*),
+            15 => $m::$f::<15 $($extra)*>($($arg),*),
+            _ => $m::$f::<16 $($extra)*>($($arg),*),
         }
     };
 }
@@ -588,7 +864,7 @@ fn residual(
             let (data, residual) = (&signal[at..end], &mut residual[..n]);
             let shift = lp_quantization as u32;
             // SAFETY: as above.
-            unsafe { by_pairs!(residual_pairs, [], order, pairs, data, qlp_coeff, order, shift, residual) };
+            unsafe { by_pairs!(self, residual_pairs, [], order, pairs, data, qlp_coeff, order, shift, residual) };
             return;
         }
     }
@@ -642,7 +918,13 @@ fn residual_split_if_possible<const CHECK: bool>(
     let (data, residual) = (&signal[at..end], &mut residual[..n]);
     let shift = lp_quantization as u32;
     // SAFETY: as above.
-    Some(unsafe { by_pairs!(residual_split, [, CHECK], order, high, low, data, qlp_coeff, order, shift, residual) })
+    Some(unsafe {
+        if vnni() {
+            by_pairs!(pairs_vnni, residual_split, [, CHECK], order, high, low, data, qlp_coeff, order, shift, residual)
+        } else {
+            by_pairs!(pairs_avx2, residual_split, [, CHECK], order, high, low, data, qlp_coeff, order, shift, residual)
+        }
+    })
 }
 
 /// [`lpc::compute_residual_from_qlp_coefficients_wide`].
@@ -982,6 +1264,239 @@ fn autocorrelation_kernels(max_lag: u32) -> (lpc::AutocorrelationFn, Option<lpc:
     }
 }
 
+/// The rows of zeros before a signal: as many as the largest lag of [`autocorrelation_four`] needs.
+const ROWS_BEFORE: usize = 16;
+/// The most rows windowed at a time. They stay in the first-level cache.
+const ROWS: usize = 256;
+
+/// Four windowed signals side by side: a row holds a sample of each.
+#[repr(align(64))]
+struct Rows([[f64; 4]; ROWS_BEFORE + ROWS]);
+
+/// Windows samples `$from..$from + 8` of four signals into `$rows`. As [`lpc::window_data`] does
+/// it: a product in 32 bits, then widened. (A macro, as it has to be in line: a call would push the
+/// running sums out of their registers.)
+macro_rules! window_eight {
+    ($a:expr, $b:expr, $c:expr, $d:expr, $window:expr, $rows:expr) => {{
+        let rows: &mut [[f64; 4]; 8] = $rows;
+        let w = load_ps($window);
+        let a = _mm256_mul_ps(_mm256_cvtepi32_ps(load_epi32($a)), w);
+        let b = _mm256_mul_ps(_mm256_cvtepi32_ps(load_epi32($b)), w);
+        let c = _mm256_mul_ps(_mm256_cvtepi32_ps(load_epi32($c)), w);
+        let d = _mm256_mul_ps(_mm256_cvtepi32_ps(load_epi32($d)), w);
+        let (ab, ab_high) = (_mm256_castps_pd(_mm256_unpacklo_ps(a, b)), _mm256_castps_pd(_mm256_unpackhi_ps(a, b)));
+        let (cd, cd_high) = (_mm256_castps_pd(_mm256_unpacklo_ps(c, d)), _mm256_castps_pd(_mm256_unpackhi_ps(c, d)));
+        // rows 0 and 4, 1 and 5, 2 and 6, 3 and 7
+        let r04 = _mm256_castpd_ps(_mm256_unpacklo_pd(ab, cd));
+        let r15 = _mm256_castpd_ps(_mm256_unpackhi_pd(ab, cd));
+        let r26 = _mm256_castpd_ps(_mm256_unpacklo_pd(ab_high, cd_high));
+        let r37 = _mm256_castpd_ps(_mm256_unpackhi_pd(ab_high, cd_high));
+        store_pd(&mut rows[0], _mm256_cvtps_pd(_mm256_castps256_ps128(r04)));
+        store_pd(&mut rows[1], _mm256_cvtps_pd(_mm256_castps256_ps128(r15)));
+        store_pd(&mut rows[2], _mm256_cvtps_pd(_mm256_castps256_ps128(r26)));
+        store_pd(&mut rows[3], _mm256_cvtps_pd(_mm256_castps256_ps128(r37)));
+        store_pd(&mut rows[4], _mm256_cvtps_pd(_mm256_extractf128_ps::<1>(r04)));
+        store_pd(&mut rows[5], _mm256_cvtps_pd(_mm256_extractf128_ps::<1>(r15)));
+        store_pd(&mut rows[6], _mm256_cvtps_pd(_mm256_extractf128_ps::<1>(r26)));
+        store_pd(&mut rows[7], _mm256_cvtps_pd(_mm256_extractf128_ps::<1>(r37)));
+    }};
+}
+
+/// Windows samples `from..from + rows.len()` of four signals into `rows`.
+#[target_feature(enable = "avx2")]
+fn window_rows(four: &lpc::Four<'_>, from: usize, rows: &mut [[f64; 4]]) {
+    let split = four.window[0].len();
+    let (head, tail) = rows.split_at_mut(split.saturating_sub(from).min(rows.len()));
+    let after = from + head.len();
+    if !head.is_empty() {
+        window_piece(four, from, &four.window[0][from..], head);
+    }
+    if !tail.is_empty() {
+        window_piece(four, after, &four.window[1][after - split..], tail);
+    }
+}
+
+/// [`window_rows`] under one piece of the window, which starts at the first of the samples.
+#[target_feature(enable = "avx2")]
+fn window_piece(four: &lpc::Four<'_>, from: usize, window: &[f32], rows: &mut [[f64; 4]]) {
+    let n = rows.len();
+    let window = &window[..n];
+    let [a, b, c, d] = four.signals;
+    let (a, b, c, d) = (&a[from..from + n], &b[from..from + n], &c[from..from + n], &d[from..from + n]);
+    let eights = rows.as_chunks_mut::<8>().0.iter_mut().zip(window.as_chunks::<8>().0);
+    let samples = a.as_chunks::<8>().0.iter().zip(b.as_chunks::<8>().0).zip(c.as_chunks::<8>().0).zip(d.as_chunks::<8>().0);
+    for ((rows, window), (((a, b), c), d)) in eights.zip(samples) {
+        window_eight!(a, b, c, d, window, rows);
+    }
+    for at in n / 8 * 8..n {
+        let w = window[at];
+        rows[at] = [a[at], b[at], c[at], d[at]].map(|x| f64::from(x as f32 * w));
+    }
+}
+
+/// Eight `f32` from an array.
+#[target_feature(enable = "avx2")]
+#[inline]
+fn load_ps(values: &[f32; 8]) -> __m256 {
+    // SAFETY: the pointer is to 32 readable bytes, and the load needs no alignment.
+    unsafe { _mm256_loadu_ps(values.as_ptr()) }
+}
+
+/// Four `f64` to an array.
+#[target_feature(enable = "avx2")]
+#[inline]
+fn store_pd(values: &mut [f64; 4], v: __m256d) {
+    // SAFETY: the pointer is to 32 writable bytes, and the store needs no alignment.
+    unsafe { _mm256_storeu_pd(values.as_mut_ptr(), v) }
+}
+
+/// [`lpc::AutocorrelationFourFn`] for lags below `L`.
+///
+/// With four signals side by side a vector holds the running sums of one lag, so there are
+/// exactly as many as lags (the pair kernels round up to a multiple of four), every load lies
+/// within a cache line, and nothing has to be broadcast. The additions to each sum are those of
+/// the portable kernel, in the same order; the zeros before the signals add nothing.
+///
+/// The MD5 is woven in as in [`autocorrelation_pair_vectors`].
+#[target_feature(enable = "avx2")]
+fn autocorrelation_four_lags<const L: usize>(
+    four: &lpc::Four<'_>,
+    autoc: &mut [[f64; MAX_LPC_ORDER + 1]; 4],
+    ahead: usize,
+    mut md5: Option<&mut md5::Deferred<'_>>,
+) {
+    const { assert!(L <= ROWS_BEFORE) };
+    let mut rows = Rows([[0.0; 4]; ROWS_BEFORE + ROWS]);
+    let rows = &mut rows.0;
+    let mut acc = [_mm256_setzero_pd(); L];
+    let total = four.window[0].len() + four.window[1].len();
+    let (blocks, mut state) = md5.as_deref().map_or((&[][..], [0; 4]), |md5| md5.waiting());
+    let mut taken = 0;
+    let unit = (ahead / (8 * blocks.len().max(1))).clamp(2, 8);
+    let most = ROWS / (8 * unit) * (8 * unit);
+
+    // Rows `$from..$to`. (A macro, not a closure: the sums must stay in registers.)
+    macro_rules! steps {
+        ($from:expr, $to:expr) => {
+            for last in ROWS_BEFORE + $from..ROWS_BEFORE + $to {
+                let window: &[[f64; 4]; L] = rows[last + 1 - L..last + 1].try_into().unwrap();
+                let newest = load_pd(&window[L - 1]);
+                for lag in 0..L {
+                    acc[lag] = _mm256_add_pd(acc[lag], _mm256_mul_pd(newest, load_pd(&window[L - 1 - lag])));
+                }
+            }
+        };
+    }
+
+    // The windowing goes along with the hash as well where that leaves registers for it: with 13
+    // lags it would cost more than it saves.
+    let along = L <= 9;
+    let mut from = 0;
+    while from < total {
+        if from > 0 {
+            // every chunk but the last is `most` long
+            rows.copy_within(most..most + ROWS_BEFORE, 0);
+        }
+        let n = most.min(total - from);
+        // The rows done, and those windowed. Where the windowing goes along with the
+        // hash it stays some eight rows ahead.
+        let (mut done, mut ready) = (0, 0);
+        macro_rules! window_next {
+            () => {
+                let at = ROWS_BEFORE + ready;
+                let first = from + ready;
+                let rows: &mut [[f64; 4]; 8] = (&mut rows[at..at + 8]).try_into().unwrap();
+                let split = four.window[0].len();
+                if first < split && first + 8 > split {
+                    window_rows(four, first, rows);
+                } else {
+                    let window = if first < split { &four.window[0][first..] } else { &four.window[1][first - split..] };
+                    let [a, b, c, d] = four.signals;
+                    window_eight!(
+                        a[first..first + 8].try_into().unwrap(),
+                        b[first..first + 8].try_into().unwrap(),
+                        c[first..first + 8].try_into().unwrap(),
+                        d[first..first + 8].try_into().unwrap(),
+                        window[..8].try_into().unwrap(),
+                        rows
+                    );
+                }
+                ready += 8;
+            };
+        }
+        while done + 8 * unit <= n {
+            let Some(block) = blocks.get(taken) else { break };
+            if ready == 0 {
+                if along {
+                    window_next!();
+                } else {
+                    window_rows(four, from, &mut rows[ROWS_BEFORE..ROWS_BEFORE + n]);
+                    ready = n;
+                }
+            }
+            let mut words = state;
+            macro_rules! then_group {
+                ($group:ident) => {{
+                    // `unit` is at most 8, so this keeps enough of them ready.
+                    if along && ready < done + unit + 8 && ready + 8 <= n {
+                        window_next!();
+                    }
+                    steps!(done, done + unit);
+                    done += unit;
+                    md5::x86::$group(&mut words, block);
+                }};
+            }
+            then_group!(group_0);
+            then_group!(group_1);
+            then_group!(group_2);
+            then_group!(group_3);
+            then_group!(group_4);
+            then_group!(group_5);
+            then_group!(group_6);
+            then_group!(group_7);
+            for (state, word) in state.iter_mut().zip(words) {
+                *state = state.wrapping_add(word);
+            }
+            taken += 1;
+        }
+        window_rows(four, from + ready, &mut rows[ROWS_BEFORE + ready..ROWS_BEFORE + n]);
+        steps!(done, n);
+        from += n;
+    }
+    if let Some(md5) = md5.as_deref_mut() {
+        md5.taken(taken, state);
+    }
+    for (lag, sums) in acc.iter().enumerate() {
+        let mut lanes = [0.0f64; 4];
+        store_pd(&mut lanes, *sums);
+        for (autoc, sum) in autoc.iter_mut().zip(lanes) {
+            autoc[lag] = sum;
+        }
+    }
+}
+
+/// The kernel for four signals and lags below `max_lag`: a register for each lag and three more
+/// are all there are.
+fn autocorrelation_four(max_lag: u32) -> Option<lpc::AutocorrelationFourFn> {
+    macro_rules! lags {
+        ($lags:literal) => {
+            Some(|four, autoc, ahead, md5| {
+                // SAFETY: needs AVX2; reachable only through the table `install` fills after
+                // detecting it.
+                unsafe { autocorrelation_four_lags::<$lags>(four, autoc, ahead, md5) }
+            })
+        };
+    }
+    match max_lag {
+        0..=5 => lags!(5),
+        6..=7 => lags!(7),
+        8..=9 => lags!(9),
+        10..=11 => lags!(11),
+        12..=13 => lags!(13),
+        _ => None,
+    }
+}
+
 // ---------------------------------------------------------------------------------------
 // Rice coding
 // ---------------------------------------------------------------------------------------
@@ -1257,6 +1772,103 @@ mod tests {
         }
     }
 
+    /// Four at once give what the portable kernel gives for each windowed signal, and leave the
+    /// hash right.
+    #[test]
+    fn four_autocorrelations_match_the_portable_ones() {
+        if no_avx2() {
+            return;
+        }
+        let mut rng = Rng(23);
+        let bytes: Vec<u8> = (0..40_000).map(|_| rng.next() as u8).collect();
+        for max_lag in 1u32..=13 {
+            let four = autocorrelation_four(max_lag).unwrap();
+            let portable = lpc::autocorrelation_kernel(max_lag);
+            for (case, n) in [1usize, 2, 15, 16, 17, 192, 255, 256, 257, 700, 1365, 4096, 4608].into_iter().enumerate() {
+                for parts in [1usize, 2, 3] {
+                    let bits = [16, 24, 32][(case + parts) % 3];
+                    let data: [Vec<i32>; 4] = std::array::from_fn(|i| signal(n, bits, i, &mut rng));
+                    let window: Vec<f32> = (0..n).map(|_| (rng.next() % 1000) as f32 / 999.0).collect();
+                    let half = n / parts / 2;
+                    let (len, pieces) = match parts {
+                        1 => (n, [&window[..], &[][..]]),
+                        _ => (2 * half, [&window[..half], &window[n - half..]]),
+                    };
+                    let job = lpc::Four { signals: std::array::from_fn(|i| &data[i][n - len..]), window: pieces };
+                    let want: Vec<[f64; 36]> = job
+                        .signals
+                        .iter()
+                        .map(|signal| {
+                            let whole = pieces.concat();
+                            let windowed: Vec<f64> = signal.iter().zip(&whole).map(|(&x, &w)| f64::from(x as f32 * w)).collect();
+                            let mut autoc = [0.0; 36];
+                            portable(&windowed, max_lag.min(len as u32), &mut autoc);
+                            autoc
+                        })
+                        .collect();
+                    for (before, hashed, ahead) in [(0usize, 0usize, 0usize), (5, 1000, n), (0, 16_384, n), (64, 24_576, 3 * n), (33, 39_000, 0)] {
+                        let mut md5 = md5::Md5::new();
+                        md5.update(&bytes[..before]);
+                        let mut deferred = md5.defer(&bytes[before..before + hashed]);
+                        let mut got = [[0.0; MAX_LPC_ORDER + 1]; 4];
+                        four(&job, &mut got, ahead, if hashed == 0 { None } else { Some(&mut deferred) });
+                        drop(deferred);
+                        let mut whole = md5::Md5::new();
+                        whole.update(&bytes[..before + hashed]);
+                        assert_eq!(md5.finalize(), whole.finalize(), "hash: lag {max_lag} length {n} parts {parts}");
+                        for (i, (got, want)) in got.iter().zip(&want).enumerate() {
+                            for lag in 0..(max_lag as usize).min(len) {
+                                assert_eq!(got[lag].to_bits(), want[lag].to_bits(), "signal {i} length {n} parts {parts} lag {lag} of {max_lag}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn four_predictors_match_the_plain_ones() {
+        if no_avx2() {
+            return;
+        }
+        let mut rng = Rng(41);
+        for case in 0..60 {
+            for max_order in [1usize, 2, 6, 8, 12, 32] {
+                let mut autoc = [[0.0; MAX_LPC_ORDER + 1]; 4];
+                for (i, autoc) in autoc.iter_mut().enumerate() {
+                    let data = windowed(500, (case + i) % 9, &mut rng);
+                    lpc::autocorrelation_kernel(33)(&data, 33, autoc);
+                }
+                match case {
+                    0 => autoc[2] = [0.0; MAX_LPC_ORDER + 1],
+                    1 => autoc[3] = [1.0; MAX_LPC_ORDER + 1],
+                    _ => {}
+                }
+                let mut rows = [[[0.0; 4]; MAX_LPC_ORDER]; MAX_LPC_ORDER];
+                let mut errors = [[0.0; 4]; MAX_LPC_ORDER];
+                let ok = lp_coefficients_of_four(&autoc, max_order, &mut rows, &mut errors);
+                assert_eq!(ok, case > 1);
+                if !ok {
+                    continue;
+                }
+                for i in 0..4 {
+                    let mut lp = [[0f32; MAX_LPC_ORDER]; MAX_LPC_ORDER];
+                    let mut error = [0.0; MAX_LPC_ORDER];
+                    let mut reached = max_order as u32;
+                    lpc::compute_lp_coefficients(&autoc[i], &mut reached, &mut lp, &mut error);
+                    assert_eq!(reached as usize, max_order);
+                    for row in 0..max_order {
+                        assert_eq!(errors[row][i].to_bits(), error[row].to_bits(), "signal {i} order {}", row + 1);
+                        for j in 0..=row {
+                            assert_eq!(((-rows[row][j][i]) as f32).to_bits(), lp[row][j].to_bits(), "signal {i} order {}", row + 1);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// Not a test: prints how long the pair kernels take with and without the twins, and
     /// with the MD5 of a block of 16-bit stereo to hash alongside (16,384 bytes to 4,096
     /// steps, as the encoder's first call of a frame has it).
@@ -1517,6 +2129,7 @@ mod tests {
                         // SAFETY: AVX2 is there (`no_avx2`).
                         let sure = unsafe {
                             by_pairs!(
+                                pairs_avx2,
                                 residual_split,
                                 [, true],
                                 order,
@@ -1625,6 +2238,23 @@ mod tests {
                     assert_eq!(got.map(f32::to_bits), want.map(f32::to_bits), "bits {bits} case {case}");
                 }
 
+                // the AVX2 ones too where the processor takes the others
+                for wide in [false, true] {
+                    let mut want = [0f32; 5];
+                    let mut got = [1f32; 5];
+                    let portable = if wide { fixed::compute_best_predictor_wide } else { fixed::compute_best_predictor };
+                    let order = portable(&data, 4, n as u32, &mut want);
+                    // SAFETY: AVX2 is there (`no_avx2`).
+                    let found = unsafe {
+                        if wide {
+                            fixed_avx2::fixed_best_predictor_64(&data, 4, n as u32, &mut got)
+                        } else {
+                            fixed_avx2::fixed_best_predictor_32(&data, 4, n as u32, &mut got)
+                        }
+                    };
+                    assert_eq!((found, got.map(f32::to_bits)), (order, want.map(f32::to_bits)), "bits {bits} case {case}");
+                }
+
                 // their residuals
                 for order in 0..=4u32 {
                     let mut want = vec![0i32; n];
@@ -1678,6 +2308,17 @@ mod tests {
                         frame::precompute_partition_info_sums(&residual, &mut want, residual_samples, predictor_order, min_order, max_order, bps);
                         precompute_partition_info_sums(&residual, &mut got, residual_samples, predictor_order, min_order, max_order, bps);
                         assert_eq!(got[..len], want[..len], "blocksize {blocksize} order {predictor_order} bps {bps}");
+                        // and the parameters picked from them
+                        let mut from = 0;
+                        for order in (min_order..=max_order).rev() {
+                            for limit in [15, 31] {
+                                let (mut a, mut b) = (([0u32; 256], 7), ([0u32; 256], 7));
+                                let ok = frame::set_partitioned_rice(&want[from..], residual_samples, predictor_order, limit, order, &mut a.0, &mut a.1);
+                                assert_eq!(set_partitioned_rice(&want[from..], residual_samples, predictor_order, limit, order, &mut b.0, &mut b.1), ok);
+                                assert!(!ok || a == b, "blocksize {blocksize} order {predictor_order} bps {bps} partition order {order}");
+                            }
+                            from += 1 << order;
+                        }
                     }
                 }
             }

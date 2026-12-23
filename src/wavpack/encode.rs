@@ -58,9 +58,7 @@ fn seal(block: &mut Vec<u8>, total: u64) {
         block[11] = (total / u32::MAX as u64) as u8;
         block[12..16].copy_from_slice(&((total % u32::MAX as u64) as u32).to_le_bytes());
     }
-    let sum = block.chunks_exact(2).fold(u32::MAX, |s, v| {
-        s.wrapping_mul(3).wrapping_add(super::le(v))
-    });
+    let sum = super::sum_words(u32::MAX, block);
     field(block, 47, &sum.to_le_bytes());
 }
 fn header(index: u64, frames: usize, flags: u32, crc: u32) -> Vec<u8> {
@@ -153,7 +151,7 @@ impl Stream {
     #[inline(never)]
     fn pack(
         &mut self,
-        mut data: Vec<[i32; 2]>,
+        data: &mut Vec<[i32; 2]>,
         mut flags: u32,
         enc: &Format,
         index: u64,
@@ -165,27 +163,20 @@ impl Stream {
         } else if data.iter().all(|v| v[0] == v[1]) && data.iter().any(|v| v[0] != 0) {
             flags |= FALSE_STEREO;
             n = 1;
-            for v in &mut data {
+            for v in data.iter_mut() {
                 v[1] = 0;
             }
         } else {
             flags |= 32;
         }
-        let (mag, info, ext) = split(&mut data, n, enc.bits);
+        let (mag, info, ext) = split(data, n, enc.bits);
         flags |= mag << 18;
         if info != [0; 4] {
             flags |= INT32;
         }
-        // Fold both stereo samples into a single step of the checksum.
-        let crc = if n == 2 {
-            data.iter().fold(u32::MAX, |s, &[l, r]| {
-                s.wrapping_mul(9)
-                    .wrapping_add((l as u32).wrapping_mul(3))
-                    .wrapping_add(r as u32)
-            })
-        } else {
-            data.iter()
-                .fold(u32::MAX, |s, v| s.wrapping_mul(3).wrapping_add(v[0] as u32))
+        let crc = match n {
+            2 => super::sum_frames::<2>(u32::MAX, data),
+            _ => super::sum_frames::<1>(u32::MAX, data),
         };
         let shift = info[1..].iter().sum::<u8>() as u32;
         let reset = self.passes.is_empty()
@@ -196,7 +187,7 @@ impl Stream {
         self.mono = n == 1;
         let mut residual = None;
         if reset || enc.quality >= 4 {
-            let (passes, samples, joint) = self.search.choose(&data, n, enc.quality, mag, reset, md5);
+            let (passes, samples, joint) = self.search.choose(data, n, enc.quality, mag, reset, md5);
             if reset || joint != self.joint || enc.quality == 5 {
                 self.entropy.scan(&samples, n);
             }
@@ -222,23 +213,23 @@ impl Stream {
         }
         let mut metadata = Pass::metadata(&mut self.passes, n);
         if let Some(samples) = residual {
-            data = samples;
+            *data = samples;
         } else {
             if self.joint {
-                for v in &mut data {
+                for v in data.iter_mut() {
                     v[0] -= v[1];
                     v[1] += v[0] >> 1;
                 }
             }
             let backup = (self.passes.len() > 5).then(|| (self.passes.clone(), data.clone()));
-            Pass::forward_all(&mut self.passes, &mut data, n, md5);
+            Pass::forward_all(&mut self.passes, data, n, md5);
             if let Some((mut passes, mut input)) = backup {
                 let limit = if mag >= 16 { 1 << 28 } else { 1 << 20 };
                 if data.iter().flatten().any(|v| v.unsigned_abs() >= limit) {
                     passes.truncate(5);
                     metadata = Pass::metadata(&mut passes, n);
                     Pass::forward_all(&mut passes, &mut input, n, md5);
-                    data = input;
+                    *data = input;
                     self.passes = passes;
                 }
             }
@@ -278,7 +269,7 @@ impl Stream {
             }
             field(&mut b, 42, &[]);
         }
-        field(&mut b, 10, &self.entropy.encode(&data, n));
+        field(&mut b, 10, &self.entropy.encode(data, n));
         if !ext.is_empty() {
             field(&mut b, 12, &ext);
         }
@@ -305,6 +296,8 @@ pub struct Encoder {
     hash: Md5,
     /// A group's audio as it is hashed.
     raw: Vec<u8>,
+    /// A stream's samples: kept, as fresh memory for every block costs time.
+    data: Vec<[i32; 2]>,
 }
 impl Encoder {
     pub fn new(
@@ -368,6 +361,7 @@ impl Encoder {
             first: Vec::new(),
             hash: Md5::new(),
             raw: Vec::new(),
+            data: Vec::new(),
         })
     }
     pub fn write(&mut self, samples: &[i32]) -> Result<()> {
@@ -397,20 +391,20 @@ impl Encoder {
             if offset + stream.channels == fmt.channels {
                 flags |= LAST;
             }
-            let data = pcm
-                .chunks_exact(fmt.channels)
-                .map(|v| {
-                    [
-                        v[offset] >> (32 - fmt.bits),
-                        if stream.channels == 2 {
-                            v[offset + 1] >> (32 - fmt.bits)
-                        } else {
-                            0
-                        },
-                    ]
-                })
-                .collect();
-            let mut b = stream.pack(data, flags, fmt, self.index, &mut md5);
+            let mut data = std::mem::take(&mut self.data);
+            data.clear();
+            let down = 32 - fmt.bits;
+            if fmt.channels == 2 && stream.channels == 2 {
+                // Shorn of the indexing below, this is done eight samples at a time.
+                data.extend(pcm.as_chunks::<2>().0.iter().map(|v| [v[0] >> down, v[1] >> down]));
+            } else {
+                data.extend(pcm.chunks_exact(fmt.channels).map(|v| {
+                    let second = if stream.channels == 2 { v[offset + 1] >> down } else { 0 };
+                    [v[offset] >> down, second]
+                }));
+            }
+            let mut b = stream.pack(&mut data, flags, fmt, self.index, &mut md5);
+            self.data = data;
             if self.index == 0 && offset == 0 {
                 self.first = b.clone();
             }

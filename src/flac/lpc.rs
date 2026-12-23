@@ -290,6 +290,23 @@ pub type AutocorrelationFn = fn(&[f64], u32, &mut [f64]);
 pub type AutocorrelationPairFn =
     fn(&Windowed, &Windowed, u32, &mut [f64], &mut [f64], Option<&mut super::md5::Deferred<'_>>);
 
+/// Four signals of the same length and what to window them with, for an
+/// [`AutocorrelationFourFn`].
+pub struct Four<'a> {
+    /// Each at least as long as the two pieces of the window together.
+    pub signals: [&'a [i32]; 4],
+    /// The window: the first piece, and the second right after it (for a part of a block,
+    /// see [`window_data_partial`]; empty for a whole one).
+    pub window: [&'a [f32]; 2],
+}
+
+/// `(four, autoc, ahead, md5)`: windows four signals and computes their autocorrelations
+/// side by side, each as an [`AutocorrelationFn`] would from the windowed signal. `ahead` is the
+/// number of samples of this call and those to follow it, over which `md5` (as in
+/// [`AutocorrelationPairFn`]) is spread.
+pub type AutocorrelationFourFn =
+    fn(&Four<'_>, &mut [[f64; MAX_LPC_ORDER + 1]; 4], usize, Option<&mut super::md5::Deferred<'_>>);
+
 /// A windowed signal where the autocorrelation kernels want it in memory.
 ///
 /// A vector kernel loads four consecutive samples at a time from every position, and a load
@@ -416,6 +433,63 @@ pub fn compute_lp_coefficients(
             return;
         }
     }
+}
+
+/// `(autoc, max_order, lpc, error)`: see [`compute_lp_coefficients_of_four`].
+pub type CoefficientsFourFn =
+    fn(&[[f64; MAX_LPC_ORDER + 1]; 4], usize, &mut [[[f64; 4]; MAX_LPC_ORDER]; MAX_LPC_ORDER], &mut [[f64; 4]; MAX_LPC_ORDER]) -> bool;
+
+/// [`compute_lp_coefficients`] for four signals side by side: a vector takes the place of each
+/// number, and every operation is the same. Row `i` of `lpc` is left as the filter of order
+/// `i + 1`, before C negates it and makes it a float. False if one of the four would have
+/// stopped early (or not have started): those are for the plain routine.
+#[inline(always)]
+pub fn compute_lp_coefficients_of_four(
+    autoc: &[[f64; MAX_LPC_ORDER + 1]; 4],
+    max_order: usize,
+    lpc: &mut [[[f64; 4]; MAX_LPC_ORDER]; MAX_LPC_ORDER],
+    error: &mut [[f64; 4]; MAX_LPC_ORDER],
+) -> bool {
+    // `$x` for each of the four, as one vector operation. (A macro, not a closure: see CLAUDE.md.)
+    macro_rules! four {
+        ($l:ident => $x:expr) => {
+            [{ let $l = 0; $x }, { let $l = 1; $x }, { let $l = 2; $x }, { let $l = 3; $x }]
+        };
+    }
+    let max_order = max_order.min(MAX_LPC_ORDER);
+    let mut sums = [[0.0f64; 4]; MAX_LPC_ORDER + 1];
+    for (k, sum) in sums[..=max_order].iter_mut().enumerate() {
+        *sum = four!(l => autoc[l][k]);
+    }
+    let mut err = sums[0];
+    let mut now = [[0.0f64; 4]; MAX_LPC_ORDER];
+    let mut ok = err.iter().all(|&e| e != 0.0);
+    for i in 0..max_order {
+        let next = sums[i + 1];
+        let mut r = four!(l => -next[l]);
+        for (a, b) in now[..i].iter().zip(sums[1..=i].iter().rev()) {
+            r = four!(l => r[l] - a[l] * b[l]);
+        }
+        r = four!(l => r[l] / err[l]);
+        now[i] = r;
+        let half = i >> 1;
+        for j in 0..half {
+            let (a, b) = (now[j], now[i - 1 - j]);
+            now[j] = four!(l => a[l] + r[l] * b[l]);
+            now[i - 1 - j] = four!(l => b[l] + r[l] * a[l]);
+        }
+        if i & 1 != 0 {
+            let a = now[half];
+            now[half] = four!(l => a[l] + a[l] * r[l]);
+        }
+        err = four!(l => err[l] * (1.0 - r[l] * r[l]));
+        for (kept, x) in lpc[i][..=i].iter_mut().zip(&now) {
+            *kept = *x;
+        }
+        error[i] = err;
+        ok &= err[0] != 0.0 && err[1] != 0.0 && err[2] != 0.0 && err[3] != 0.0;
+    }
+    ok
 }
 
 /// `FLAC__lpc_quantize_coefficients`: turns the float coefficients of one order into integers

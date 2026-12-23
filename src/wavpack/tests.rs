@@ -288,3 +288,22 @@ fn bit_writer_boundaries_and_padding() {
         }
     }
 }
+
+#[test]
+fn checksums_by_eights_match_the_plain_ones() {
+    let mut x = 7u32;
+    let frames: Vec<[i32; 2]> = (0..70)
+        .map(|_| {
+            [(); 2].map(|_| {
+                x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+                x as i32
+            })
+        })
+        .collect();
+    for n in 0..frames.len() {
+        let stereo = super::sum3(u32::MAX, frames[..n].iter().flatten().map(|&v| v as u32));
+        assert_eq!(super::sum_frames::<2>(u32::MAX, &frames[..n]), stereo);
+        let mono = super::sum3(u32::MAX, frames[..n].iter().map(|v| v[0] as u32));
+        assert_eq!(super::sum_frames::<1>(u32::MAX, &frames[..n]), mono);
+    }
+}

@@ -62,6 +62,26 @@ fn sum_words(mut sum: u32, bytes: &[u8]) -> u32 {
     }
     sum3(sum, groups.remainder().chunks_exact(2).map(le))
 }
+/// `sum3` over the first `N` channels of whole frames, eight frames at a time.
+fn sum_frames<const N: usize>(mut sum: u32, frames: &[[i32; 2]]) -> u32 {
+    // What a frame adds, and what the sum is multiplied by on the way.
+    let value = |v: &[i32; 2]| match N {
+        1 => v[0] as u32,
+        _ => (v[0] as u32).wrapping_mul(3).wrapping_add(v[1] as u32),
+    };
+    let (step, power) = (3u32.pow(N as u32), 3u32.wrapping_pow(8 * N as u32));
+    let (groups, rest) = frames.as_chunks::<8>();
+    for g in groups {
+        let mut part = 0u32;
+        let mut weight = 1u32;
+        for v in g.iter().rev() {
+            part = part.wrapping_add(value(v).wrapping_mul(weight));
+            weight = weight.wrapping_mul(step);
+        }
+        sum = sum.wrapping_mul(power).wrapping_add(part);
+    }
+    rest.iter().fold(sum, |s, v| s.wrapping_mul(step).wrapping_add(value(v)))
+}
 
 #[derive(Clone)]
 struct Header {
@@ -180,14 +200,6 @@ impl Block {
     }
 }
 
-fn stereo(mut pair: [i32; 2], flags: u32) -> [i32; 2] {
-    if flags & JOINT != 0 {
-        pair[1] = pair[1].wrapping_sub(pair[0] >> 1);
-        pair[0] = pair[0].wrapping_add(pair[1]);
-    }
-    pair
-}
-
 // Run one predictor at a time over a small batch. History carries across
 // batches and the 8-sample delay ring wraps at every batch boundary.
 fn unpack<const N: usize>(
@@ -206,11 +218,19 @@ fn unpack<const N: usize>(
         let batch = &mut buffer[..len];
         words.read::<N>(batch)?;
         Pass::chain::<false>(passes, batch, N, None);
-        for (i, &x) in batch.iter().enumerate() {
-            let y = stereo(x, h.flags);
-            for c in 0..N {
-                crc = crc.wrapping_mul(3).wrapping_add(y[c] as u32);
-                out[(i + start) * stride + c] = y[c];
+        if h.flags & JOINT != 0 {
+            for pair in batch.iter_mut() {
+                pair[1] = pair[1].wrapping_sub(pair[0] >> 1);
+                pair[0] = pair[0].wrapping_add(pair[1]);
+            }
+        }
+        crc = sum_frames::<N>(crc, batch);
+        let out = &mut out[start * stride..];
+        if N == 2 && stride == 2 {
+            out[..2 * len].copy_from_slice(batch.as_flattened());
+        } else {
+            for (out, x) in out.chunks_mut(stride).zip(batch.iter()) {
+                out[..N].copy_from_slice(&x[..N]);
             }
         }
     }
