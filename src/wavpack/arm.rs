@@ -119,7 +119,7 @@ impl Vector for Neon {
     }
     #[inline(always)]
     unsafe fn size(self) -> Self {
-        let table = |f: fn((u8, i8)) -> u8, at| vreinterpretq_u32_u8(vqtbl1q_u8(vld1q_u8(wave::CURVE.map(f).as_ptr()), at));
+        let table = |of: &'static [u8; 16], at| vreinterpretq_u32_u8(vqtbl1q_u8(vld1q_u8(of.as_ptr()), at));
         let x = vreinterpretq_u32_s32(vabsq_s32(self.0));
         let x = vsraq_n_u32::<9>(x, x);
         // Without the bits that could make the conversion round up.
@@ -128,8 +128,8 @@ impl Vector for Neon {
         // Bytes past the table's end give 0.
         let part = vandq_u32(vshrq_n_u32::<4>(x), vdupq_n_u32(15));
         let part = vreinterpretq_u8_u32(vorrq_u32(part, vdupq_n_u32(0xffffff00)));
-        let a = vreinterpretq_s32_u32(table(|c| c.0, part));
-        let b = vshrq_n_s32::<24>(vreinterpretq_s32_u32(vshlq_n_u32::<24>(table(|c| c.1 as u8, part))));
+        let a = vreinterpretq_s32_u32(table(&wave::CURVE_A, part));
+        let b = vshrq_n_s32::<24>(vreinterpretq_s32_u32(vshlq_n_u32::<24>(table(&wave::CURVE_B, part))));
         let f = vreinterpretq_s32_u32(vandq_u32(x, vdupq_n_u32(15)));
         let more = vshrq_n_s32::<8>(vmlaq_s32(vmulq_n_s32(a, 25), b, f));
         let x = vaddq_s32(vsubq_s32(vreinterpretq_s32_u32(x), vdupq_n_s32(126 << 8)), more);
@@ -237,6 +237,20 @@ unsafe fn fan_vectors<const COST: bool, const SUM: bool>(passes: &mut [Pass], fr
     overflowed();
     let fan = wave::fans::<Neon, COST, SUM>(passes, frames, n, limit);
     (!overflowed()).then_some(fan)
+}
+
+/// `wave::train`: false if it can't be done with vectors.
+///
+/// # Safety
+/// As for `wave::train`, with `available()`.
+#[target_feature(enable = "rdm")]
+pub(super) unsafe fn train<const BACK: bool>(passes: &mut [Pass], rows: &mut [wave::Abreast], first: usize, count: usize, n: usize) -> bool {
+    if !light(passes) {
+        return false;
+    }
+    overflowed();
+    wave::trains::<Neon, BACK>(passes, rows, first, count, n);
+    !overflowed()
 }
 
 /// Whether to use what is below, which every 64-bit ARM processor can run.

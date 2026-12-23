@@ -3,6 +3,7 @@
 use super::{
     predict::{Pass, TRAINING},
     specs,
+    wave::ABREAST,
     words::log,
 };
 use crate::flac::Deferred;
@@ -60,17 +61,31 @@ impl Candidate {
         joint: bool,
         limit: u32,
         search: bool,
+        trained: Option<&[Pass]>,
         md5: &mut Deferred,
     ) -> Self {
         let mut data = transform(input, joint);
         let mut passes: Vec<Pass> = Vec::with_capacity(terms.len());
         // Training looks at no more than the start, unless the weights are to stay still, so
         // each predictor needs the ones before it to have done only that much.
-        let mut start = data[..if delta == 0 { data.len() } else { data.len().min(TRAINING) }].to_vec();
-        for &t in terms {
+        let untrained = if trained.is_some() { &[] } else { terms };
+        if let Some(trained) = trained {
+            passes.extend_from_slice(&trained[..terms.len()]);
+        }
+        let mut start = data[..if trained.is_some() {
+            0
+        } else if delta == 0 {
+            data.len()
+        } else {
+            data.len().min(TRAINING)
+        }]
+            .to_vec();
+        let mut next = vec![[0; 2]; start.len()];
+        for &t in untrained {
             let term = if n == 1 && t < 0 { 1 } else { t as i32 };
             let p = Pass::train(&start, n, &[term], delta, passes.is_empty(), search);
-            p[0].clone().forward(&mut start, n);
+            p[0].clone().forward(&start, &mut next, n);
+            std::mem::swap(&mut start, &mut next);
             passes.extend(p);
         }
         Pass::forward_all(&mut passes.clone(), &mut data, n, md5);
@@ -92,6 +107,7 @@ impl Candidate {
     fn refine(&mut self, input: &[Frame], n: usize, limit: u32, initial_delta: i32, md5: &mut Deferred) {
         let depth = self.passes.len();
         let mut current = transform(input, self.joint);
+        let mut next = vec![[0; 2]; current.len()];
         let mut score = cost(&current, n, u32::MAX);
         let mut prefix: Vec<Pass> = Vec::new();
         for i in 0..depth {
@@ -114,7 +130,8 @@ impl Candidate {
             if total >= score && total >= self.cost {
                 break;
             }
-            p.clone().forward(&mut current, n);
+            p.clone().forward(&current, &mut next, n);
+            std::mem::swap(&mut current, &mut next);
             prefix.push(p);
             if total < self.cost {
                 self.cost = total;
@@ -131,10 +148,13 @@ impl Candidate {
         };
         let delta = first.delta();
         let terms: Vec<_> = self.passes.iter().map(|p| p.term() as i8).collect();
+        // A delta of 0 trains on the whole block, so not with the others.
+        let near = (delta - 2..=delta + 2).filter(|&d| d != delta && (1..=7).contains(&d));
+        let ready = Ready::new(input, n, true, near.map(|d| (d as usize, (self.joint, d, &terms[..]))).collect());
         for step in [-1, 1] {
             let mut d = delta + step;
             while (0..=7).contains(&d) {
-                let candidate = Self::trial(input, n, &terms, d, self.joint, limit, true, md5);
+                let candidate = Self::trial(input, n, &terms, d, self.joint, limit, true, ready.get(d as usize), md5);
                 if candidate.cost >= self.cost {
                     break;
                 }
@@ -145,6 +165,70 @@ impl Candidate {
                 break;
             }
         }
+    }
+}
+
+/// Chains of predictors trained together, by number.
+#[derive(Default)]
+struct Ready(Vec<(usize, Vec<Pass>)>);
+impl Ready {
+    fn new(input: &[Frame], n: usize, search: bool, chains: Vec<(usize, (bool, i32, &[i8]))>) -> Self {
+        if chains.len() < 2 || !Pass::abreast(input.len()) {
+            return Self::default();
+        }
+        let start = |joint| transform(&input[..TRAINING], n == 2 && joint);
+        let work: Vec<_> = chains.iter().map(|&(_, (joint, delta, terms))| (terms, delta, start(joint))).collect();
+        let trained = Pass::train_abreast(&work, n, search).unwrap_or_default();
+        Self(chains.into_iter().map(|c| c.0).zip(trained).collect())
+    }
+    fn get(&self, number: usize) -> Option<&[Pass]> {
+        self.0.iter().find(|r| r.0 == number).map(|r| &r.1[..])
+    }
+}
+
+/// Where the search for a preset stands: the best so far, and what tells which is next.
+#[derive(Clone, Copy)]
+struct Step {
+    best: usize,
+    mask: usize,
+}
+impl Step {
+    /// The preset to try next. This one is the best so far if that is cheaper.
+    fn next(&mut self) -> usize {
+        let mut index = self.best;
+        while index == self.best {
+            index = if self.mask == 0 {
+                0
+            } else {
+                (self.best & (self.mask - 1)) | self.mask
+            };
+            self.mask = if self.mask == 0 {
+                1
+            } else {
+                (self.mask << 1) & 255
+            };
+        }
+        index
+    }
+    /// The next preset, and those likeliest to be tried after it, of `left` still to try. Which
+    /// they are depends on how each does.
+    fn ahead(self, left: usize) -> Vec<usize> {
+        let mut found = Vec::new();
+        let mut open = vec![(1.0, self, left)];
+        while found.len() < ABREAST && !open.is_empty() {
+            let likeliest = (0..open.len()).max_by(|&a, &b| f32::total_cmp(&open[a].0, &open[b].0)).unwrap();
+            let (chance, mut step, left) = open.swap_remove(likeliest);
+            let index = step.next();
+            if !found.contains(&index) {
+                found.push(index);
+            }
+            if left > 1 {
+                // About three in ten are better than the best before.
+                open.push((chance * 0.7, step, left - 1));
+                open.push((chance * 0.3, Step { best: index, ..step }, left - 1));
+            }
+        }
+        found
     }
 }
 
@@ -178,25 +262,22 @@ impl Search {
             _ => 1,
         };
         let mut winner: Option<Candidate> = None;
+        let mut ready = Ready::default();
         for i in 0..count {
-            let mut index = self.best;
-            if i != 0 {
-                while index == self.best {
-                    index = if self.mask == 0 {
-                        0
-                    } else {
-                        (self.best & (self.mask - 1)) | self.mask
-                    };
-                    self.mask = if self.mask == 0 {
-                        1
-                    } else {
-                        (self.mask << 1) & 255
-                    };
+            let mut step = Step { best: self.best, mask: self.mask };
+            if count > 1 && (i == 0 || ready.get(step.clone().next()).is_none()) {
+                let mut some = step.ahead(count - i.max(1));
+                if i == 0 {
+                    some.truncate(ABREAST - 1);
+                    some.push(self.best);
                 }
+                ready = Ready::new(input, n, false, some.into_iter().map(|index| (index, specs[index])).collect());
             }
+            let index = if i == 0 { self.best } else { step.next() };
+            self.mask = step.mask;
             let (joint, delta, mut terms) = specs[index];
             let trial = loop {
-                let t = Candidate::trial(input, n, terms, delta, n == 2 && joint, limit, false, md5);
+                let t = Candidate::trial(input, n, terms, delta, n == 2 && joint, limit, false, ready.get(index), md5);
                 if t.cost != u64::MAX || terms.is_empty() {
                     break t;
                 }

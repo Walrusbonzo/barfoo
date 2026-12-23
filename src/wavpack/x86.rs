@@ -327,19 +327,46 @@ impl Vector for Avx2 {
     #[inline(always)]
     unsafe fn size(self) -> Self {
         let set = |x: i32| _mm256_set1_epi32(x);
-        let table = |f: fn((u8, i8)) -> u8| _mm256_broadcastsi128_si256(_mm_loadu_si128(wave::CURVE.map(f).as_ptr().cast()));
+        let table = |of: &'static [u8; 16]| _mm256_broadcastsi128_si256(_mm_loadu_si128(of.as_ptr().cast()));
         let x = _mm256_abs_epi32(self.0);
         let x = _mm256_add_epi32(x, _mm256_srli_epi32::<9>(x));
         // Without the bits that could make the conversion round up.
         let x = _mm256_andnot_si256(_mm256_srli_epi32::<24>(x), x);
         let x = _mm256_srli_epi32::<15>(_mm256_castps_si256(_mm256_cvtepi32_ps(x)));
         let part = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi32::<4>(x), set(15)), set(0x80808000u32 as i32));
-        let a = _mm256_shuffle_epi8(table(|c| c.0), part);
-        let b = _mm256_shuffle_epi8(table(|c| c.1 as u8), part);
+        let a = _mm256_shuffle_epi8(table(&wave::CURVE_A), part);
+        let b = _mm256_shuffle_epi8(table(&wave::CURVE_B), part);
         let f = _mm256_and_si256(_mm256_slli_epi32::<8>(x), set(0xf00));
         let more = _mm256_maddubs_epi16(_mm256_or_si256(a, f), _mm256_or_si256(_mm256_slli_epi32::<8>(b), set(25)));
         let x = _mm256_add_epi32(_mm256_sub_epi32(x, set(126 << 8)), _mm256_srli_epi32::<8>(more));
         Self(_mm256_max_epi32(x, _mm256_setzero_si256()))
+    }
+    /// As `size`, the two in the halves of each lane once they are floats' upper bits.
+    #[inline(always)]
+    unsafe fn sizes(self, o: Self) -> (Self, Self) {
+        macro_rules! float {
+            ($x:expr) => {{
+                let x = _mm256_abs_epi32($x);
+                let x = _mm256_add_epi32(x, _mm256_srli_epi32::<9>(x));
+                _mm256_castps_si256(_mm256_cvtepi32_ps(_mm256_andnot_si256(_mm256_srli_epi32::<24>(x), x)))
+            }};
+        }
+        let table = |of: &'static [u8; 16]| _mm256_broadcastsi128_si256(_mm_loadu_si128(of.as_ptr().cast()));
+        let set = |x: i16| _mm256_set1_epi16(x);
+        // The sign is 0 and the exponent under 160, so 16 bits hold it and the fraction's top 8.
+        let (a, b) = (_mm256_srli_epi32::<15>(float!(self.0)), _mm256_slli_epi32::<1>(float!(o.0)));
+        let x = _mm256_blend_epi16::<0xaa>(a, b);
+        let part = _mm256_and_si256(_mm256_srli_epi16::<4>(x), set(15));
+        let part = _mm256_or_si256(part, set(0x8000u16 as i16));
+        let a = _mm256_shuffle_epi8(table(&wave::CURVE_A), part);
+        let b = _mm256_shuffle_epi8(table(&wave::CURVE_B), part);
+        let f = _mm256_slli_epi16::<8>(_mm256_and_si256(x, set(15)));
+        let more = _mm256_maddubs_epi16(_mm256_or_si256(a, f), _mm256_or_si256(_mm256_slli_epi16::<8>(b), set(25)));
+        let x = _mm256_add_epi16(x, _mm256_srli_epi16::<8>(more));
+        // 0 becomes 0.
+        let x = _mm256_subs_epu16(x, set(126 << 8));
+        let larger = _mm256_max_epu16(x, _mm256_srli_epi32::<16>(x));
+        (Self(_mm256_madd_epi16(x, set(1))), Self(_mm256_and_si256(larger, _mm256_set1_epi32(0xffff))))
     }
     #[inline(always)]
     unsafe fn steps<const G: usize, const ENCODE: bool, const CROSS: bool>(s: &mut State, frame: *mut [i32; 2], count: usize) {
@@ -403,6 +430,13 @@ pub(super) unsafe fn passes<const ENCODE: bool>(passes: &mut [Pass], frames: &mu
 #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
 pub(super) unsafe fn fan<const COST: bool, const SUM: bool>(passes: &mut [Pass], frames: &[[i32; 2]], n: usize, limit: u32) -> wave::Fan {
     wave::fans::<Avx2, COST, SUM>(passes, frames, n, limit)
+}
+
+/// # Safety
+/// As for `wave::train`, with `avx2()`.
+#[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
+pub(super) unsafe fn train<const BACK: bool>(passes: &mut [Pass], rows: &mut [wave::Abreast], first: usize, count: usize, n: usize) {
+    wave::trains::<Avx2, BACK>(passes, rows, first, count, n)
 }
 
 /// What the assembly in `words` works from. The tables are `MOVES` again, turned about.

@@ -47,6 +47,12 @@ pub(super) trait Vector: Copy {
     /// `words::log` of the absolute values. Something of 6912 or more for 27 bits or more.
     unsafe fn size(self) -> Self;
     unsafe fn max(self, o: Self) -> Self;
+    /// The `size` of both added up, and the larger of the two.
+    #[inline(always)]
+    unsafe fn sizes(self, o: Self) -> (Self, Self) {
+        let (a, b) = (self.size(), o.size());
+        (a.add(b), a.max(b))
+    }
     /// `self + pred * w`, `w` being a weight, as `apply` has it.
     #[inline(always)]
     unsafe fn plus(self, pred: Self, w: Self) -> Self {
@@ -306,6 +312,17 @@ pub(super) const CURVE: [(u8, i8); 16] = [
     (5, 108), (69, 84), (123, 64), (162, 51), (194, 34), (215, 19), (226, 0), (226, 0),
     (227, -8), (219, -24), (202, -30), (182, -38), (156, -48), (124, -54), (87, -54), (49, -66),
 ];
+/// `CURVE`'s `a`s and `b`s apart. Constants, as a closure in the loop isn't sure to be inlined.
+pub(super) const CURVE_A: [u8; 16] = curve(0);
+pub(super) const CURVE_B: [u8; 16] = curve(1);
+const fn curve(part: usize) -> [u8; 16] {
+    let (mut out, mut i) = ([0; 16], 0);
+    while i < 16 {
+        out[i] = if part == 0 { CURVE[i].0 } else { CURVE[i].1 as u8 };
+        i += 1;
+    }
+    out
+}
 
 /// The most predictors `fan` takes.
 pub(super) const FAN: usize = LANES / 2;
@@ -333,6 +350,7 @@ pub(super) unsafe fn fan<V: Vector, const G: usize, const COST: bool, const SUM:
     let total = frames.len();
     let lanes = 2 * V::PAIRS;
     debug_assert!(passes.len() <= G * V::PAIRS && G * lanes <= LANES && total >= 8);
+    let begun = 8 + total % 2;
     let Fan { mut costs, mut sums } = Fan::default();
     let [mut weight, mut delta, mut near, mut slope, mut half] = [[0i32; LANES]; 5];
     let [mut cross, mut same, mut distant] = [[0i32; LANES]; 3];
@@ -340,14 +358,16 @@ pub(super) unsafe fn fan<V: Vector, const G: usize, const COST: bool, const SUM:
     let mut far = [-1isize; FAN];
     for (p, pass) in passes.iter_mut().enumerate() {
         // After eight frames whatever a predictor needs is in `frames`.
-        let mut head: [[i32; 2]; 8] = frames[..8].try_into().unwrap();
+        let mut head = [[0; 2]; 9];
+        let head = &mut head[..begun];
+        head.copy_from_slice(&frames[..begun]);
         if SUM {
-            sums[p] = pass.sums(&mut head, n);
+            sums[p] = pass.sums(head, n);
         } else {
-            pass.process::<true>(&mut head, n, 0);
+            pass.process::<true>(head, n, 0);
         }
         if COST {
-            costs[p] = super::search::cost(&head, n, limit);
+            costs[p] = super::search::cost(head, n, limit);
         }
         let term = pass.term();
         for c in 0..n {
@@ -379,34 +399,40 @@ pub(super) unsafe fn fan<V: Vector, const G: usize, const COST: bool, const SUM:
     let mut sum = get(&[0; LANES]);
     let (mut top, zero) = (sum, sum);
     let mut heavy = zero;
-    for t in 8..total {
-        let frame = frames.as_ptr().add(t);
-        let (x, h) = (V::all(frame), V::all(frame.sub(1)));
-        let rise = h.sub(V::all(frame.sub(2)));
-        for g in 0..G {
-            let mut pred = h.near(rise, near[g], slope[g], half[g]);
-            if back[g] {
-                pred = pred.or(V::gather(frame, &far[g * V::PAIRS..(g + 1) * V::PAIRS]).and(distant[g]));
-            }
-            if across[g] {
-                pred = pred.or(h.swap().and(cross[g])).or(x.swap().and(same[g]));
-            }
-            let y = x.minus(pred, w[g]);
-            w[g] = w[g].moved(delta[g], y, pred);
-            if across[g] {
-                w[g] = w[g].clamp(floor[g], most[g]);
-            }
-            if SUM {
-                heavy[g] = heavy[g].add(w[g].unscaled());
-            }
-            if COST {
-                let size = y.size();
-                sum[g] = sum[g].add(size);
-                top[g] = top[g].max(size);
+    // Two at a time, for the sizes.
+    for t in (begun..total).step_by(2) {
+        let mut before = zero;
+        for i in 0..2 {
+            let frame = frames.as_ptr().add(t + i);
+            let (x, h) = (V::all(frame), V::all(frame.sub(1)));
+            let rise = h.sub(V::all(frame.sub(2)));
+            for g in 0..G {
+                let mut pred = h.near(rise, near[g], slope[g], half[g]);
+                if back[g] {
+                    pred = pred.or(V::gather(frame, &far[g * V::PAIRS..(g + 1) * V::PAIRS]).and(distant[g]));
+                }
+                if across[g] {
+                    pred = pred.or(h.swap().and(cross[g])).or(x.swap().and(same[g]));
+                }
+                let y = x.minus(pred, w[g]);
+                w[g] = w[g].moved(delta[g], y, pred);
+                if across[g] {
+                    w[g] = w[g].clamp(floor[g], most[g]);
+                }
+                if SUM {
+                    heavy[g] = heavy[g].add(w[g].unscaled());
+                }
+                if COST && i == 0 {
+                    before[g] = y;
+                } else if COST {
+                    let (both, larger) = before[g].sizes(y);
+                    sum[g] = sum[g].add(both);
+                    top[g] = top[g].max(larger);
+                }
             }
         }
         // Weights are under 2^20, so 1024 of them fit.
-        if SUM && (t % 1024 == 0 || t + 1 == total) {
+        if SUM && (t % 1024 < 2 || t + 2 == total) {
             let mut row = [0i32; LANES];
             for g in 0..G {
                 std::mem::replace(&mut heavy[g], zero[g]).store(row.as_mut_ptr().add(g * lanes));
@@ -434,6 +460,111 @@ pub(super) unsafe fn fan<V: Vector, const G: usize, const COST: bool, const SUM:
         }
     }
     Fan { costs, sums }
+}
+
+/// The most chains of predictors `train` takes.
+pub(super) const ABREAST: usize = 8;
+/// A frame of each chain's own.
+pub(super) type Abreast = [[i32; 2]; ABREAST];
+
+/// Runs predictors side by side, each over frames of its own: `count` of them, from row `first` on
+/// or, with `BACK`, from there back. Whatever they look back at must be in the rows before (or
+/// after). Without `BACK` the residuals are stored, eight rows further up. Only the weights of
+/// `passes` change.
+///
+/// # Safety
+/// The processor must have what `V` needs. `passes` must fit `G * V::PAIRS`, there must be eight
+/// rows before the first and after the last, and no weight may reach 2^20 on the way.
+#[inline(always)]
+pub(super) unsafe fn train<V: Vector, const G: usize, const BACK: bool>(passes: &mut [Pass], rows: &mut [Abreast], first: usize, count: usize, n: usize) {
+    let lanes = 2 * V::PAIRS;
+    debug_assert!(passes.len() <= G * V::PAIRS && G * V::PAIRS <= ABREAST);
+    debug_assert!(first >= 8 && if BACK { first + 8 < rows.len() && first + 1 >= count } else { first + count <= rows.len() });
+    let [mut weight, mut delta, mut near, mut slope, mut half] = [[0i32; LANES]; 5];
+    let [mut cross, mut same, mut distant] = [[0i32; LANES]; 3];
+    let (mut floor, mut most) = ([i32::MIN; LANES], [i32::MAX; LANES]);
+    let away = if BACK { ABREAST as isize } else { -(ABREAST as isize) };
+    let mut far: [isize; ABREAST] = std::array::from_fn(|p| away + p as isize);
+    for (p, pass) in passes.iter().enumerate() {
+        let term = pass.term();
+        for c in 0..n {
+            let i = 2 * p + c;
+            weight[i] = pass.weights()[c] << V::SCALE;
+            delta[i] = pass.delta() << V::SCALE;
+            near[i] = -((term == 1 || term > 8) as i32);
+            slope[i] = -((term > 8) as i32);
+            half[i] = (term == 18) as i32;
+            if term < 0 {
+                let now = (term == -1 && c == 1) || (term == -2 && c == 0);
+                same[i] = -(now as i32);
+                cross[i] = -(!now as i32);
+                (floor[i], most[i]) = (-1024 << V::SCALE, 1024 << V::SCALE);
+            }
+        }
+        if (2..=8).contains(&term) {
+            far[p] = away * term as isize + p as isize;
+            distant[2 * p..2 * p + 2].fill(-1);
+        }
+    }
+    let get = |r: &Row| -> [V; G] { std::array::from_fn(|g| V::load(r.as_ptr().add(g * lanes))) };
+    let any = |r: &Row| -> [bool; G] { std::array::from_fn(|g| r[g * lanes..(g + 1) * lanes].iter().any(|&m| m != 0)) };
+    let (across, back) = (any(&std::array::from_fn(|i| cross[i] | same[i])), any(&distant));
+    let mut w = get(&weight);
+    let (delta, near, slope, half) = (get(&delta), get(&near), get(&slope), get(&half));
+    let (cross, same, distant) = (get(&cross), get(&same), get(&distant));
+    let (floor, most) = (get(&floor), get(&most));
+    let mut row = rows.as_mut_ptr().add(first).cast::<[i32; 2]>();
+    for _ in 0..count {
+        for g in 0..G {
+            let at = row.add(g * V::PAIRS);
+            let (x, h) = (V::load(at.cast()), V::load(at.offset(away).cast()));
+            let mut pred = h.near(h.sub(V::load(at.offset(2 * away).cast())), near[g], slope[g], half[g]);
+            if back[g] {
+                pred = pred.or(V::gather(row, &far[g * V::PAIRS..(g + 1) * V::PAIRS]).and(distant[g]));
+            }
+            if across[g] {
+                pred = pred.or(h.swap().and(cross[g])).or(x.swap().and(same[g]));
+            }
+            let y = x.minus(pred, w[g]);
+            w[g] = w[g].moved(delta[g], y, pred);
+            if across[g] {
+                w[g] = w[g].clamp(floor[g], most[g]);
+            }
+            if !BACK {
+                y.store(row.sub(8 * ABREAST).add(g * V::PAIRS).cast());
+            }
+        }
+        row = row.offset(-away);
+    }
+    for g in 0..G {
+        w[g].store(weight.as_mut_ptr().add(g * lanes));
+    }
+    for (p, pass) in passes.iter_mut().enumerate() {
+        for c in 0..n {
+            pass.set_weight(c, weight[2 * p + c] >> V::SCALE);
+        }
+    }
+}
+
+/// `train` with as many vectors as the predictors need.
+///
+/// # Safety
+/// As for `train`.
+#[inline(always)]
+pub(super) unsafe fn trains<V: Vector, const BACK: bool>(passes: &mut [Pass], rows: &mut [Abreast], first: usize, count: usize, n: usize) {
+    macro_rules! pick {
+        ($($g:literal)*) => {
+            match passes.len().div_ceil(V::PAIRS) {
+                $($g => train::<V, $g, BACK>(passes, rows, first, count, n),)*
+                _ => unreachable!("at most 8 chains"),
+            }
+        };
+    }
+    if V::PAIRS == 2 {
+        pick!(1 2 3 4)
+    } else {
+        pick!(1 2)
+    }
 }
 
 /// `fan` with as many vectors as the predictors need.

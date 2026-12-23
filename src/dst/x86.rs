@@ -118,12 +118,11 @@ macro_rules! part {
             "cmp edi, 504\n",
             "cmovae esi, dword ptr [r15 + {most}]\n",
             // `Ac::bit`: split the interval, see which side the code is on, renormalise.
-            "mov rdi, r8\n",
-            "shr rdi, 60\n",
             "mov rbp, r8\n",
-            "shr rbp, 59\n",
-            "and ebp, 1\n",
-            "or rbp, rdi\n",
+            "shr rbp, 60\n",
+            // The fifth bit is the last one shifted out.
+            "setc dil\n",
+            "or bpl, dil\n",
             "imul rbp, qword ptr [r15 + rsi*8 + ", of!($c, "p"), "]\n",
             "sub r8, rbp\n",
             "mov r11, r9\n",

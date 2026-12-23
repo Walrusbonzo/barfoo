@@ -335,6 +335,10 @@ fn main() {
                     let mut dst = dst::DstDecoder::new(ch, (a.dsd_rate / 8 / 75) as usize);
                     let mut out = vec![0u8; dst.frame_bytes()];
                     let (mut best, mut bad, mut plain) = (f64::MAX, 0, 0);
+                    // Several at once, as playback and conversion do it.
+                    let mut together = dst::DstFrames::new(ch, (a.dsd_rate / 8 / 75) as usize);
+                    let packed_frames: Vec<&[u8]> = frames.iter().map(|f| &f.data[..]).collect();
+                    let mut best_together = f64::MAX;
                     let mut sum = <md5::Md5 as md5::Digest>::new();
                     let mut tables = [0usize; 17];
                     for pass in 0..5 {
@@ -352,6 +356,21 @@ fn main() {
                         }
                         best = best.min(t0.elapsed().as_secs_f64());
                     }
+                    for pass in 0..5 {
+                        let (mut sum_together, mut seconds) = (<md5::Md5 as md5::Digest>::new(), 0.0);
+                        for some in packed_frames.chunks(together.at_once()) {
+                            let t0 = std::time::Instant::now();
+                            let unpacked = together.decode(some);
+                            seconds += t0.elapsed().as_secs_f64();
+                            for frame in unpacked.iter().flatten().filter(|_| pass == 0) {
+                                md5::Digest::update(&mut sum_together, frame);
+                            }
+                        }
+                        best_together = best_together.min(seconds);
+                        if pass == 0 && bad == 0 && md5::Digest::finalize(sum_together) != md5::Digest::finalize(sum.clone()) {
+                            println!("  {} at once: DIFFERENT OUTPUT", together.at_once());
+                        }
+                    }
                     let n = frames.len() as f64;
                     let packed: usize = frames.iter().map(|f| f.data.len()).sum();
                     println!(
@@ -368,6 +387,7 @@ fn main() {
                         best * 1e9 / (n * dst.frame_bytes() as f64 * 8.0),
                         n * dst.frame_bytes() as f64 / best / 1e6
                     );
+                    println!("  {} at once: {best_together:.3} s  = {:.1}x real time", together.at_once(), n / 75.0 / best_together);
                     let total: usize = tables.iter().sum();
                     let mean = tables.iter().enumerate().map(|(k, c)| k * c).sum::<usize>() as f64 / total.max(1) as f64;
                     let hist: Vec<String> = tables.iter().enumerate().filter(|(_, c)| **c > 0).map(|(k, c)| format!("{k}:{:.0}%", 100.0 * *c as f64 / total as f64)).collect();
@@ -535,32 +555,132 @@ fn play(paths: Vec<PathBuf>) {
     }
 }
 
+/// A track's PCM as little-endian bytes, being hashed.
+struct Hashing {
+    dec: decode::Decoder,
+    fmt: decode::PcmFormat,
+    md5: flac::Md5,
+    /// Decoded and not hashed yet.
+    bytes: Vec<u8>,
+    ended: bool,
+}
+
+impl Hashing {
+    fn new(track: &track::Track) -> anyhow::Result<Self> {
+        let mut dec =
+            decode::Decoder::open_opts(&track.path, track.subtrack, None, std::env::var("BARFOO_UNWRAP_DTS").is_ok())?;
+        dec.set_range(track.start, track.end)?;
+        let fmt = dec.fmt.clone();
+        Ok(Self { dec, fmt, md5: flac::Md5::new(), bytes: Vec::new(), ended: false })
+    }
+
+    /// Decodes until `least` bytes are waiting, or to the end.
+    fn fill(&mut self, least: usize) -> anyhow::Result<()> {
+        let width = (self.fmt.bits / 8) as usize;
+        let shift = 32 - self.fmt.bits as u32;
+        while !self.ended && self.bytes.len() < least {
+            let Some(chunk) = self.dec.next()? else {
+                self.ended = true;
+                break;
+            };
+            let at = self.bytes.len();
+            self.bytes.resize(at + chunk.data.len() * width, 0);
+            let out = &mut self.bytes[at..];
+            // The low `width` bytes of each sample. A loop for each width, so that the compiler
+            // sees fixed sizes: appending slices of a length it doesn't know took as long as
+            // the hash.
+            match width {
+                1 => pack::<1>(out, &chunk.data, shift),
+                2 => pack::<2>(out, &chunk.data, shift),
+                3 => pack::<3>(out, &chunk.data, shift),
+                4 => pack::<4>(out, &chunk.data, shift),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// The hash, once everything is decoded.
+    fn finish(mut self) -> ([u8; 16], decode::PcmFormat) {
+        self.md5.update(&self.bytes);
+        (self.md5.finalize(), self.fmt)
+    }
+}
+
+/// How much of a track to decode before it is hashed.
+const HASHED_AT_ONCE: usize = 64 << 10;
+
 /// MD5 of the decoded PCM, laid out the way FLAC defines its STREAMINFO signature.
 fn pcm_md5(track: &track::Track) -> anyhow::Result<([u8; 16], decode::PcmFormat)> {
-    let mut dec =
-        decode::Decoder::open_opts(&track.path, track.subtrack, None, std::env::var("BARFOO_UNWRAP_DTS").is_ok())?;
-    dec.set_range(track.start, track.end)?;
-    let fmt = dec.fmt.clone();
-    let bytes = (fmt.bits / 8) as usize;
-    let shift = 32 - fmt.bits as u32;
-    // The FLAC module's hasher: its MD5 is the fastest here, and hashing is most of this.
-    let mut h = flac::Md5::new();
-    let mut buf = Vec::new();
-    while let Some(chunk) = dec.next()? {
-        buf.resize(chunk.data.len() * bytes, 0);
-        // The low `bytes` bytes of each sample. A loop for each width, so that the compiler
-        // sees fixed sizes: appending slices of a length it doesn't know took as long as the
-        // hash.
-        match bytes {
-            1 => pack::<1>(&mut buf, &chunk.data, shift),
-            2 => pack::<2>(&mut buf, &chunk.data, shift),
-            3 => pack::<3>(&mut buf, &chunk.data, shift),
-            4 => pack::<4>(&mut buf, &chunk.data, shift),
-            _ => {}
-        }
-        h.update(&buf);
+    let mut h = Hashing::new(track)?;
+    while !h.ended {
+        h.fill(HASHED_AT_ONCE)?;
+        h.md5.update(&h.bytes);
+        h.bytes.clear();
     }
-    Ok((h.finalize(), fmt))
+    Ok(h.finish())
+}
+
+/// `pcm_md5` for many files, several of them at a time, as that many hashes together take little
+/// longer than one. `done` gets each file, with what came with it, and its result, in order.
+fn pcm_md5s<T>(files: impl Iterator<Item = (String, T)>, mut done: impl FnMut(&str, T, anyhow::Result<([u8; 16], decode::PcmFormat)>)) {
+    enum File {
+        Open(Box<Hashing>),
+        Done(anyhow::Result<([u8; 16], decode::PcmFormat)>),
+    }
+    // In order: those being read, and those that are done and wait for one before them.
+    let mut at_work = std::collections::VecDeque::new();
+    let mut files = files.peekable();
+    while !at_work.is_empty() || files.peek().is_some() {
+        let mut open = at_work.iter().filter(|(_, _, f)| matches!(f, File::Open(_))).count();
+        // Not too far past a long one.
+        while open < flac::ABREAST && at_work.len() < 8 * flac::ABREAST {
+            let Some((path, with)) = files.next() else { break };
+            read_ahead(&path);
+            let file = match Hashing::new(&track::Track { path: path.clone(), ..Default::default() }) {
+                Ok(h) => File::Open(Box::new(h)),
+                Err(e) => File::Done(Err(e)),
+            };
+            open += matches!(file, File::Open(_)) as usize;
+            at_work.push_back((path, with, file));
+        }
+        for (_, _, file) in &mut at_work {
+            let File::Open(h) = file else { continue };
+            let filled = h.fill(HASHED_AT_ONCE);
+            // With less than a block left there is nothing for the others to share.
+            if filled.is_err() || h.ended && h.bytes.len() < 64 {
+                let File::Open(h) = std::mem::replace(file, File::Done(Err(anyhow::anyhow!("not hashed")))) else { unreachable!() };
+                *file = File::Done(filled.map(|()| h.finish()));
+            }
+        }
+        while let Some((_, _, File::Done(_))) = at_work.front() {
+            let Some((path, with, File::Done(result))) = at_work.pop_front() else { unreachable!() };
+            done(&path, with, result);
+        }
+        let mut waiting: Vec<_> = at_work
+            .iter_mut()
+            .filter_map(|(_, _, f)| if let File::Open(h) = f { let h = &mut **h; Some((&mut h.md5, &h.bytes[..])) } else { None })
+            .collect();
+        let hashed = flac::update_all(&mut waiting);
+        for (_, _, file) in &mut at_work {
+            if let File::Open(h) = file {
+                h.bytes.drain(..hashed);
+            }
+        }
+    }
+}
+
+/// Has the system start reading the whole file, so that several being read at once don't keep a hard
+/// disk moving between them.
+fn read_ahead(path: &str) {
+    #[cfg(target_os = "linux")]
+    if let Ok(file) = std::fs::File::open(path) {
+        use std::os::fd::AsRawFd;
+        // SAFETY: the descriptor is open. It is only advice: failure changes nothing.
+        unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_WILLNEED) };
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = path;
 }
 
 /// Writes the low `N` bytes of each sample, shifted right by `shift`, into `out`.
@@ -584,29 +704,25 @@ fn flac_streaminfo(path: &str) -> Option<([u8; 16], u8)> {
 
 fn verify(paths: Vec<PathBuf>) {
     let (mut ok, mut bad, mut skipped) = (0, 0, 0);
-    for f in scan::expand(&paths) {
-        let Some((stored, bits)) = flac_streaminfo(&f).or_else(|| wavpack::stored_md5(&f).filter(|s| s.1 > 8)) else {
-            skipped += 1;
-            continue;
-        };
-        if stored == [0u8; 16] || bits % 8 != 0 {
-            skipped += 1;
-            continue;
-        }
-        match pcm_md5(&track::Track { path: f.clone(), ..Default::default() }) {
-            Ok((got, fmt)) if got == stored => {
-                ok += 1;
-                println!("OK    {} Hz {} bit {} ch  {f}", fmt.rate, fmt.bits, fmt.channels);
-            }
-            Ok((_, fmt)) => {
-                bad += 1;
-                println!("FAIL  {} Hz {} bit {} ch  {f}", fmt.rate, fmt.bits, fmt.channels);
-            }
-            Err(e) => {
-                bad += 1;
-                println!("ERROR {f}: {e:#}");
+    let files = scan::expand(&paths).into_iter().filter_map(|f| {
+        match flac_streaminfo(&f).or_else(|| wavpack::stored_md5(&f).filter(|s| s.1 > 8)) {
+            Some((md5, bits)) if md5 != [0u8; 16] && bits % 8 == 0 => Some((f, md5)),
+            _ => {
+                skipped += 1;
+                None
             }
         }
-    }
+    });
+    pcm_md5s(files, |f, stored, result| match result {
+        Ok((got, fmt)) => {
+            let good = got == stored;
+            *if good { &mut ok } else { &mut bad } += 1;
+            println!("{}  {} Hz {} bit {} ch  {f}", if good { "OK  " } else { "FAIL" }, fmt.rate, fmt.bits, fmt.channels);
+        }
+        Err(e) => {
+            bad += 1;
+            println!("ERROR {f}: {e:#}");
+        }
+    });
     println!("\n{ok} bit-perfect, {bad} failed, {skipped} skipped (not FLAC or WavPack, no stored MD5, or odd bit depth)");
 }

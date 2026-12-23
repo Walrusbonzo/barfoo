@@ -58,7 +58,9 @@ a narrower set than FFmpeg can decode.
 - Tags are edited by `tags::edit_flac`: in place when the padding can take up the difference,
   else a copy that replaces the file. The time of change is kept. Metadata that can't be read
   with certainty is an error before anything is written.
-- `barfoo verify <files>` checks decoding against the files' MD5s. SIMD is chosen at run time on
+- `barfoo verify <files>` checks decoding against the files' MD5s. It has eight files open at once and
+  hashes them together with AVX2 or AVX-512VL ([src/flac/md5/many.rs](src/flac/md5/many.rs)), on one thread: about 1.5
+  times as fast as one by one for FLAC, 1.15 for WavPack. On ARM they are hashed one by one. SIMD is chosen at run time on
   x86-64. The arm64 Android build, run on the x86_64 emulator
   (which translates ARM code), decodes, seeks, encodes and edits tags bit for bit as Linux does
   (2026-12-22).
@@ -100,12 +102,18 @@ a narrower set than FFmpeg can decode.
 - Damaged blocks play as silence, so what follows keeps its time. `barfoo verify` takes `.wv` files
   with a stored MD5.
 - Zen 4, one thread, multiples of real time (2026-12-23), fast / normal / high / very high:
-  decoding 1695 / 1460 / 1157 / 1059 at 16-bit and 765 / 668 / 525 / 481 at 24-bit; encoding 1269 / 1100 / 978 / 881 and 503 / 461 / 413 / 376, extra mode 35 and 16.
+  decoding 1695 / 1460 / 1157 / 1059 at 16-bit and 765 / 668 / 525 / 481 at 24-bit; encoding 1269 / 1100 / 978 / 881 and 503 / 461 / 413 / 376, extra mode's
+  highest quality 49 and 21.
   Official `wavpack` with its assembly, 16-bit: decoding 1101 / 843 / 601 / 475, encoding
   664 / 553 / 437 / 339, extra 13.
 - On AVX2 the encoder's MD5 runs in the prediction loop (`Hashing` in x86.rs), 8 to 16% faster in the
   normal modes. MD5 is the straight line there and calls the frame: a jump from the frame to the next MD5
   steps is mispredicted nearly every time. In the loop that writes the numbers it gains nothing.
+- Extra mode's search: which preset is tried next depends on whether the last one won (about three
+  in ten do), so `Step::ahead` picks the likeliest and `Pass::train_abreast` trains up to eight at once.
+  Those not needed are dropped: the choice stays WavPack's. A delta of 0 trains on the whole block
+  and can't join them. Half the time left is `wave::fan`, a fifth the trials' `steps`. ARM's side is checked under
+  `qemu-aarch64-static` only (same files), not timed on a device.
 - An AVX-512 version of `fan` is 6% slower on Zen 4: don't add one. The decoder mostly waits for its own
   last results, so wider vectors don't help it.
 - On ARM the encoder's MD5 isn't woven into the prediction loop. Not run on a Zen 2 or Windows, and
@@ -152,6 +160,10 @@ One binary per architecture, no `target-cpu=native`: CPU-specific code is chosen
 - aarch64 Linux and Android: none of the x86 code paths apply. Both large cores and small in-order
   ones matter.
 
+No closures with vector instructions in them (`array::map`, `from_fn`) in a hot loop: whether the compiler
+puts them in place changes with unrelated code, and when it didn't, extra mode ran at a quarter of its speed and
+the eight-frame DST decoder at half. Use macros or plain loops.
+
 Any x86-only or ARM-only fast path needs a portable path beside it that stays correct and reasonably fast.
 
 ARM speeds, one thread, multiples of real time before and after the ARM work of 2026-12-23, on a
@@ -190,6 +202,15 @@ checked on a Cortex-X3, A715 and A510.
   [src/dst/x86.rs](src/dst/x86.rs), assembly for 64-bit ARM, [src/dst/arm.rs](src/dst/arm.rs), and portable
   Rust (`stretch`). `BARFOO_DST=plain` forces the portable one. They share one layout (`Work`,
   `ChanWork`) and must decode the same bits: change them together.
+- `DstFrames` decodes eight frames at once, a lane each, on x86-64 with AVX2 or AVX-512
+  ([src/dst/many.rs](src/dst/many.rs)): frames don't depend on each other. Playback, conversion and the DSF stream
+  use it, reading that far ahead; the first frame after a seek in the DSF stream is done alone. With fewer than
+  five frames, and everywhere else, it goes one by one through the versions above, and must give the same
+  bits and errors (`together_as_one_by_one`).
+  Zen 4, stereo / 5.1: 105 / 29 times real time against 50 / 20 for the assembly. AVX2 alone is 3 to 4% slower
+  than AVX-512. 5.1 is held back by memory: eight frames' `Rows` are about 190 KB.
+- Tried for that and slower: two frames interleaved in one thread's scalar assembly (1.28 times in
+  stereo, nothing in 5.1), prefetching `Rows`, and keeping half of `Rows` by symmetry.
 - The far part of a prediction comes from sums made four bits at a time out of precomputed `Rows`
   (portable and ARM). The x86 assembly multiplies instead (`AHEAD`): with `Rows`, 5.1 was slower.
 - `barfoo dstbench <sacd.iso> [frames] [stereo|multi]` times the decoder on frames held in

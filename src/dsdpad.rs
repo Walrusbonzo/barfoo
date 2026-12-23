@@ -234,9 +234,45 @@ fn dsf_header(channels: u32, samples: u64, data_len: u64) -> Vec<u8> {
 
 /// Where the frames come from.
 enum Frames {
-    Sacd { frames: crate::sacd::TrackFrames, dst: Option<crate::dst::DstDecoder> },
+    Sacd { frames: crate::sacd::TrackFrames, dst: Option<crate::dst::DstFrames> },
     /// DST-compressed DFF: (file offset, length) of every frame.
-    DffDst { file: File, index: Vec<(u64, u32)>, dst: crate::dst::DstDecoder },
+    DffDst { file: File, index: Vec<(u64, u32)>, dst: crate::dst::DstFrames },
+}
+
+/// A frame as the source has it.
+enum Stored {
+    Dsd(Vec<u8>),
+    Dst(Vec<u8>),
+    /// None, or not one that can be read.
+    Missing,
+}
+
+impl Frames {
+    fn read(&mut self, index: u64) -> Result<Stored> {
+        Ok(match self {
+            Frames::Sacd { frames, dst } => match frames.frame_at(index as u32)? {
+                Some(f) if dst.is_some() => Stored::Dst(f.data),
+                Some(f) => Stored::Dsd(f.data),
+                None => Stored::Missing,
+            },
+            Frames::DffDst { file, index: table, .. } => match table.get(index as usize) {
+                Some((off, len)) if *len as usize <= MAX_PACKED => {
+                    let mut packed = vec![0u8; *len as usize];
+                    file.seek(SeekFrom::Start(*off))?;
+                    file.read_exact(&mut packed)?;
+                    Stored::Dst(packed)
+                }
+                _ => Stored::Missing,
+            },
+        })
+    }
+
+    fn dst(&mut self) -> Option<&mut crate::dst::DstFrames> {
+        match self {
+            Frames::Sacd { dst, .. } => dst.as_mut(),
+            Frames::DffDst { dst, .. } => Some(dst),
+        }
+    }
 }
 
 /// Bytes per channel (on the area's timeline) a DSF of tracks `first`..=`last` covers: cut on
@@ -281,6 +317,8 @@ pub struct DsfStream {
     header: Vec<u8>,
     /// The most recently fetched source frame: DSD bytes interleaved by channel, MSB first.
     cached: Option<(u64, Vec<u8>)>,
+    /// Those after it that were unpacked along with it, the next first; None for a bad one.
+    ahead: std::collections::VecDeque<Option<Vec<u8>>>,
     /// For the decode-problem log: the track's name there, and the source frames that could
     /// not be read or unpacked (sent as silence).
     label: String,
@@ -323,13 +361,13 @@ impl DsfStream {
                 return Ok(None);
             }
             let ch = area.channels as usize;
-            let dst = area.dst.then(|| crate::dst::DstDecoder::new(ch, FRAME));
+            let dst = area.dst.then(|| crate::dst::DstFrames::new(ch, FRAME));
             let (from, to) = sacd_span(area, track, disc.locate(last).map(|l| l.1).unwrap_or(track));
             (Frames::Sacd { frames: crate::sacd::TrackFrames::new(path, area, track)?, dst }, ch, from, to.saturating_sub(from))
         } else if lower.ends_with(".dff") {
             let Some((file, index, ch)) = dff_dst_index(path)? else { return Ok(None) };
             let frames = index.len() as u64;
-            (Frames::DffDst { file, index, dst: crate::dst::DstDecoder::new(ch, FRAME) }, ch, 0, frames * FRAME as u64)
+            (Frames::DffDst { file, index, dst: crate::dst::DstFrames::new(ch, FRAME) }, ch, 0, frames * FRAME as u64)
         } else {
             return Ok(None);
         };
@@ -343,7 +381,7 @@ impl DsfStream {
         }
         let groups = total.div_ceil(BLOCK as u64);
         let header = dsf_header(out_ch as u32, total * 8, groups * (out_ch * BLOCK) as u64);
-        Ok(Some(DsfStream { src, in_ch, out_ch, first, total, header, cached: None, label: crate::errlog::source(path, subtrack), bad: Default::default() }))
+        Ok(Some(DsfStream { src, in_ch, out_ch, first, total, header, cached: None, ahead: Default::default(), label: crate::errlog::source(path, subtrack), bad: Default::default() }))
     }
 
     /// Channels in the source, and in the DSF (3 to 5 become 5.1, the missing ones silent).
@@ -361,42 +399,36 @@ impl DsfStream {
         if self.cached.as_ref().is_some_and(|c| c.0 == index) {
             return Ok(());
         }
-        let size = FRAME * self.in_ch;
-        let mut dsd = vec![SILENCE; size];
-        match &mut self.src {
-            Frames::Sacd { frames, dst } => match frames.frame_at(index as u32)? {
-                Some(f) => match dst {
-                    Some(d) => {
-                        if d.decode(&f.data, &mut dsd).is_err() {
-                            dsd.fill(SILENCE);
-                            self.bad.insert(index);
-                        }
-                    }
-                    None => {
-                        let n = f.data.len().min(size);
-                        dsd[..n].copy_from_slice(&f.data[..n]);
-                    }
-                },
-                None => {
-                    self.bad.insert(index);
-                }
-            },
-            Frames::DffDst { file, index: table, dst } => {
-                if let Some((off, len)) = table.get(index as usize) {
-                    if *len as usize > MAX_PACKED {
-                        self.bad.insert(index);
-                    } else {
-                        let mut packed = vec![0u8; *len as usize];
-                        file.seek(SeekFrom::Start(*off))?;
-                        file.read_exact(&mut packed)?;
-                        if dst.decode(&packed, &mut dsd).is_err() {
-                            dsd.fill(SILENCE);
-                            self.bad.insert(index);
-                        }
-                    }
-                }
-            }
+        let follows = self.cached.as_ref().is_some_and(|c| c.0 + 1 == index);
+        if !follows {
+            self.ahead.clear();
         }
+        if self.ahead.is_empty() {
+            // Several at once is faster, but only when they are all going to be wanted.
+            let last = (self.first + self.total).div_ceil(FRAME as u64);
+            let count = if follows { self.src.dst().map_or(1, |d| d.at_once() as u64) } else { 1 };
+            let mut stored = vec![self.src.read(index)?];
+            for next in index + 1..(index + count).min(last) {
+                let Ok(frame) = self.src.read(next) else { break };
+                stored.push(frame);
+            }
+            let packed: Vec<&[u8]> = stored.iter().filter_map(|s| if let Stored::Dst(data) = s { Some(&data[..]) } else { None }).collect();
+            let mut unpacked = self.src.dst().map(|d| d.decode(&packed)).unwrap_or_default().into_iter();
+            self.ahead.extend(stored.iter().map(|s| match s {
+                Stored::Dst(_) => unpacked.next().and_then(|u| u.ok()),
+                Stored::Dsd(data) => {
+                    let mut dsd = vec![SILENCE; FRAME * self.in_ch];
+                    let n = data.len().min(dsd.len());
+                    dsd[..n].copy_from_slice(&data[..n]);
+                    Some(dsd)
+                }
+                Stored::Missing => None,
+            }));
+        }
+        let dsd = self.ahead.pop_front().flatten().unwrap_or_else(|| {
+            self.bad.insert(index);
+            vec![SILENCE; FRAME * self.in_ch]
+        });
         self.cached = Some((index, dsd));
         Ok(())
     }
@@ -737,6 +769,49 @@ mod tests {
         let bad = std::mem::take(&mut s.bad);
         assert_eq!(bad.into_iter().collect::<Vec<_>>(), [0]);
         assert!(out[HEADER..] == stereo_dsf(|_| SILENCE)[..], "silence");
+    }
+
+    /// Frames are unpacked several at a time when they are read in order. What goes out is each
+    /// frame as it unpacks by itself, wherever the reading starts and stops.
+    #[test]
+    fn dst_dff_read_in_order_and_out_of_it() {
+        const COUNT: usize = 30;
+        let packed = crate::dst::tests::frames(2, COUNT);
+        let body = [chunk(b"FRTE", &[0; 6]), packed.iter().flat_map(|f| chunk(b"DSTF", f)).collect()].concat();
+        let f = Temp::new("order.dff", &dff(&[prop(2, b"DST "), chunk(b"DST ", &body)]));
+        let mut one = crate::dst::DstDecoder::new(2, FRAME);
+        let mut bad = Vec::new();
+        let dsd: Vec<u8> = packed.iter().enumerate().flat_map(|(nr, frame)| {
+            let mut dsd = vec![SILENCE; one.frame_bytes()];
+            if one.decode(frame, &mut dsd).is_err() {
+                dsd.fill(SILENCE);
+                bad.push(nr as u64);
+            }
+            dsd
+        }).collect();
+        assert_eq!(bad, [COUNT as u64 / 2]);
+        let mut want = Vec::new();
+        for block in dsd.chunks(2 * BLOCK) {
+            for c in 0..2 {
+                want.extend(block.iter().skip(c).step_by(2).map(|b| b.reverse_bits()));
+                want.extend(vec![SILENCE; BLOCK - block.len() / 2]);
+            }
+        }
+        let open = || DsfStream::open(&f.path(), 0).unwrap().expect("sent as DSD");
+        let mut s = open();
+        let mut out = Vec::new();
+        s.write_range(0, s.len(), &mut out).unwrap();
+        assert!(out[HEADER..] == want[..], "in order");
+        assert_eq!(std::mem::take(&mut s.bad).into_iter().collect::<Vec<_>>(), bad);
+        // One stream asked for pieces from all over.
+        let mut s = open();
+        for (start, len) in [(100_000, 50_000), (150_000, 60_000), (20_000, 90_000), (250_000, 40_000), (0, 200_000)] {
+            let (start, end) = (start as u64, (start + len).min(want.len()) as u64);
+            let mut out = Vec::new();
+            s.write_range(HEADER as u64 + start, HEADER as u64 + end, &mut out).unwrap();
+            assert!(out == want[start as usize..end as usize], "from {start}");
+        }
+        s.bad.clear();
     }
 
     #[test]

@@ -12,12 +12,15 @@
 //! time (`Rows`), while the CPU waits for the arithmetic decoder. There are three versions of
 //! the loop, chosen when the program runs: one in assembly (`x86`) for x86 CPUs with AVX2, one
 //! in assembly for 64-bit ARM (`arm`), and one in Rust that asks nothing of the CPU.
+//! Where several frames are wanted, `DstFrames` does eight at once on x86 CPUs (`many`).
 //! `dstbench` in main.rs times them.
 
 #[cfg(target_arch = "aarch64")]
 mod arm;
 #[cfg(target_arch = "aarch64")]
 use arm as asm;
+#[cfg(target_arch = "x86_64")]
+mod many;
 #[cfg(target_arch = "x86_64")]
 mod x86;
 #[cfg(target_arch = "x86_64")]
@@ -167,6 +170,16 @@ pub struct DstDecoder {
     padded: Vec<u8>,
     /// Filters used by the last frame decoded (0 after a plain-DSD frame).
     filters: usize,
+    /// And its probability tables.
+    ptables: usize,
+}
+
+/// The arithmetic decoder, as `Ac` has it, where a frame's bits start.
+struct Start {
+    a: u64,
+    v: u64,
+    valid: u32,
+    byte: usize,
 }
 
 impl DstDecoder {
@@ -195,6 +208,7 @@ impl DstDecoder {
             work: Box::new(Work::new()),
             padded: Vec::new(),
             filters: 0,
+            ptables: 0,
         }
     }
 
@@ -326,17 +340,28 @@ impl DstDecoder {
 
     /// `tier`: which copy of the bit loop to use. The CPU must be able to run it.
     fn decode_with(&mut self, data: &[u8], out: &mut [u8], tier: Tier) -> Result<()> {
+        if let Some(ac) = self.begin(data, out)? {
+            let padded = std::mem::take(&mut self.padded);
+            self.decode_bits(ac, &padded, out, tier);
+            self.padded = padded;
+        }
+        Ok(())
+    }
+
+    /// Reads a frame's header, up to where the arithmetic code gives the first bit. None if the
+    /// frame was plain DSD, which is then in `out`. Leaves the frame in `padded`.
+    fn begin(&mut self, data: &[u8], out: &mut [u8]) -> Result<Option<Start>> {
         let mut padded = std::mem::take(&mut self.padded);
         padded.clear();
         padded.extend_from_slice(data);
         padded.extend_from_slice(&[0; PADDING]);
-        let result = self.decode_padded(&padded, out, tier);
+        let result = self.read_header(&padded, out);
         self.padded = padded;
         result
     }
 
     /// `padded`: the frame and `PADDING` zeros.
-    fn decode_padded(&mut self, padded: &[u8], out: &mut [u8], tier: Tier) -> Result<()> {
+    fn read_header(&mut self, padded: &[u8], out: &mut [u8]) -> Result<Option<Start>> {
         let data = &padded[..padded.len() - PADDING];
         let total = self.frame_bytes();
         if out.len() < total {
@@ -353,7 +378,7 @@ impl DstDecoder {
                 bail!("DST: short plain-DSD frame");
             }
             out[..total].copy_from_slice(&data[1..1 + total]);
-            return Ok(());
+            return Ok(None);
         }
         let ch_count = self.channels;
         let max_tables = 2 * ch_count;
@@ -392,6 +417,7 @@ impl DstDecoder {
         self.pseg = pseg;
         let (filters, ptables) = parsed?;
         self.filters = filters;
+        self.ptables = ptables;
         for ch in 0..ch_count {
             self.half_prob[ch] = b.bit() == 1;
         }
@@ -470,6 +496,23 @@ impl DstDecoder {
         ac.v <<= (base + 1) & 7;
         ac.valid -= ((base + 1) & 7) as u32;
 
+        const REVERSE7: [u8; 128] = [
+            1, 65, 33, 97, 17, 81, 49, 113, 9, 73, 41, 105, 25, 89, 57, 121, 5, 69, 37, 101, 21, 85, 53, 117, 13, 77, 45, 109,
+            29, 93, 61, 125, 3, 67, 35, 99, 19, 83, 51, 115, 11, 75, 43, 107, 27, 91, 59, 123, 7, 71, 39, 103, 23, 87, 55, 119,
+            15, 79, 47, 111, 31, 95, 63, 127, 2, 66, 34, 98, 18, 82, 50, 114, 10, 74, 42, 106, 26, 90, 58, 122, 6, 70, 38, 102,
+            22, 86, 54, 118, 14, 78, 46, 110, 30, 94, 62, 126, 4, 68, 36, 100, 20, 84, 52, 116, 12, 76, 44, 108, 28, 92, 60,
+            124, 8, 72, 40, 104, 24, 88, 56, 120, 16, 80, 48, 112, 32, 96, 64, 128,
+        ];
+        ac.bit((REVERSE7[((self.coef[0][0] as i32 + (1 << SIZE_PREDCOEF)) & 127) as usize] as u64) << AC_TOP);
+        Ok(Some(Start { a: ac.a, v: ac.v, valid: ac.valid, byte: ac.byte }))
+    }
+
+    /// The rest of the frame that `begin` left in `padded`.
+    fn decode_bits(&mut self, start: Start, padded: &[u8], out: &mut [u8], tier: Tier) {
+        let ch_count = self.channels;
+        let total = self.frame_bytes();
+        let mut ac = Ac { a: start.a, v: start.v, valid: start.valid, data: padded, byte: start.byte };
+        let filters = self.filters;
         // What the bit loop reads for each filter. The newest sixteen bits go through two
         // lookup tables, eight coefficients each, indexed by those bits as a byte; each entry
         // comes from one already filled in. The older bits are multiplied out, so the rest
@@ -492,21 +535,12 @@ impl DstDecoder {
         // And for each probability table: the probabilities placed where the decoder's
         // arithmetic wants them. Entries past the table's length repeat its last one, which is
         // what an index capped at the length would read.
-        for p in 0..ptables {
+        for p in 0..self.ptables {
             let last = self.ptable_len[p] - 1;
             for (i, v) in self.p_code[p].iter_mut().enumerate() {
                 *v = (self.p_one[p][i.min(last)] as u64) << AC_TOP;
             }
         }
-
-        const REVERSE7: [u8; 128] = [
-            1, 65, 33, 97, 17, 81, 49, 113, 9, 73, 41, 105, 25, 89, 57, 121, 5, 69, 37, 101, 21, 85, 53, 117, 13, 77, 45, 109,
-            29, 93, 61, 125, 3, 67, 35, 99, 19, 83, 51, 115, 11, 75, 43, 107, 27, 91, 59, 123, 7, 71, 39, 103, 23, 87, 55, 119,
-            15, 79, 47, 111, 31, 95, 63, 127, 2, 66, 34, 98, 18, 82, 50, 114, 10, 74, 42, 106, 26, 90, 58, 122, 6, 70, 38, 102,
-            22, 86, 54, 118, 14, 78, 46, 110, 30, 94, 62, 126, 4, 68, 36, 100, 20, 84, 52, 116, 12, 76, 44, 108, 28, 92, 60,
-            124, 8, 72, 40, 104, 24, 88, 56, 120, 16, 80, 48, 112, 32, 96, 64, 128,
-        ];
-        ac.bit((REVERSE7[((self.coef[0][0] as i32 + (1 << SIZE_PREDCOEF)) & 127) as usize] as u64) << AC_TOP);
 
         // Every channel's history starts as the idle pattern: 0, 1, 0, 1... back from the
         // newest bit.
@@ -583,7 +617,79 @@ impl DstDecoder {
             }
             go!(1 2 3 4 5 6);
         }
-        Ok(())
+    }
+}
+
+/// Decodes frames several at a time, which on some CPUs is much faster than one by one.
+pub struct DstFrames {
+    decoders: Vec<DstDecoder>,
+    #[cfg(target_arch = "x86_64")]
+    many: Option<many::Many>,
+}
+
+impl DstFrames {
+    pub fn new(channels: usize, frame_len: usize) -> Self {
+        #[cfg(target_arch = "x86_64")]
+        let many = if Tier::best() == Tier::Plain { None } else { many::Many::new() };
+        #[cfg(target_arch = "x86_64")]
+        let count = if many.is_some() { many::LANES } else { 1 };
+        #[cfg(not(target_arch = "x86_64"))]
+        let count = 1;
+        DstFrames {
+            decoders: (0..count).map(|_| DstDecoder::new(channels, frame_len)).collect(),
+            #[cfg(target_arch = "x86_64")]
+            many,
+        }
+    }
+
+    /// How many frames to give `decode` for the best speed.
+    pub fn at_once(&self) -> usize {
+        self.decoders.len()
+    }
+
+    pub fn frame_bytes(&self) -> usize {
+        self.decoders[0].frame_bytes()
+    }
+
+    /// Decodes every one of `frames` as `DstDecoder::decode` would.
+    pub fn decode(&mut self, frames: &[impl AsRef<[u8]>]) -> Vec<Result<Vec<u8>>> {
+        let mut out: Vec<_> = frames.iter().map(|_| Ok(vec![0; self.frame_bytes()])).collect();
+        for (frames, out) in frames.chunks(self.decoders.len()).zip(out.chunks_mut(self.decoders.len())) {
+            self.decode_some(frames, out);
+        }
+        out
+    }
+
+    /// `decode` for no more than there are decoders.
+    fn decode_some(&mut self, frames: &[impl AsRef<[u8]>], out: &mut [Result<Vec<u8>>]) {
+        #[cfg(target_arch = "x86_64")]
+        if let Some(many) = self.many.as_mut().filter(|_| frames.len() >= many::WORTH) {
+            let mut starts = Vec::with_capacity(frames.len());
+            for ((dst, frame), out) in self.decoders.iter_mut().zip(frames).zip(out.iter_mut()) {
+                let start = out.as_mut().map_or(Ok(None), |bytes| dst.begin(frame.as_ref(), bytes));
+                starts.push(start.unwrap_or_else(|e| {
+                    *out = Err(e);
+                    None
+                }));
+            }
+            let mut ready: Vec<many::Frame> = Vec::with_capacity(frames.len());
+            for ((dst, start), out) in self.decoders.iter().zip(starts).zip(out) {
+                if let (Some(start), Ok(bytes)) = (start, out) {
+                    ready.push((dst, start, bytes));
+                }
+            }
+            if !ready.is_empty() {
+                many.decode(&mut ready);
+            }
+            return;
+        }
+        for (frame, out) in frames.iter().zip(out) {
+            if let Ok(bytes) = out {
+                if let Err(e) = self.decoders[0].decode(frame.as_ref(), bytes) {
+                    *out = Err(e);
+                }
+            }
+        }
     }
 }
 
@@ -998,7 +1104,7 @@ fn stretch<'a, const N: usize, const ASM: bool>(ac: Ac<'a>, work: &mut Work, row
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// Pseudo-random numbers, the same on every run.
@@ -1175,6 +1281,14 @@ mod tests {
         sums
     }
 
+    /// Well-formed frames for DSD64, one of them damaged.
+    pub(crate) fn frames(channels: usize, count: usize) -> Vec<Vec<u8>> {
+        let mut random = Random(0xbb67_ae85_84ca_a73b);
+        let mut frames: Vec<_> = (0..count).map(|_| random_segmented_frame(channels, 4704, &mut random)).collect();
+        frames[count / 2].truncate(3);
+        frames
+    }
+
     /// Every way of running the bit loop that this CPU has gives the same bits, and they
     /// match the fixed checksums in `GOLDEN`.
     #[test]
@@ -1191,6 +1305,54 @@ mod tests {
         let mut random = Random(0xd1b5_4a32_d192_ed03);
         let sums = decode_all(1200, |channels| random_segmented_frame(channels, 1200, &mut random));
         assert_eq!(sums, GOLDEN_SEGMENTED, "{sums:#018x?}");
+    }
+
+    /// Frames decoded several at a time come out as they do one by one, whatever they are: in
+    /// segments or not, cut short, too long, plain DSD or nonsense.
+    #[test]
+    fn together_as_one_by_one() {
+        let mut random = Random(0x6a09_e667_f3bc_c909);
+        for channels in 1..=MAX_CHANNELS {
+            let frame_len = 1200;
+            let mut one = DstDecoder::new(channels, frame_len);
+            let mut together = [DstFrames::new(channels, frame_len), DstFrames::new(channels, frame_len)];
+            #[cfg(target_arch = "x86_64")]
+            if let Some(many) = &mut together[1].many {
+                many.wide = false;
+            }
+            let mut refused = 0;
+            for round in 0..80 {
+                let count = 1 + random.below(12);
+                let together = &mut together[round % 2];
+                let frames: Vec<Vec<u8>> = (0..count).map(|_| {
+                    let mut frame = match random.below(3) {
+                        0 => random_frame(channels, &mut random),
+                        _ => random_segmented_frame(channels, frame_len as u32, &mut random),
+                    };
+                    match random.below(12) {
+                        0 => frame.truncate(random.below(frame.len() as u64 + 1) as usize),
+                        1 => frame.extend(std::iter::repeat_n(0xff, 3000)),
+                        2 => frame = (0..random.below(300)).map(|_| random.next() as u8 | 0x80).collect(),
+                        3 => frame = std::iter::once(0).chain((0..frame_len * channels).map(|_| random.next() as u8)).collect(),
+                        4 => {}
+                        _ => frame.extend((0..frame_len * channels).map(|_| random.next() as u8)),
+                    }
+                    frame
+                }).collect();
+                for (nr, (frame, got)) in frames.iter().zip(together.decode(&frames)).enumerate() {
+                    let mut want = vec![0; one.frame_bytes()];
+                    match (one.decode_with(frame, &mut want, Tier::Plain), got) {
+                        (Ok(()), Ok(got)) => assert!(want == got, "frame {nr} of {count} differs, {channels} channels"),
+                        (Err(want), Err(got)) => {
+                            assert_eq!(want.to_string(), got.to_string());
+                            refused += 1;
+                        }
+                        (want, got) => panic!("{want:?}, but together {:?}", got.map(|_| ())),
+                    }
+                }
+            }
+            assert!(refused > 0);
+        }
     }
 
     /// What `tiers_agree` decodes its frames to, for one to six channels. These must not

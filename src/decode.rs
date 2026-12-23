@@ -157,7 +157,7 @@ enum Source {
     File { ictx: ff::format::context::Input, stream: usize, tb: f64, start: f64, bd: Option<Box<crate::bluray::Seeker>> },
     /// `own_dst`: unpack DST with barfoo's decoder and hand FFmpeg plain DSD. This is the
     /// default; setting BARFOO_FFMPEG_DST lets FFmpeg decode DST itself, for comparison.
-    Sacd { reader: FrameReader, held: Option<Frame>, track: sacd::SacdTrack, first_lsn: u32, own_dst: Option<crate::dst::DstDecoder> },
+    Sacd { reader: FrameReader, held: Option<Frame>, track: sacd::SacdTrack, first_lsn: u32, own_dst: Option<OwnDst> },
     Dvda { reader: dvda::Reader, first_pts: u32, duration: f64 },
     /// FLAC, decoded by barfoo itself: FFmpeg is never asked to.
     Flac(Flac),
@@ -165,6 +165,32 @@ enum Source {
     /// A DTS stream stored as 16-bit PCM (DTS-CD rips): `inner` yields the PCM, whose bytes
     /// are cut into DTS frames of `spacing` bytes.
     DtsPcm { inner: Box<Decoder>, buf: Vec<u8>, spacing: usize },
+}
+
+/// barfoo's DST decoder, which does several frames at a time, and those not yet used.
+struct OwnDst {
+    frames: crate::dst::DstFrames,
+    ahead: std::collections::VecDeque<Result<Vec<u8>>>,
+}
+
+impl OwnDst {
+    /// The next frame as plain DSD, or why it won't unpack. `read` gives the packed ones.
+    fn next(&mut self, mut read: impl FnMut() -> Result<Option<Frame>>) -> Result<Option<Result<Vec<u8>>>> {
+        if self.ahead.is_empty() {
+            let mut packed = Vec::with_capacity(self.frames.at_once());
+            while packed.len() < self.frames.at_once() {
+                match read() {
+                    Ok(Some(f)) => packed.push(f.data),
+                    Ok(None) => break,
+                    Err(e) if packed.is_empty() => return Err(e),
+                    // What was read before comes first.
+                    Err(_) => break,
+                }
+            }
+            self.ahead.extend(self.frames.decode(&packed));
+        }
+        Ok(self.ahead.pop_front())
+    }
 }
 
 /// Offset of a DTS core sync word (14-bit or 16-bit, as little-endian PCM bytes).
@@ -454,8 +480,10 @@ impl Decoder {
         let (src, dec, codec) = if let Some(mut image) = sacd {
             let disc = image.disc()?;
             let (area, track) = disc.locate(subtrack)?;
-            let own_dst = (area.dst && std::env::var("BARFOO_FFMPEG_DST").is_err())
-                .then(|| crate::dst::DstDecoder::new(area.channels as usize, (area.dsd_rate / 8 / 75) as usize));
+            let own_dst = (area.dst && std::env::var("BARFOO_FFMPEG_DST").is_err()).then(|| OwnDst {
+                frames: crate::dst::DstFrames::new(area.channels as usize, (area.dsd_rate / 8 / 75) as usize),
+                ahead: Default::default(),
+            });
             let id = if area.dst && own_dst.is_none() { ff::codec::Id::DST } else { ff::codec::Id::DSD_MSBF };
             let dec = raw_decoder(id, area.dsd_rate / 8, area.channels)?;
             let reader = FrameReader::new(path, area, track.start_lsn)?;
@@ -666,7 +694,10 @@ impl Decoder {
 
     /// Position the SACD reader `offset` frames (1/75 s) into the track, with pre-roll.
     fn sacd_seek(&mut self, offset: u32) -> Result<()> {
-        let Source::Sacd { reader, held, track, first_lsn, .. } = &mut self.src else { return Ok(()) };
+        let Source::Sacd { reader, held, track, first_lsn, own_dst } = &mut self.src else { return Ok(()) };
+        if let Some(dst) = own_dst {
+            dst.ahead.clear();
+        }
         let offset = offset.min(track.frames);
         let target = track.start + offset;
         let want = target.saturating_sub(SACD_PREROLL);
@@ -798,25 +829,26 @@ impl Decoder {
                     }
                 },
                 Source::Sacd { reader, held, own_dst, .. } => {
-                    let next = match held.take() {
-                        Some(f) => Some(f),
-                        None => reader.next()?,
+                    let mut next = || match held.take() {
+                        Some(f) => Ok(Some(f)),
+                        None => reader.next(),
                     };
-                    match next {
-                        Some(f) => match own_dst {
-                            Some(dst) => {
-                                let mut dsd = vec![0x69u8; dst.frame_bytes()];
-                                if dst.decode(&f.data, &mut dsd).is_err() {
-                                    // Silence for a DST frame that won't unpack, counted.
-                                    self.diag.damaged(self.pos);
-                                    dsd.fill(0x69);
-                                }
-                                let _ = dec.send_packet(&ff::Packet::copy(&dsd));
+                    let packet = match own_dst {
+                        Some(dst) => match dst.next(next)? {
+                            Some(Ok(dsd)) => Some(dsd),
+                            Some(Err(_)) => {
+                                // Silence for a DST frame that won't unpack, counted.
+                                self.diag.damaged(self.pos);
+                                Some(vec![0x69; dst.frames.frame_bytes()])
                             }
-                            None => {
-                                let _ = dec.send_packet(&ff::Packet::copy(&f.data));
-                            }
+                            None => None,
                         },
+                        None => next()?.map(|f| f.data),
+                    };
+                    match packet {
+                        Some(data) => {
+                            let _ = dec.send_packet(&ff::Packet::copy(&data));
+                        }
                         None => {
                             let _ = dec.send_eof();
                             self.eof_sent = true;

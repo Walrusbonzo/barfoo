@@ -15,6 +15,9 @@
 //! autocorrelation, can take the hashing of a frame as a [`Deferred`] and do it a few steps
 //! at a time between its own: the processor then runs both chains at once.
 
+#[cfg(target_arch = "x86_64")]
+mod many;
+
 static K: [u32; 64] = [
     0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
     0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
@@ -107,6 +110,37 @@ impl Md5 {
         }
         out
     }
+}
+
+/// How many hashes [`update_all`] is best called with.
+pub const ABREAST: usize = 8;
+
+/// Hashes the same number of bytes, whole 64-byte blocks, from the front of each input: as many as
+/// the shortest has. Returns how many. With several inputs, of up to [`ABREAST`], this is much
+/// faster than one after the other on processors with AVX2.
+///
+/// The hashes must have had nothing but whole blocks so far.
+pub fn update_all(hashes: &mut [(&mut Md5, &[u8])]) -> usize {
+    let count = hashes.iter().map(|h| h.1.len() / 64).min().unwrap_or(0);
+    assert!(hashes.iter().all(|h| h.0.pending_len == 0));
+    #[cfg(target_arch = "x86_64")]
+    if hashes.len() > 1 && many::available() {
+        for some in hashes.chunks_mut(many::LANES) {
+            // A lane without a hash of its own does the first one's again.
+            let at = |lane: usize| if lane < some.len() { lane } else { 0 };
+            let mut states = std::array::from_fn(|lane| some[at(lane)].0.state);
+            many::transform(&mut states, &std::array::from_fn(|lane| some[at(lane)].1.as_chunks::<64>().0), count);
+            for ((md5, _), state) in some.iter_mut().zip(states) {
+                md5.state = state;
+                md5.length = md5.length.wrapping_add(64 * count as u64);
+            }
+        }
+        return 64 * count;
+    }
+    for (md5, data) in hashes {
+        md5.update(&data[..64 * count]);
+    }
+    64 * count
 }
 
 /// Bytes that an [`Md5`] has been given but has not hashed yet ([`Md5::defer`]).
@@ -537,6 +571,24 @@ mod tests {
             h.update(&data[..cut]);
             h.update(&data[cut..]);
             assert_eq!(hex(h.finalize()), whole, "cut at {cut}");
+        }
+    }
+
+    #[test]
+    fn several_at_once_give_the_same_hashes() {
+        let data: Vec<u8> = (0..5000u32).map(|i| (i * i >> 3) as u8).collect();
+        for count in 1..=11 {
+            let mut hashes = vec![Md5::new(); count];
+            let mut at = 0;
+            for len in [64, 0, 130, 1000] {
+                let mut work: Vec<_> = hashes.iter_mut().enumerate().map(|(i, h)| (h, &data[at + i * 100..][..len + i])).collect();
+                at += update_all(&mut work);
+            }
+            assert_eq!(at, 64 + 128 + 960);
+            for (i, mut h) in hashes.into_iter().enumerate() {
+                h.update(b"the end");
+                assert_eq!(hex(h.finalize()), md5(&[&data[i * 100..][..at], b"the end"].concat()), "{i} of {count}");
+            }
         }
     }
 

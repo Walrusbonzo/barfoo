@@ -158,19 +158,136 @@ impl Pass {
             }
         }
         let mut fan = Fan::default();
-        let mut data = Vec::with_capacity(frames.len());
+        let mut data = if COST { vec![[0; 2]; frames.len()] } else { Vec::new() };
         for (i, p) in passes.iter_mut().enumerate() {
-            frames.clone_into(&mut data);
+            if COST {
+                p.clone().apart::<false>(frames, &mut data, n);
+            }
+            let sums = p.apart::<true>(frames, &mut [], n);
             if SUM {
-                fan.sums[i] = p.sums(&mut data, n);
-            } else {
-                p.process::<true>(&mut data, n, 0);
+                fan.sums[i] = sums;
             }
             if COST {
                 fan.costs[i] = super::search::cost(&data, n, limit);
             }
         }
         fan
+    }
+
+    /// `process::<true>` from `data` to `out`, or with `SUM` only the sums of the weights after
+    /// every frame, and `out` may be empty. What a predictor looks back at is still there in
+    /// `data`, so nothing is kept but the weights.
+    pub fn apart<const SUM: bool>(&mut self, data: &[[i32; 2]], out: &mut [[i32; 2]], n: usize) -> [i64; 2] {
+        let begun = data.len().min(8);
+        let mut head = [[0; 2]; 8];
+        head[..begun].copy_from_slice(&data[..begun]);
+        let mut sums = [0; 2];
+        if SUM {
+            sums = self.sums(&mut head[..begun], n);
+        } else {
+            self.process::<true>(&mut head[..begun], n, 0);
+            out[..begun].copy_from_slice(&head[..begun]);
+        }
+        if data.len() <= 8 {
+            return sums;
+        }
+        let still = !SUM && self.delta == 0 && self.w.iter().all(|w| w.unsigned_abs() < 1 << 20);
+        macro_rules! each {
+            ($($term:pat => $as:literal)*) => {
+                match (self.term, n) {
+                    $(($term, 1) if still => self.still::<1, $as>(data, out),
+                      ($term, _) if still => self.still::<2, $as>(data, out),
+                      ($term, 1) => self.rest::<SUM, 1, $as>(data, out, &mut sums),
+                      ($term, _) => self.rest::<SUM, 2, $as>(data, out, &mut sums),)*
+                    _ => unreachable!("validated predictor term"),
+                }
+            };
+        }
+        each!(17 => 17 18 => 18 -1 => -1 -2 => -2 -3 => -3 1..=8 => 1);
+        for c in 0..n {
+            for back in 1..=super::wave::reach(self.term) {
+                self.set_sample(c, data.len(), back, data[data.len() - back][c]);
+            }
+        }
+        sums
+    }
+    /// What `TERM` makes of the frame `x`, `a` and `b` being the two before it, and `far` the one
+    /// that a delay goes back to.
+    #[inline(always)]
+    fn predicted<const TERM: i32>(x: [i32; 2], a: [i32; 2], b: [i32; 2], far: [i32; 2], c: usize) -> i32 {
+        match TERM {
+            17 => a[c].wrapping_mul(2).wrapping_sub(b[c]),
+            18 => a[c].wrapping_mul(3).wrapping_sub(b[c]) >> 1,
+            -1 if c == 1 => x[0],
+            -2 if c == 0 => x[1],
+            -3..=-1 => a[1 - c],
+            _ => far[c],
+        }
+    }
+    /// The frames from the ninth on, with the one before each, the one before that, and the one
+    /// that a delay goes back to.
+    #[inline(always)]
+    fn from_ninth<'a>(&self, data: &'a [[i32; 2]]) -> impl Iterator<Item = [&'a [i32; 2]; 4]> {
+        let from = |back: usize| data[8 - back..data.len() - back].iter();
+        let far = if (1..=8).contains(&self.term) { self.term as usize } else { 1 };
+        from(0).zip(from(1)).zip(from(2)).zip(from(far)).map(|(((x, a), b), far)| [x, a, b, far])
+    }
+    #[inline(never)]
+    fn rest<const SUM: bool, const N: usize, const TERM: i32>(&mut self, data: &[[i32; 2]], out: &mut [[i32; 2]], sums: &mut [i64; 2]) {
+        let (mut w, delta, mut sum) = (self.w, self.delta, *sums);
+        let mut step = |[x, a, b, far]: [&[i32; 2]; 4]| {
+            let mut y = *x;
+            for c in 0..N {
+                let pred = Self::predicted::<TERM>(*x, *a, *b, *far, c);
+                y[c] = x[c].wrapping_sub(apply(w[c], pred));
+                let sign = (y[c] ^ pred) >> 31;
+                w[c] += if (y[c] != 0) & (pred != 0) { (delta ^ sign) - sign } else { 0 };
+                if TERM < 0 {
+                    w[c] = w[c].clamp(-1024, 1024);
+                }
+                if SUM {
+                    sum[c] += w[c] as i64;
+                }
+            }
+            y
+        };
+        if SUM {
+            for at in self.from_ninth(data) {
+                step(at);
+            }
+        } else {
+            for (at, y) in self.from_ninth(data).zip(&mut out[8..]) {
+                *y = step(at);
+            }
+        }
+        (self.w, *sums) = (w, sum);
+    }
+    /// `rest` with weights that don't move, so that no frame waits for another.
+    fn still<const N: usize, const TERM: i32>(&self, data: &[[i32; 2]], out: &mut [[i32; 2]]) {
+        #[cfg(target_arch = "x86_64")]
+        if super::x86::avx2() {
+            #[target_feature(enable = "avx2")]
+            unsafe fn wide<const N: usize, const TERM: i32>(p: &Pass, data: &[[i32; 2]], out: &mut [[i32; 2]]) {
+                p.still_any::<N, TERM>(data, out)
+            }
+            // SAFETY: the processor has AVX2.
+            return unsafe { wide::<N, TERM>(self, data, out) };
+        }
+        self.still_any::<N, TERM>(data, out)
+    }
+    #[inline(always)]
+    fn still_any<const N: usize, const TERM: i32>(&self, data: &[[i32; 2]], out: &mut [[i32; 2]]) {
+        let w = self.w;
+        for ([x, a, b, far], out) in self.from_ninth(data).zip(&mut out[8..]) {
+            let mut y = *x;
+            for c in 0..N {
+                let pred = Self::predicted::<TERM>(*x, *a, *b, *far, c);
+                // `apply` in 32 bits, which holds for weights under 2^20.
+                let low = (pred & 1023).wrapping_mul(w[c]).wrapping_add(512) >> 10;
+                y[c] = x[c].wrapping_sub((pred >> 10).wrapping_mul(w[c]).wrapping_add(low));
+            }
+            *out = y;
+        }
     }
 
     /// `process`, giving the sums of the weights after every frame.
@@ -328,9 +445,9 @@ impl Pass {
         }
         Self::fan::<true, false>(&mut passes, data, n, limit).costs
     }
-    pub fn forward(&mut self, data: &mut [[i32; 2]], n: usize) {
+    pub fn forward(&mut self, data: &[[i32; 2]], out: &mut [[i32; 2]], n: usize) {
         self.round();
-        self.process::<true>(data, n, 0);
+        self.apart::<false>(data, out, n);
         self.rotate(data.len());
     }
     /// `forward` for all of them, one after another.
@@ -353,16 +470,7 @@ impl Pass {
         first: bool,
         search: bool,
     ) -> Vec<Self> {
-        let start = |&term: &i32| Self {
-            term,
-            delta: if search {
-                (delta + 1).clamp(3, 7)
-            } else {
-                delta
-            },
-            ..Self::default()
-        };
-        let mut passes: Vec<_> = terms.iter().map(start).collect();
+        let mut passes: Vec<_> = terms.iter().map(|&term| Self::untrained(term, delta, search)).collect();
         let prefix: Vec<_> = data[..data.len().min(TRAINING)].iter().rev().copied().collect();
         for _ in 0..TRAINING.div_ceil(prefix.len()) {
             for p in &mut passes {
@@ -396,6 +504,94 @@ impl Pass {
             }
         }
         passes
+    }
+    fn untrained(term: i32, delta: i32, search: bool) -> Self {
+        let delta = if search { (delta + 1).clamp(3, 7) } else { delta };
+        Self { term, delta, ..Self::default() }
+    }
+    /// Whether `train_abreast` can be used for blocks of `frames`.
+    pub fn abreast(frames: usize) -> bool {
+        #[cfg(target_arch = "x86_64")]
+        return frames >= TRAINING && super::x86::avx2();
+        #[cfg(target_arch = "aarch64")]
+        return frames >= TRAINING && super::arm::available();
+        #[allow(unreachable_code)]
+        {
+            let _ = frames;
+            false
+        }
+    }
+    /// Chains of predictors, each with its delta (not 0) and the first `TRAINING` frames it is
+    /// for, trained side by side: what `train` and `forward` give for one predictor after
+    /// another. None if the numbers are too large for the vectors.
+    pub fn train_abreast(chains: &[(&[i8], i32, Vec<[i32; 2]>)], n: usize, search: bool) -> Option<Vec<Vec<Self>>> {
+        let depth = chains.iter().map(|c| c.0.len()).max().unwrap_or(0);
+        // Each depth's results go eight rows above what they come from.
+        let mut rows = vec![[[0i32; 2]; super::wave::ABREAST]; 8 * depth + TRAINING + 16];
+        let mut base = 8 * depth + 8;
+        for (lane, chain) in chains.iter().enumerate() {
+            for (row, frame) in rows[base..].iter_mut().zip(&chain.2[..TRAINING]) {
+                row[lane] = *frame;
+            }
+        }
+        let mut trained: Vec<Vec<Self>> = chains.iter().map(|c| Vec::with_capacity(c.0.len())).collect();
+        for i in 0..depth {
+            // A chain that is done goes on with anything.
+            let term = |terms: &[i8]| terms.get(i).map_or(1, |&t| if n == 1 && t < 0 { 1 } else { t as i32 });
+            let mut passes: Vec<_> = chains.iter().map(|c| Self::untrained(term(c.0), c.1, search)).collect();
+            if !Self::run_abreast::<true>(&mut passes, &mut rows, base + TRAINING - 1, n) {
+                return None;
+            }
+            for (lane, p) in passes.iter_mut().enumerate() {
+                let reach = super::wave::reach(p.term);
+                for (c, back) in (0..n).flat_map(|c| (1..=reach).map(move |back| (c, back))) {
+                    p.set_sample(c, TRAINING, back, rows[base + back - 1][lane][c]);
+                }
+                p.rotate(TRAINING);
+                p.trained(chains[lane].1, i == 0);
+            }
+            for (chain, p) in trained.iter_mut().zip(&passes) {
+                chain.push(p.clone());
+            }
+            if i + 1 == depth {
+                break;
+            }
+            for (lane, p) in passes.iter_mut().enumerate() {
+                p.round();
+                let reach = super::wave::reach(p.term);
+                for (c, back) in (0..n).flat_map(|c| (1..=reach).map(move |back| (c, back))) {
+                    rows[base - back][lane][c] = p.sample(c, 0, back);
+                }
+            }
+            if !Self::run_abreast::<false>(&mut passes, &mut rows, base, n) {
+                return None;
+            }
+            base -= 8;
+            rows[base + TRAINING..][..8].fill(Default::default());
+        }
+        for (chain, passes) in chains.iter().zip(&mut trained) {
+            passes.truncate(chain.0.len());
+        }
+        Some(trained)
+    }
+    fn run_abreast<const BACK: bool>(passes: &mut [Self], rows: &mut [super::wave::Abreast], first: usize, n: usize) -> bool {
+        // SAFETY: `abreast` says the processor has what it takes. Weights begin at no more than
+        // 1024 and move by up to 7 a frame, and the rows are there.
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            super::x86::train::<BACK>(passes, rows, first, TRAINING, n);
+            true
+        }
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: as above.
+        unsafe {
+            super::arm::train::<BACK>(passes, rows, first, TRAINING, n)
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        {
+            let _ = (passes, rows, first, n);
+            false
+        }
     }
     /// Turns the history of a predictor trained in reverse round.
     fn trained(&mut self, delta: i32, first: bool) {
@@ -545,6 +741,56 @@ mod tests {
                 Pass::chain::<false>(&mut passes, &mut b, n, None);
                 assert!(a == b && a == frames, "decoding, round {round}");
                 same(&one, &passes);
+            }
+        }
+    }
+
+    #[test]
+    fn trained_abreast_as_one_by_one() {
+        use super::TRAINING;
+        if !Pass::abreast(TRAINING) {
+            return;
+        }
+        let mut x = 11u32;
+        let mut next = move || {
+            x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+            (x >> 1) as i32
+        };
+        for round in 0..48 {
+            let n = 1 + round % 2;
+            let count = 1 + round % 8;
+            let work: Vec<(Vec<i8>, i32, Vec<[i32; 2]>)> = (0..count).map(|_| {
+                let all = [-3, -2, -1, 1, 2, 3, 4, 5, 6, 7, 8, 17, 18];
+                let terms = (0..1 + next() % 16).map(|_| all[next() as usize % all.len()]).collect();
+                let size = 4 + round as u32 % 25;
+                let mut at = [0i32; 2];
+                let frames = (0..TRAINING).map(|_| {
+                    for v in &mut at[..n] {
+                        *v = (*v / 2).wrapping_add((next() >> (31 - size)) - (1 << size >> 1));
+                    }
+                    at
+                }).collect();
+                (terms, 1 + next() % 7, frames)
+            }).collect();
+            let chains: Vec<_> = work.iter().map(|w| (&w.0[..], w.1, w.2.clone())).collect();
+            for search in [false, true] {
+                // Too large for ARM's vectors, perhaps.
+                let Some(trained) = Pass::train_abreast(&chains, n, search) else { continue };
+                assert_eq!(trained.len(), count);
+                for (chain, passes) in chains.iter().zip(&trained) {
+                    let (mut data, mut out) = (chain.2.clone(), chain.2.clone());
+                    assert_eq!(chain.0.len(), passes.len());
+                    for (i, (&t, p)) in chain.0.iter().zip(passes).enumerate() {
+                        let term = if n == 1 && t < 0 { 1 } else { t as i32 };
+                        let one = Pass::train(&data, n, &[term], chain.1, i == 0, search).remove(0);
+                        // The weights, and the samples that can be asked for.
+                        let same = (one.term, one.delta, one.w) == (p.term, p.delta, p.w)
+                            && (0..n).all(|c| (1..=super::super::wave::reach(term)).all(|back| one.sample(c, 0, back) == p.sample(c, 0, back)));
+                        assert!(same, "term {term}, number {i}, round {round}");
+                        one.clone().forward(&data, &mut out, n);
+                        std::mem::swap(&mut data, &mut out);
+                    }
+                }
             }
         }
     }
