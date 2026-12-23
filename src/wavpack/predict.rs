@@ -4,6 +4,7 @@ use super::{
     wave::{Fan, FAN},
     words::sample,
 };
+use crate::flac::Deferred;
 use anyhow::{ensure, Result};
 
 fn weight(b: u8) -> i32 {
@@ -110,12 +111,15 @@ impl Pass {
 
     /// Runs every predictor over `frames`, in turn or, where the processor can, all at once. One
     /// by itself is faster without vectors.
-    pub fn chain<const ENCODE: bool>(passes: &mut [Self], frames: &mut [[i32; 2]], n: usize) {
+    ///
+    /// `md5` is audio waiting to be hashed: when encoding, some of that is done on the way, on
+    /// processors where that saves time.
+    pub fn chain<const ENCODE: bool>(passes: &mut [Self], frames: &mut [[i32; 2]], n: usize, md5: Option<&mut Deferred>) {
         let steady = Self::steady(passes, frames.len());
         #[cfg(target_arch = "x86_64")]
         if frames.len() >= 64 && passes.len() > 1 && steady && super::x86::avx2() {
             // SAFETY: the processor has AVX2, and the lengths and weights are in range.
-            unsafe { super::x86::passes::<ENCODE>(passes, frames, n) };
+            unsafe { super::x86::passes::<ENCODE>(passes, frames, n, md5) };
             return;
         }
         #[cfg(target_arch = "aarch64")]
@@ -124,7 +128,7 @@ impl Pass {
             unsafe { super::arm::passes::<ENCODE>(passes, frames, n) };
             return;
         }
-        let _ = steady;
+        let _ = (steady, md5);
         for p in passes {
             p.process::<ENCODE>(frames, n, 0);
         }
@@ -328,11 +332,11 @@ impl Pass {
         self.rotate(data.len());
     }
     /// `forward` for all of them, one after another.
-    pub fn forward_all(passes: &mut [Self], data: &mut [[i32; 2]], n: usize) {
+    pub fn forward_all(passes: &mut [Self], data: &mut [[i32; 2]], n: usize, md5: &mut Deferred) {
         for p in passes.iter_mut() {
             p.round();
         }
-        Self::chain::<true>(passes, data, n);
+        Self::chain::<true>(passes, data, n, Some(md5));
         for p in passes {
             p.rotate(data.len());
         }
@@ -452,6 +456,7 @@ impl Pass {
 #[cfg(test)]
 mod tests {
     use super::Pass;
+    use crate::flac::Md5;
 
     /// The vectors must do as the plain loops do, for every term, channel count and depth, with
     /// samples from silence to 31 bits.
@@ -511,7 +516,23 @@ mod tests {
                 for p in &mut one {
                     p.process::<true>(&mut a, n, 0);
                 }
-                Pass::chain::<true>(&mut all, &mut b, n);
+                // With 0 to 7 bytes a frame to hash, after some already hashed.
+                let bytes: Vec<u8> = (0..frames.len() * (round % 8)).map(|i| (i * 7 + round) as u8).collect();
+                let start = round * 5 % 70;
+                let (mut whole, mut apart) = (Md5::new(), Md5::new());
+                whole.update(&[1; 70][..start]);
+                apart.update(&[1; 70][..start]);
+                whole.update(&bytes);
+                let mut md5 = apart.defer(&bytes);
+                let blocks = md5.blocks();
+                Pass::chain::<true>(&mut all, &mut b, n, Some(&mut md5));
+                #[cfg(target_arch = "x86_64")]
+                if super::super::x86::avx2() && count > 1 && blocks > 0 {
+                    assert!(md5.blocks() < blocks, "nothing was hashed, round {round}");
+                }
+                let _ = blocks;
+                drop(md5);
+                assert_eq!(whole.finalize(), apart.finalize(), "MD5, round {round}");
                 assert!(a == b, "encoding, round {round}");
                 same(&one, &all);
                 passes.reverse();
@@ -519,7 +540,7 @@ mod tests {
                 for p in &mut one {
                     p.process::<false>(&mut a, n, 0);
                 }
-                Pass::chain::<false>(&mut passes, &mut b, n);
+                Pass::chain::<false>(&mut passes, &mut b, n, None);
                 assert!(a == b && a == frames, "decoding, round {round}");
                 same(&one, &passes);
             }

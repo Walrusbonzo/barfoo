@@ -81,6 +81,8 @@ pub(super) struct State {
     pub distant: Row,
     pub far: [isize; LANES / 2],
     pub rows: [Row; ROWS + 8],
+    /// What the processor's own `steps` does on the way, if it does something.
+    pub work: *mut (),
 }
 
 /// How many samples back a term goes.
@@ -150,12 +152,13 @@ pub(super) unsafe fn steps<V: Vector, const G: usize, const ENCODE: bool, const 
 ///
 /// # Safety
 /// The processor must have what `V` needs. `passes` must fit `G * V::PAIRS`, `frames` must
-/// be longer than that, and no weight may reach 2^20 on the way.
+/// be longer than that, and no weight may reach 2^20 on the way. `work` is as `V::steps` wants it.
 #[inline(always)]
 pub(super) unsafe fn run<V: Vector, const G: usize, const ENCODE: bool, const CROSS: bool>(
     passes: &mut [Pass],
     frames: &mut [[i32; 2]],
     n: usize,
+    work: *mut (),
 ) {
     let count = G * V::PAIRS;
     let total = frames.len();
@@ -178,6 +181,7 @@ pub(super) unsafe fn run<V: Vector, const G: usize, const ENCODE: bool, const CR
         // Predictors with no far term read their own last sample, and drop it.
         far: std::array::from_fn(|p| p as isize - LANES as isize / 2),
         rows: [[0; LANES]; ROWS + 8],
+        work,
     };
     for p in 0..count {
         if p + 1 < count {
@@ -245,13 +249,13 @@ pub(super) unsafe fn run<V: Vector, const G: usize, const ENCODE: bool, const CR
 /// # Safety
 /// As for `run`.
 #[inline(always)]
-pub(super) unsafe fn all<V: Vector, const ENCODE: bool>(passes: &mut [Pass], frames: &mut [[i32; 2]], n: usize) {
+pub(super) unsafe fn all<V: Vector, const ENCODE: bool>(passes: &mut [Pass], frames: &mut [[i32; 2]], n: usize, work: *mut ()) {
     let cross = passes.iter().any(|p| p.term() < 0);
     macro_rules! pick {
         ($($g:literal)*) => {
             match (passes.len().div_ceil(V::PAIRS), cross) {
-                $(($g, false) => run::<V, $g, ENCODE, false>(passes, frames, n),
-                  ($g, true) => run::<V, $g, ENCODE, true>(passes, frames, n),)*
+                $(($g, false) => run::<V, $g, ENCODE, false>(passes, frames, n, work),
+                  ($g, true) => run::<V, $g, ENCODE, true>(passes, frames, n, work),)*
                 _ => unreachable!("at most 16 predictors"),
             }
         };

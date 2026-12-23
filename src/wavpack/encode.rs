@@ -5,7 +5,7 @@ use super::{
     words::{Entropy, Writer},
     Pass, CHECKSUM, FALSE_STEREO, FIRST, INT32, JOINT, LAST, MONO,
 };
-use crate::flac::Md5;
+use crate::flac::{Deferred, Md5};
 use anyhow::{ensure, Result};
 use std::fs::File;
 use std::io::{BufWriter, Seek, Write};
@@ -157,6 +157,7 @@ impl Stream {
         mut flags: u32,
         enc: &Format,
         index: u64,
+        md5: &mut Deferred,
     ) -> Vec<u8> {
         let mut n = self.channels;
         if n == 1 {
@@ -195,7 +196,7 @@ impl Stream {
         self.mono = n == 1;
         let mut residual = None;
         if reset || enc.quality >= 4 {
-            let (passes, samples, joint) = self.search.choose(&data, n, enc.quality, mag, reset);
+            let (passes, samples, joint) = self.search.choose(&data, n, enc.quality, mag, reset, md5);
             if reset || joint != self.joint || enc.quality == 5 {
                 self.entropy.scan(&samples, n);
             }
@@ -230,13 +231,13 @@ impl Stream {
                 }
             }
             let backup = (self.passes.len() > 5).then(|| (self.passes.clone(), data.clone()));
-            Pass::forward_all(&mut self.passes, &mut data, n);
+            Pass::forward_all(&mut self.passes, &mut data, n, md5);
             if let Some((mut passes, mut input)) = backup {
                 let limit = if mag >= 16 { 1 << 28 } else { 1 << 20 };
                 if data.iter().flatten().any(|v| v.unsigned_abs() >= limit) {
                     passes.truncate(5);
                     metadata = Pass::metadata(&mut passes, n);
-                    Pass::forward_all(&mut passes, &mut input, n);
+                    Pass::forward_all(&mut passes, &mut input, n, md5);
                     data = input;
                     self.passes = passes;
                 }
@@ -302,6 +303,8 @@ pub struct Encoder {
     index: u64,
     first: Vec<u8>,
     hash: Md5,
+    /// A group's audio as it is hashed.
+    raw: Vec<u8>,
 }
 impl Encoder {
     pub fn new(
@@ -364,6 +367,7 @@ impl Encoder {
             index: 0,
             first: Vec::new(),
             hash: Md5::new(),
+            raw: Vec::new(),
         })
     }
     pub fn write(&mut self, samples: &[i32]) -> Result<()> {
@@ -381,7 +385,9 @@ impl Encoder {
         let fmt = &self.fmt;
         let len = frames * fmt.channels;
         let pcm = &self.buffer[..len];
-        super::hash_pcm(&mut self.hash, pcm, fmt.bits as usize / 8);
+        super::pcm_bytes(pcm, fmt.bits as usize / 8, &mut self.raw);
+        // Hashed while the predictors run, and what is left then after the streams.
+        let mut md5 = self.hash.defer(&self.raw);
         let mut offset = 0;
         for stream in &mut self.streams {
             let mut flags = (fmt.bits / 8 - 1) as u32 | fmt.rate_code << 23;
@@ -404,7 +410,7 @@ impl Encoder {
                     ]
                 })
                 .collect();
-            let mut b = stream.pack(data, flags, fmt, self.index);
+            let mut b = stream.pack(data, flags, fmt, self.index, &mut md5);
             if self.index == 0 && offset == 0 {
                 self.first = b.clone();
             }

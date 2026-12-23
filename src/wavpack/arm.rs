@@ -113,7 +113,7 @@ impl Vector for Neon {
 /// # Safety
 /// As for `wave::run`.
 pub(super) unsafe fn passes<const ENCODE: bool>(passes: &mut [Pass], frames: &mut [[i32; 2]], n: usize) {
-    wave::all::<Neon, ENCODE>(passes, frames, n)
+    wave::all::<Neon, ENCODE>(passes, frames, n, std::ptr::null_mut())
 }
 
 /// # Safety

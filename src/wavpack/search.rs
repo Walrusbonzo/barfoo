@@ -5,6 +5,7 @@ use super::{
     specs,
     words::log,
 };
+use crate::flac::Deferred;
 type Frame = [i32; 2];
 #[derive(Default)]
 pub(super) struct Search {
@@ -59,6 +60,7 @@ impl Candidate {
         joint: bool,
         limit: u32,
         search: bool,
+        md5: &mut Deferred,
     ) -> Self {
         let mut data = transform(input, joint);
         let mut passes: Vec<Pass> = Vec::with_capacity(terms.len());
@@ -71,7 +73,7 @@ impl Candidate {
             p[0].clone().forward(&mut start, n);
             passes.extend(p);
         }
-        Pass::forward_all(&mut passes.clone(), &mut data, n);
+        Pass::forward_all(&mut passes.clone(), &mut data, n, md5);
         let cost = cost(&data, n, limit).saturating_add(overhead(
             n,
             terms.first().copied().unwrap_or(0) as i32,
@@ -87,7 +89,7 @@ impl Candidate {
 
     // -hhx4 uses a single branch at each depth. Retain the best prefix
     // even when a longer chain stops improving the estimated coding cost.
-    fn refine(&mut self, input: &[Frame], n: usize, limit: u32, initial_delta: i32) {
+    fn refine(&mut self, input: &[Frame], n: usize, limit: u32, initial_delta: i32, md5: &mut Deferred) {
         let depth = self.passes.len();
         let mut current = transform(input, self.joint);
         let mut score = cost(&current, n, u32::MAX);
@@ -132,7 +134,7 @@ impl Candidate {
         for step in [-1, 1] {
             let mut d = delta + step;
             while (0..=7).contains(&d) {
-                let candidate = Self::trial(input, n, &terms, d, self.joint, limit, true);
+                let candidate = Self::trial(input, n, &terms, d, self.joint, limit, true, md5);
                 if candidate.cost >= self.cost {
                     break;
                 }
@@ -154,6 +156,7 @@ impl Search {
         quality: usize,
         mag: u32,
         reset: bool,
+        md5: &mut Deferred,
     ) -> (Vec<Pass>, Vec<Frame>, bool) {
         if input.iter().all(|v| *v == [0; 2]) {
             return (Vec::new(), input.to_vec(), false);
@@ -193,7 +196,7 @@ impl Search {
             }
             let (joint, delta, mut terms) = specs[index];
             let trial = loop {
-                let t = Candidate::trial(input, n, terms, delta, n == 2 && joint, limit, false);
+                let t = Candidate::trial(input, n, terms, delta, n == 2 && joint, limit, false, md5);
                 if t.cost != u64::MAX || terms.is_empty() {
                     break t;
                 }
@@ -208,7 +211,7 @@ impl Search {
         if quality == 5 {
             // Keep the running adaptation rate even when the preset search restarts.
             let avg = self.delta_decay.unwrap_or(2.0) as f64;
-            chosen.refine(input, n, limit, avg.round() as i32);
+            chosen.refine(input, n, limit, avg.round() as i32, md5);
             if let Some(first) = chosen.passes.first() {
                 self.delta_decay = Some(((avg * 2.0 + first.delta() as f64) / 3.0) as f32);
             }

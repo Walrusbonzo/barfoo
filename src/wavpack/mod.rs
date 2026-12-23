@@ -205,7 +205,7 @@ fn unpack<const N: usize>(
         let len = buffer.len().min(h.frames - start);
         let batch = &mut buffer[..len];
         words.read::<N>(batch)?;
-        Pass::chain::<false>(passes, batch, N);
+        Pass::chain::<false>(passes, batch, N, None);
         for (i, &x) in batch.iter().enumerate() {
             let y = stereo(x, h.flags);
             for c in 0..N {
@@ -306,28 +306,24 @@ fn decode_block(main: &Block, out: &mut [i32], stride: usize) -> Result<()> {
 }
 
 // WavPack hashes the original little-endian samples, unsigned for 8-bit WAV.
-fn hash_pcm(hash: &mut crate::flac::Md5, pcm: &[i32], bytes: usize) {
+fn pcm_bytes(pcm: &[i32], bytes: usize, raw: &mut Vec<u8>) {
     // A fixed width lets the compiler pack each sample without a variable-size copy.
     match bytes {
-        1 => pack_pcm::<1>(hash, pcm),
-        2 => pack_pcm::<2>(hash, pcm),
-        3 => pack_pcm::<3>(hash, pcm),
-        4 => pack_pcm::<4>(hash, pcm),
+        1 => pack_pcm::<1>(pcm, raw),
+        2 => pack_pcm::<2>(pcm, raw),
+        3 => pack_pcm::<3>(pcm, raw),
+        4 => pack_pcm::<4>(pcm, raw),
         _ => unreachable!(),
     }
 }
-fn pack_pcm<const BYTES: usize>(hash: &mut crate::flac::Md5, pcm: &[i32]) {
-    let bytes = BYTES;
-    let mut raw = [0; 4096];
-    for chunk in pcm.chunks(raw.len() / bytes) {
-        for (dest, v) in raw.chunks_exact_mut(bytes).zip(chunk) {
-            if bytes == 1 {
-                dest[0] = (v >> 24) as u8 ^ 128;
-            } else {
-                dest.copy_from_slice(&v.to_le_bytes()[4 - bytes..]);
-            }
+fn pack_pcm<const BYTES: usize>(pcm: &[i32], raw: &mut Vec<u8>) {
+    raw.resize(pcm.len() * BYTES, 0);
+    for (dest, v) in raw.chunks_exact_mut(BYTES).zip(pcm) {
+        if BYTES == 1 {
+            dest[0] = (v >> 24) as u8 ^ 128;
+        } else {
+            dest.copy_from_slice(&v.to_le_bytes()[4 - BYTES..]);
         }
-        hash.update(&raw[..chunk.len() * bytes]);
     }
 }
 

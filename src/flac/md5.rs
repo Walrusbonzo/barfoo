@@ -133,7 +133,7 @@ impl<'a> Deferred<'a> {
     /// the outcome to the words. Then it says how far it got with [`taken`](Deferred::taken).
     #[cfg(target_arch = "x86_64")]
     #[inline(always)]
-    pub(super) fn waiting(&self) -> (&'a [[u8; 64]], [u32; 4]) {
+    pub(crate) fn waiting(&self) -> (&'a [[u8; 64]], [u32; 4]) {
         debug_assert!(self.rest.len() < 64 || self.md5.pending_len == 0);
         (self.rest.as_chunks::<64>().0, self.md5.state)
     }
@@ -142,7 +142,7 @@ impl<'a> Deferred<'a> {
     /// hash's four words.
     #[cfg(target_arch = "x86_64")]
     #[inline(always)]
-    pub(super) fn taken(&mut self, count: usize, words: [u32; 4]) {
+    pub(crate) fn taken(&mut self, count: usize, words: [u32; 4]) {
         debug_assert!(count <= self.blocks());
         self.md5.state = words;
         self.rest = self.rest.get(64 * count..).unwrap_or_default();
@@ -234,7 +234,7 @@ fn transform_portable(state: &mut [u32; 4], block: &[u8; 64]) {
 /// The groups exist so that a caller can put work of its own between them; each begins and
 /// ends with the four words in their usual places.
 #[cfg(target_arch = "x86_64")]
-pub(super) mod x86 {
+pub(crate) mod x86 {
     use std::arch::asm;
 
     // One step of each round. The arguments are the names of the registers in the roles of
@@ -345,14 +345,36 @@ pub(super) mod x86 {
         };
     }
 
-    group!(group_0, four!(f, [7, 12, 17, 22], 0 0xd76aa478, 4 0xe8c7b756, 8 0x242070db, 12 0xc1bdceee), four!(f, [7, 12, 17, 22], 16 0xf57c0faf, 20 0x4787c62a, 24 0xa8304613, 28 0xfd469501));
-    group!(group_1, four!(f, [7, 12, 17, 22], 32 0x698098d8, 36 0x8b44f7af, 40 0xffff5bb1, 44 0x895cd7be), four!(f, [7, 12, 17, 22], 48 0x6b901122, 52 0xfd987193, 56 0xa679438e, 60 0x49b40821));
-    group!(group_2, four!(g, [5, 9, 14, 20], 4 0xf61e2562, 24 0xc040b340, 44 0x265e5a51, 0 0xe9b6c7aa), four!(g, [5, 9, 14, 20], 20 0xd62f105d, 40 0x02441453, 60 0xd8a1e681, 16 0xe7d3fbc8));
-    group!(group_3, four!(g, [5, 9, 14, 20], 36 0x21e1cde6, 56 0xc33707d6, 12 0xf4d50d87, 32 0x455a14ed), four!(g, [5, 9, 14, 20], 52 0xa9e3e905, 8 0xfcefa3f8, 28 0x676f02d9, 48 0x8d2a4c8a));
-    group!(group_4, four!(h, [4, 11, 16, 23], 20 0xfffa3942, 32 0x8771f681, 44 0x6d9d6122, 56 0xfde5380c), four!(h, [4, 11, 16, 23], 4 0xa4beea44, 16 0x4bdecfa9, 28 0xf6bb4b60, 40 0xbebfbc70));
-    group!(group_5, four!(h, [4, 11, 16, 23], 52 0x289b7ec6, 0 0xeaa127fa, 12 0xd4ef3085, 24 0x04881d05), four!(h, [4, 11, 16, 23], 36 0xd9d4d039, 48 0xe6db99e5, 60 0x1fa27cf8, 8 0xc4ac5665));
-    group!(group_6, four!(i, [6, 10, 15, 21], 0 0xf4292244, 28 0x432aff97, 56 0xab9423a7, 20 0xfc93a039), four!(i, [6, 10, 15, 21], 48 0x655b59c3, 12 0x8f0ccc92, 40 0xffeff47d, 4 0x85845dd1));
-    group!(group_7, four!(i, [6, 10, 15, 21], 32 0x6fa87e4f, 60 0xfe2ce6e0, 24 0xa3014314, 52 0x4e0811a1), four!(i, [6, 10, 15, 21], 16 0xf7537e82, 44 0xbd3af235, 8 0x2ad7d2bb, 36 0xeb86d391));
+    // The sixteen fours of a block, for assembly that has the operands `a`, `b`, `c`, `d`, `p`,
+    // `t` and `u` as above.
+    macro_rules! quarter {
+        (0) => { four!(f, [7, 12, 17, 22], 0 0xd76aa478, 4 0xe8c7b756, 8 0x242070db, 12 0xc1bdceee) };
+        (1) => { four!(f, [7, 12, 17, 22], 16 0xf57c0faf, 20 0x4787c62a, 24 0xa8304613, 28 0xfd469501) };
+        (2) => { four!(f, [7, 12, 17, 22], 32 0x698098d8, 36 0x8b44f7af, 40 0xffff5bb1, 44 0x895cd7be) };
+        (3) => { four!(f, [7, 12, 17, 22], 48 0x6b901122, 52 0xfd987193, 56 0xa679438e, 60 0x49b40821) };
+        (4) => { four!(g, [5, 9, 14, 20], 4 0xf61e2562, 24 0xc040b340, 44 0x265e5a51, 0 0xe9b6c7aa) };
+        (5) => { four!(g, [5, 9, 14, 20], 20 0xd62f105d, 40 0x02441453, 60 0xd8a1e681, 16 0xe7d3fbc8) };
+        (6) => { four!(g, [5, 9, 14, 20], 36 0x21e1cde6, 56 0xc33707d6, 12 0xf4d50d87, 32 0x455a14ed) };
+        (7) => { four!(g, [5, 9, 14, 20], 52 0xa9e3e905, 8 0xfcefa3f8, 28 0x676f02d9, 48 0x8d2a4c8a) };
+        (8) => { four!(h, [4, 11, 16, 23], 20 0xfffa3942, 32 0x8771f681, 44 0x6d9d6122, 56 0xfde5380c) };
+        (9) => { four!(h, [4, 11, 16, 23], 4 0xa4beea44, 16 0x4bdecfa9, 28 0xf6bb4b60, 40 0xbebfbc70) };
+        (10) => { four!(h, [4, 11, 16, 23], 52 0x289b7ec6, 0 0xeaa127fa, 12 0xd4ef3085, 24 0x04881d05) };
+        (11) => { four!(h, [4, 11, 16, 23], 36 0xd9d4d039, 48 0xe6db99e5, 60 0x1fa27cf8, 8 0xc4ac5665) };
+        (12) => { four!(i, [6, 10, 15, 21], 0 0xf4292244, 28 0x432aff97, 56 0xab9423a7, 20 0xfc93a039) };
+        (13) => { four!(i, [6, 10, 15, 21], 48 0x655b59c3, 12 0x8f0ccc92, 40 0xffeff47d, 4 0x85845dd1) };
+        (14) => { four!(i, [6, 10, 15, 21], 32 0x6fa87e4f, 60 0xfe2ce6e0, 24 0xa3014314, 52 0x4e0811a1) };
+        (15) => { four!(i, [6, 10, 15, 21], 16 0xf7537e82, 44 0xbd3af235, 8 0x2ad7d2bb, 36 0xeb86d391) };
+    }
+    pub(crate) use {f, four, g, h, i, quarter};
+
+    group!(group_0, quarter!(0), quarter!(1));
+    group!(group_1, quarter!(2), quarter!(3));
+    group!(group_2, quarter!(4), quarter!(5));
+    group!(group_3, quarter!(6), quarter!(7));
+    group!(group_4, quarter!(8), quarter!(9));
+    group!(group_5, quarter!(10), quarter!(11));
+    group!(group_6, quarter!(12), quarter!(13));
+    group!(group_7, quarter!(14), quarter!(15));
 }
 
 #[cfg(test)]

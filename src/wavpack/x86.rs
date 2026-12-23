@@ -2,6 +2,10 @@
 use super::predict::Pass;
 use super::wave::{self, Row, State, Vector};
 use super::words::{Entropy, Medians};
+use crate::flac::{
+    md5_groups::{f, four, g, h, i, quarter},
+    Deferred,
+};
 use std::mem::{offset_of, size_of};
 use std::arch::x86_64::*;
 
@@ -27,10 +31,10 @@ macro_rules! predict {
             "vpand ymm11, ymm11, [rdi + {near} + 32*", $g, "]\n vpand ymm12, ymm12, [rdi + {slope} + 32*", $g, "]\n",
             "vpaddd ymm11, ymm11, ymm12\n vpsravd ymm11, ymm11, [rdi + {half} + 32*", $g, "]\n",
             "test r8d, 1 << ", $g, "\n jz 20f\n",
-            "mov r9, [rdi + {far} + 32*", $g, "]\n mov r10, [rdi + {far} + 32*", $g, " + 16]\n",
-            "vmovsd xmm13, qword ptr [rdx + 8*r9]\n vmovsd xmm14, qword ptr [rdx + 8*r10]\n",
-            "mov r9, [rdi + {far} + 32*", $g, " + 8]\n mov r10, [rdi + {far} + 32*", $g, " + 24]\n",
-            "vmovhps xmm13, xmm13, qword ptr [rdx + 8*r9]\n vmovhps xmm14, xmm14, qword ptr [rdx + 8*r10]\n",
+            "mov {t}, [rdi + {far} + 32*", $g, "]\n mov {u}, [rdi + {far} + 32*", $g, " + 16]\n",
+            "vmovsd xmm13, qword ptr [rdx + 8*{t}]\n vmovsd xmm14, qword ptr [rdx + 8*{u}]\n",
+            "mov {t}, [rdi + {far} + 32*", $g, " + 8]\n mov {u}, [rdi + {far} + 32*", $g, " + 24]\n",
+            "vmovhps xmm13, xmm13, qword ptr [rdx + 8*{t}]\n vmovhps xmm14, xmm14, qword ptr [rdx + 8*{u}]\n",
             "vinserti128 ymm13, ymm13, xmm14, 1\n vpand ymm13, ymm13, [rdi + {distant} + 32*", $g, "]\n vpor ymm11, ymm11, ymm13\n",
             "20:\n",
             "test r8d, 16 << ", $g, "\n jz 21f\n",
@@ -90,7 +94,7 @@ macro_rules! three {
         concat!($do!("2", "ymm2", "ymm1", "ymm6"), $do!("1", "ymm1", "ymm0", "ymm5"), "vbroadcastsd ymm15, qword ptr [rsi]\n", $do!("0", "ymm0", "ymm15", "ymm4"), "vextracti128 xmm13, ymm2, 1\n")
     };
 }
-macro_rules! four {
+macro_rules! quad {
     ($do:ident) => {
         concat!(
             $do!("3", "ymm3", "ymm2", "ymm7"), $do!("2", "ymm2", "ymm1", "ymm6"), $do!("1", "ymm1", "ymm0", "ymm5"),
@@ -99,7 +103,7 @@ macro_rules! four {
     };
 }
 macro_rules! steps {
-    ($s:ident, $frame:ident, $count:ident, $g:literal, $code:expr) => {{
+    ($s:ident, $frame:ident, $count:ident, $g:literal, $code:expr, [$($before:tt)*], [$($after:tt)*], [$($option:tt)*], $($operand:tt)*) => {{
         let mut groups = 0u32;
         for i in 0..8 * $g {
             groups |= ($s.distant[i] as u32 & 1) << (i / 8) | (($s.cross[i] | $s.same[i]) as u32 & 1) << (4 + i / 8);
@@ -109,27 +113,126 @@ macro_rules! steps {
         let mut weight: [__m256i; 4] = std::array::from_fn(|g| get(&$s.weight, g));
         let row = $s.rows.as_mut_ptr().add(8);
         std::arch::asm!(
+            $($before)*
             ".p2align 5", "2:",
             $code,
             "vmovhps qword ptr [rsi + 8 - {back}], xmm13",
-            "add rsi, 8", "add rdx, 128", "dec ecx", "jnz 2b",
+            "add rsi, 8", "add rdx, 128",
+            $($after)*
             near = const offset_of!(State, near), slope = const offset_of!(State, slope), half = const offset_of!(State, half),
             far = const offset_of!(State, far), distant = const offset_of!(State, distant), cross = const offset_of!(State, cross),
             same = const offset_of!(State, same), delta = const offset_of!(State, delta), limit = const offset_of!(State, limit),
             floor = const offset_of!(State, floor), back = const 32 * $g,
             in("rdi") &mut *$s, inout("rsi") $frame => _, inout("rdx") row => _, inout("ecx") $count as u32 => _, in("r8d") groups,
-            out("r9") _, out("r10") _,
+            t = out(reg) _, u = out(reg) _,
+            $($operand)*
             inout("ymm0") out[0], inout("ymm1") out[1], inout("ymm2") out[2], inout("ymm3") out[3],
             inout("ymm4") weight[0], inout("ymm5") weight[1], inout("ymm6") weight[2], inout("ymm7") weight[3],
             in("ymm8") _mm256_set1_epi32(1023), in("ymm9") _mm256_set1_epi32(512),
             out("ymm10") _, out("ymm11") _, out("ymm12") _, out("ymm13") _, out("ymm14") _, out("ymm15") _,
-            options(nostack),
+            options($($option)*),
         );
         for g in 0..4 {
             _mm256_store_si256($s.out.as_mut_ptr().add(8 * g).cast(), out[g]);
             _mm256_store_si256($s.weight.as_mut_ptr().add(8 * g).cast(), weight[g]);
         }
     }};
+}
+
+/// The audio's MD5, some of which the encoder's `steps` do between frames. MD5 is a chain of
+/// steps that each wait for the last one, and so are the predictors: a processor has room for
+/// both at once. In the loop that writes the numbers, it hasn't.
+#[repr(C)]
+struct Hashing {
+    /// The block under way, and the end of the last one.
+    block: *const [u8; 64],
+    end: *const [u8; 64],
+    /// The hash before that block, and in the middle of it.
+    state: [u32; 4],
+    words: [u32; 4],
+    /// Where in the assembly to go on, from the block's first steps.
+    next: usize,
+    /// Whether 4 steps a frame are too few.
+    dense: bool,
+}
+impl Hashing {
+    fn new(md5: Option<&Deferred>, frames: usize) -> Self {
+        let (blocks, state) = md5.map_or((&[][..], [0; 4]), |m| m.waiting());
+        let std::ops::Range { start, end } = blocks.as_ptr_range();
+        Self { block: start, end, state, words: state, next: 0, dense: blocks.len() * 16 > frames }
+    }
+}
+
+// MD5 is the straight line, and calls the predictors' frame (label 2), which returns whether
+// it was the last (the zero flag). The other way round, a jump from the frame to the steps
+// that are next, is mispredicted nearly every time.
+
+/// Four steps, a frame, and on to the next four, or out with their address.
+macro_rules! some {
+    ($j:tt, $here:literal, $next:literal) => {
+        concat!($here, ":\n", quarter!($j), "lea {next}, [rip + ", $next, "f]\n call 2b\n jz 31f\n")
+    };
+}
+/// Four steps with four more at once.
+macro_rules! more {
+    ($j:tt, $here:literal) => {
+        concat!($here, ":\n", quarter!($j))
+    };
+}
+/// The block's last four and a frame, then on to the next block or to frames alone.
+macro_rules! last {
+    () => {
+        concat!(
+            "75:\n", quarter!(15), "mov {u}, [rdi + {work}]\n",
+            "add {a:e}, [{u} + {state}]\n add {b:e}, [{u} + {state} + 4]\n add {c:e}, [{u} + {state} + 8]\n add {d:e}, [{u} + {state} + 12]\n",
+            "mov [{u} + {state}], {a:e}\n mov [{u} + {state} + 4], {b:e}\n mov [{u} + {state} + 8], {c:e}\n mov [{u} + {state} + 12], {d:e}\n",
+            "add {p}, 64\n lea {next}, [rip + 60b]\n call 2b\n jz 31f\n",
+            "mov {u}, [rdi + {work}]\n cmp {p}, [{u} + {end}]\n jne 60b\n",
+            "30:\n call 2b\n jnz 30b\n",
+        )
+    };
+}
+/// `steps!` with one of those before every frame. `{next}` is the address of what to do next.
+macro_rules! hashing {
+    ($s:ident, $frame:ident, $count:ident, $g:literal, $code:expr, $($four:expr),*) => {{
+        let h = &mut *$s.work.cast::<Hashing>();
+        let [mut a, mut b, mut c, mut d] = h.words;
+        steps!($s, $frame, $count, $g, $code, ["jmp 32f",], [
+            "dec ecx", "ret",
+            $($four,)*
+            "jmp 31f",
+            "32:",
+            "mov {t}, [rdi + {work}]", "cmp {p}, [{t} + {end}]", "je 30b",
+            "lea {t}, [rip + 60b]", "add {next}, {t}", "jmp {next}",
+            "31:",
+            "lea {t}, [rip + 60b]", "sub {next}, {t}",
+        ], [],
+            a = inout(reg) a, b = inout(reg) b, c = inout(reg) c, d = inout(reg) d,
+            p = inout(reg) h.block, next = inout(reg) h.next,
+            work = const offset_of!(State, work), state = const offset_of!(Hashing, state), end = const offset_of!(Hashing, end),
+        );
+        h.words = [a, b, c, d];
+    }};
+}
+/// 4 steps a frame, for up to 4 bytes a frame.
+macro_rules! light {
+    ($s:ident, $frame:ident, $count:ident, $g:literal, $code:expr) => {
+        hashing!($s, $frame, $count, $g, $code,
+            some!(0, "60", "61"), some!(1, "61", "62"), some!(2, "62", "63"), some!(3, "63", "64"),
+            some!(4, "64", "65"), some!(5, "65", "66"), some!(6, "66", "67"), some!(7, "67", "68"),
+            some!(8, "68", "69"), some!(9, "69", "70"), some!(10, "70", "71"), some!(11, "71", "72"),
+            some!(12, "72", "73"), some!(13, "73", "74"), some!(14, "74", "75"), last!())
+    };
+}
+/// 4 and 8 by turns, a block in 11 frames: nearly enough for 6 bytes a frame.
+macro_rules! dense {
+    ($s:ident, $frame:ident, $count:ident, $g:literal, $code:expr) => {
+        hashing!($s, $frame, $count, $g, $code,
+            more!(0, "60"), some!(1, "61", "62"), some!(2, "62", "63"), more!(3, "63"),
+            some!(4, "64", "65"), some!(5, "65", "66"), more!(6, "66"), some!(7, "67", "68"),
+            some!(8, "68", "69"), more!(9, "69"), some!(10, "70", "71"), some!(11, "71", "72"),
+            more!(12, "72"), some!(13, "73", "74"), some!(14, "74", "75"), last!())
+    };
 }
 
 #[derive(Clone, Copy)]
@@ -250,15 +353,21 @@ impl Vector for Avx2 {
 #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
 unsafe fn steps<const G: usize, const ENCODE: bool>(s: &mut State, frame: *mut [i32; 2], count: usize) {
     const { assert!(size_of::<Row>() == 128) };
-    match (G, ENCODE) {
-        (1, false) => steps!(s, frame, count, 1, one!(decode)),
-        (2, false) => steps!(s, frame, count, 2, two!(decode)),
-        (3, false) => steps!(s, frame, count, 3, three!(decode)),
-        (4, false) => steps!(s, frame, count, 4, four!(decode)),
-        (1, true) => steps!(s, frame, count, 1, one!(encode)),
-        (2, true) => steps!(s, frame, count, 2, two!(encode)),
-        (3, true) => steps!(s, frame, count, 3, three!(encode)),
-        (4, true) => steps!(s, frame, count, 4, four!(encode)),
+    // The decoder has nothing to hash.
+    let dense = ENCODE && (*s.work.cast::<Hashing>()).dense;
+    match (G, ENCODE, dense) {
+        (1, false, _) => steps!(s, frame, count, 1, one!(decode), [], ["dec ecx", "jnz 2b",], [nostack],),
+        (2, false, _) => steps!(s, frame, count, 2, two!(decode), [], ["dec ecx", "jnz 2b",], [nostack],),
+        (3, false, _) => steps!(s, frame, count, 3, three!(decode), [], ["dec ecx", "jnz 2b",], [nostack],),
+        (4, false, _) => steps!(s, frame, count, 4, quad!(decode), [], ["dec ecx", "jnz 2b",], [nostack],),
+        (1, true, false) => light!(s, frame, count, 1, one!(encode)),
+        (1, true, true) => dense!(s, frame, count, 1, one!(encode)),
+        (2, true, false) => light!(s, frame, count, 2, two!(encode)),
+        (2, true, true) => dense!(s, frame, count, 2, two!(encode)),
+        (3, true, false) => light!(s, frame, count, 3, three!(encode)),
+        (3, true, true) => dense!(s, frame, count, 3, three!(encode)),
+        (4, true, false) => light!(s, frame, count, 4, quad!(encode)),
+        (4, true, true) => dense!(s, frame, count, 4, quad!(encode)),
         _ => unreachable!(),
     }
 }
@@ -277,8 +386,14 @@ pub(super) fn avx2() -> bool {
 /// # Safety
 /// As for `wave::run`, with `avx2()`.
 #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
-pub(super) unsafe fn passes<const ENCODE: bool>(passes: &mut [Pass], frames: &mut [[i32; 2]], n: usize) {
-    wave::all::<Avx2, ENCODE>(passes, frames, n)
+pub(super) unsafe fn passes<const ENCODE: bool>(passes: &mut [Pass], frames: &mut [[i32; 2]], n: usize, md5: Option<&mut Deferred>) {
+    let mut h = Hashing::new(md5.as_deref(), frames.len());
+    let start = h.block;
+    wave::all::<Avx2, ENCODE>(passes, frames, n, (&raw mut h).cast());
+    if let Some(md5) = md5 {
+        // A block under way is left as it was before.
+        md5.taken(h.block.offset_from(start) as usize, h.state);
+    }
 }
 
 /// In AVX-512 it is 6% slower (Zen 4, 2026-12-23).

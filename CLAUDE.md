@@ -93,11 +93,14 @@ a narrower set than FFmpeg can decode.
 - Damaged blocks play as silence, so what follows keeps its time. `barfoo verify` takes `.wv` files
   with a stored MD5.
 - Zen 4, one thread, multiples of real time (2026-12-23), fast / normal / high / very high:
-  decoding 1695 / 1460 / 1157 / 1059 at 16-bit and 765 / 668 / 525 / 481 at 24-bit; encoding 1113 / 979 / 891 / 815 and 442 / 399 / 366 / 337, extra mode 35 and 16.
+  decoding 1695 / 1460 / 1157 / 1059 at 16-bit and 765 / 668 / 525 / 481 at 24-bit; encoding 1269 / 1100 / 978 / 881 and 503 / 461 / 413 / 376, extra mode 35 and 16.
   Official `wavpack` with its assembly, 16-bit: decoding 1101 / 843 / 601 / 475, encoding
   664 / 553 / 437 / 339, extra 13.
+- On AVX2 the encoder's MD5 runs in the prediction loop (`Hashing` in x86.rs), 8 to 16% faster in the
+  normal modes. MD5 is the straight line there and calls the frame: a jump from the frame to the next MD5
+  steps is mispredicted nearly every time. In the loop that writes the numbers it gains nothing.
 - An AVX-512 version of `fan` is 6% slower on Zen 4: don't add one. The decoder mostly waits for its own
-  last results, so wider vectors don't help it. MD5 isn't interleaved with the encoder as FLAC's is.
+  last results, so wider vectors don't help it.
 - Built for ARM and run under qemu it gives the same samples and files (2026-12-23). Not run on a
   real ARM processor, a Zen 2 or Windows, and its speed there isn't known.
 
