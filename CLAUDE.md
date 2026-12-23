@@ -102,6 +102,11 @@ a narrower set than FFmpeg can decode.
 - Zen 4 (2026-12-23), time against the version before: level 8 23% less at 16-bit and 20% at 24-bit, level 5 7
   and 5%, level 0 the same. AVX-512 is used for the 24-bit residuals (VNNI, 2%) and the fixed
   predictors' estimate (2% at level 5). VNNI for 16-bit residuals gains nothing. Not timed on a Zen 2.
+- The Rice writer on x86-64 is assembly (`write_rice_groups`). Each append to the stream waits for the one
+  before, so it appends four symbols at a time while they fit in 56 bits (up to parameter 11), else two.
+  On made-up music (2026-12-23, Zen 4), levels 0 / 5 / 8 take 8 / 7 / 3% less time at 16-bit and 1 / 2 / 1% at
+  24-bit than with the intrinsics before it. ARM's still appends two at a time.
+- Time the encoder with `Encoder::new_seekable`: `Encoder::new` is for streams and makes no MD5.
 - The Rice reader and the LPC restore loops are at the processor's limit: a hand-scheduled
   assembly copy of the LPC loop is no faster than the compiled one, 32 registers gain 2%, and an
   AVX-512 MD5 is slower than the scalar one. Don't add those. (2026-12-22, Zen 4 only, with the

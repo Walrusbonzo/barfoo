@@ -23,8 +23,9 @@
 //! BMI1, BMI2 and LZCNT, which every processor with AVX2 has, and which the compiler may then
 //! use). The `unsafe` blocks that call across that boundary say so. The remaining ones are
 //! unaligned loads and stores through pointers taken from slices or arrays of the right size,
-//! and one store in the Rice coder whose bounds are argued where it stands.
+//! and the assembly of the Rice coder, whose bounds are argued where it stands.
 
+use std::arch::asm;
 use std::arch::x86_64::*;
 
 use super::super::fixed;
@@ -1854,96 +1855,176 @@ fn autocorrelation_four(max_lag: u32) -> Option<lpc::AutocorrelationFourFn> {
 // Rice coding
 // ---------------------------------------------------------------------------------------
 
-/// The longest symbol [`write_rice`] writes: two of them and seven waiting bits fit in a
-/// 64-bit word.
-const RICE_MAX_SYMBOL_BITS: u32 = 28;
-/// The most bytes a group of eight symbols can advance the output: four pairs of at most 56
-/// bits, each going out with up to 7 bits that were waiting.
+/// The most bits appended to the stream in one go: with the up to 7 that were waiting they fit in
+/// a 64-bit word.
+const RICE_APPEND_MAX_BITS: u32 = 56;
+/// The most bytes a group of eight symbols can advance the output: four pairs, each going out with
+/// up to 7 bits that were waiting.
 const RICE_GROUP_MAX_BYTES: usize = 4 * 7;
+/// Up to this parameter four symbols nearly always fit in one append.
+const RICE_FOURS_MAX_PARAMETER: u32 = 11;
 
-/// A [`RiceKernel`](super::super::bitwriter::RiceKernel): writes the symbols eight at a time,
-/// as long as none of the eight is longer than [`RICE_MAX_SYMBOL_BITS`], and leaves the rest
-/// to the caller.
-///
-/// A symbol is its value's high part in unary and its low `parameter` bits: as a number, a
-/// one followed by the low bits, with a length of high part + 1 + `parameter`. The eight
-/// numbers and lengths are computed in one go, joined two and two into four of at most 56
-/// bits, and those are appended to the stream one after the other.
+/// A [`RiceKernel`](super::super::bitwriter::RiceKernel): writes the symbols eight at a time, as
+/// long as no pair of them is longer than [`RICE_APPEND_MAX_BITS`], and leaves the rest to the
+/// caller.
 fn write_rice(vals: &[i32], parameter: u32, out: &mut [u8], accum: &mut u64, bits: &mut u32) -> (usize, usize) {
+    // With parameter 0 the smallest number's length is 2^32, which 32 bits don't hold.
+    if parameter + 1 >= RICE_APPEND_MAX_BITS / 2 || parameter == 0 && vals.contains(&i32::MIN) {
+        return (0, 0);
+    }
     // SAFETY: needs AVX2 and BMI2; reachable only through the table `install` fills after
     // detecting them.
     unsafe { write_rice_groups(vals, parameter, out, accum, bits) }
 }
 
+/// Appends the number in `$from` (a register or memory), whose length is in `$length`, to what
+/// waits in `acc`, and stores the whole bytes.
+///
+/// `acc` keeps old bits above the `w` that wait: the shift that puts those at the top of a word
+/// takes the others out.
+macro_rules! rice_append {
+    ($length:literal, $from:expr) => {
+        concat!(
+            "shlx {acc}, {acc}, {", $length, "}\n",
+            "add {w}, {", $length, "}\n",
+            "or {acc}, ", $from, "\n",
+            "mov {c}, {w}\n",
+            "neg {c}\n",
+            "shlx {c}, {acc}, {c}\n",
+            "bswap {c}\n",
+            "mov [{out}], {c}\n",
+            "mov {c}, {w}\n",
+            "and {w}, 7\n",
+            "shr {c}, 3\n",
+            "add {out}, {c}\n",
+        )
+    };
+}
+/// The same for one of the four pairs in `kept`, at byte `$at`.
+macro_rules! rice_append_pair {
+    ($at:literal) => {
+        concat!("mov {la}, [{kept} + 32 + ", $at, "]\n", rice_append!("la", concat!("[{kept} + ", $at, "]")))
+    };
+}
+
+/// A symbol is its value's high part in unary and its low `parameter` bits: as a number, a
+/// one followed by the low bits, with a length of high part + 1 + `parameter`. The eight
+/// numbers and lengths are computed in one go and joined two and two, and those again if the
+/// result is short enough. Each append waits for the one before it, so it is their number that
+/// counts: with fours this takes half the time that pairs took in the loop before this one.
+///
+/// In assembly as the compiler's version of the same loop takes a fifth longer.
 #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
 fn write_rice_groups(vals: &[i32], parameter: u32, out: &mut [u8], accum: &mut u64, bits: &mut u32) -> (usize, usize) {
-    if parameter >= RICE_MAX_SYMBOL_BITS {
-        return (0, 0);
-    }
-    debug_assert!(*bits < 8);
+    assert!(*bits < 8 && parameter + 1 < RICE_APPEND_MAX_BITS / 2);
     // Each group needs room for its bytes and for the word that is stored whole.
     let groups = (vals.len() / 8).min(out.len().saturating_sub(8) / RICE_GROUP_MAX_BYTES);
-    let shift = _mm_cvtsi32_si128(parameter as i32);
-    let stop_bit = _mm256_set1_epi32(1 << parameter);
-    let low_mask = _mm256_set1_epi32((1 << parameter) - 1);
-    let low_and_stop_bits = _mm256_set1_epi32(parameter as i32 + 1);
-    let max_high = _mm256_set1_epi32((RICE_MAX_SYMBOL_BITS - parameter - 1) as i32);
-    let first_of_pair = _mm256_set1_epi64x(0xffff_ffff);
-
-    let (mut acc, mut waiting, mut pos) = (*accum, *bits, 0usize);
-    let mut symbols = 0;
-    // What the stores below rely on: a group moves `pos` on by at most RICE_GROUP_MAX_BYTES.
-    debug_assert!(groups * RICE_GROUP_MAX_BYTES + 8 <= out.len() || groups == 0);
-    for group in vals.chunks_exact(8).take(groups) {
-        let v = load_epi32(group.try_into().unwrap());
-        // fold signed to unsigned; actual formula is: negative(v)? -2v-1 : 2v
-        let folded = _mm256_xor_si256(_mm256_add_epi32(v, v), _mm256_srai_epi32::<31>(v));
-        let high = _mm256_srl_epi32(folded, shift);
-        // (an unsigned comparison: a lane is equal to the smaller of itself and the limit)
-        let short_enough = _mm256_cmpeq_epi32(_mm256_min_epu32(high, max_high), high);
-        if _mm256_movemask_epi8(short_enough) != -1 {
-            break;
-        }
-        let code = _mm256_or_si256(_mm256_and_si256(folded, low_mask), stop_bit);
-        let length = _mm256_add_epi32(high, low_and_stop_bits);
-        // Two symbols to a 64-bit lane: the first (the low half) moved up by the length of
-        // the second, the second below it.
-        let second_length = _mm256_srli_epi64::<32>(length);
-        let pair = _mm256_or_si256(
-            _mm256_sllv_epi64(_mm256_and_si256(code, first_of_pair), second_length),
-            _mm256_srli_epi64::<32>(code),
-        );
-        let pair_length = _mm256_add_epi64(_mm256_and_si256(length, first_of_pair), second_length);
-        let mut pairs = [0u64; 4];
-        let mut lengths = [0u64; 4];
-        // SAFETY: each array is 32 writable bytes, and the stores need no alignment.
-        unsafe {
-            _mm256_storeu_si256(pairs.as_mut_ptr().cast(), pair);
-            _mm256_storeu_si256(lengths.as_mut_ptr().cast(), pair_length);
-        }
-        for (&pair, &length) in pairs.iter().zip(&lengths) {
-            // at most 7 bits waiting and 56 new ones
-            acc = (acc << length) | pair;
-            waiting += length as u32;
-            // the waiting bits at the top of a word, as the bytes of the stream
-            let word = (acc << (64 - waiting)).to_be_bytes();
-            debug_assert!(length <= 2 * u64::from(RICE_MAX_SYMBOL_BITS) && pos + 8 <= out.len());
-            // SAFETY: the eight bytes at `pos` are inside `out`. A pair is at most 56 bits
-            // (each symbol was checked against RICE_MAX_SYMBOL_BITS) and at most 7 were
-            // waiting, so each of the four pairs of a group moves `pos` on by at most 7:
-            // after g whole groups `pos` is at most 28 * g, within this group at most 21 more
-            // before the last store, and `groups` was chosen so that 28 * groups + 8 is no
-            // more than the length of `out`. The store needs no alignment. (With a bounds
-            // check here instead, level 0 was measured 1 to 2% slower on 24-bit audio.)
-            unsafe { out.as_mut_ptr().add(pos).cast::<[u8; 8]>().write_unaligned(word) };
-            pos += (waiting / 8) as usize;
-            waiting &= 7;
-        }
-        symbols += 8;
+    if groups == 0 {
+        return (0, 0);
     }
-    *accum = acc;
-    *bits = waiting;
-    (symbols, pos)
+    let start = out.as_mut_ptr();
+    let mut end = start;
+    let mut left = groups;
+    let mut waiting = u64::from(*bits);
+    let mut kept = [_mm256_setzero_si256(); 2];
+    // SAFETY: reads `groups` times eight values from `vals`, which has them. An append is at most
+    // RICE_APPEND_MAX_BITS, which is checked, and at most 7 bits were waiting, so it moves `out` on
+    // by at most 7 bytes: a group by RICE_GROUP_MAX_BYTES, and `groups` was chosen so that there is
+    // room for that and the 8 bytes of the last store. `kept` is written before it is read. The
+    // instructions are of the features this function needs.
+    unsafe {
+        asm!(
+            ".p2align 5",
+            "2:",
+            // fold signed to unsigned; actual formula is: negative(v)? -2v-1 : 2v
+            "vmovdqu {x}, [{vals}]",
+            "vpsrad {t}, {x}, 31",
+            "vpaddd {x}, {x}, {x}",
+            "vpxor {x}, {x}, {t}",
+            // {l}: the lengths, {x}: the numbers
+            "vpsrld {l}, {x}, {shift}",
+            "vpand {x}, {x}, {low_mask}",
+            "vpaddd {l}, {l}, {low_and_stop_bits}",
+            "vpor {x}, {x}, {stop_bit}",
+            // Two symbols to a 64-bit lane: the first (the low half) moved up by the length of the
+            // second, the second below it.
+            "vpsrlq {t}, {l}, 32",
+            "vpand {l}, {l}, {first}",
+            "vpand {u}, {x}, {first}",
+            "vpsrlq {x}, {x}, 32",
+            "vpsllvq {u}, {u}, {t}",
+            "vpaddq {l}, {l}, {t}",
+            "vpor {x}, {x}, {u}",
+            "cmp {parameter:e}, {fours}",
+            "ja 4f",
+
+            // Likewise two pairs to a half of the register; {l} and {x} stay. If a length is right
+            // then so are those it was made of, and the numbers.
+            "vpunpckhqdq {t}, {l}, {l}",
+            "vpunpckhqdq {u}, {x}, {x}",
+            "vpaddq {k}, {l}, {t}",
+            "vpsllvq {t}, {x}, {t}",
+            "vmovq {la}, {k:x}",
+            "vextracti128 {k:x}, {k}, 1",
+            "vpor {u}, {u}, {t}",
+            "vmovq {lb}, {k:x}",
+            "cmp {la}, {most}",
+            "ja 4f",
+            "cmp {lb}, {most}",
+            "ja 4f",
+            "vmovq {n}, {u:x}",
+            "vextracti128 {u:x}, {u}, 1",
+            rice_append!("la", "{n}"),
+            "vmovq {n}, {u:x}",
+            rice_append!("lb", "{n}"),
+            "add {vals}, 32",
+            "dec {left}",
+            "jnz 2b",
+            "jmp 5f",
+
+            "4:",
+            "vpcmpgtq {t}, {l}, {limit}",
+            "vmovdqu [{kept}], {x}",
+            "vmovdqu [{kept} + 32], {l}",
+            "vptest {t}, {t}",
+            "jnz 5f",
+            rice_append_pair!(0),
+            rice_append_pair!(8),
+            rice_append_pair!(16),
+            rice_append_pair!(24),
+            "add {vals}, 32",
+            "dec {left}",
+            "jnz 2b",
+            "5:",
+            x = out(ymm_reg) _,
+            l = out(ymm_reg) _,
+            t = out(ymm_reg) _,
+            u = out(ymm_reg) _,
+            k = out(ymm_reg) _,
+            shift = in(xmm_reg) _mm_cvtsi32_si128(parameter as i32),
+            low_mask = in(ymm_reg) _mm256_set1_epi32((1 << parameter) - 1),
+            stop_bit = in(ymm_reg) _mm256_set1_epi32(1 << parameter),
+            low_and_stop_bits = in(ymm_reg) _mm256_set1_epi32(parameter as i32 + 1),
+            first = in(ymm_reg) _mm256_set1_epi64x(0xffff_ffff),
+            limit = in(ymm_reg) _mm256_set1_epi64x(i64::from(RICE_APPEND_MAX_BITS)),
+            parameter = in(reg) parameter,
+            fours = const RICE_FOURS_MAX_PARAMETER,
+            most = const RICE_APPEND_MAX_BITS,
+            kept = in(reg) kept.as_mut_ptr(),
+            vals = inout(reg) vals.as_ptr() => _,
+            out = inout(reg) end,
+            acc = inout(reg) *accum,
+            w = inout(reg) waiting,
+            left = inout(reg) left,
+            la = out(reg) _,
+            lb = out(reg) _,
+            n = out(reg) _,
+            c = out(reg) _,
+            options(nostack),
+        );
+    }
+    *bits = waiting as u32;
+    (8 * (groups - left), end as usize - start as usize)
 }
 
 #[cfg(test)]
@@ -2807,6 +2888,27 @@ mod tests {
             }
         }
         assert!(by_kernel > 100_000, "{by_kernel}");
+        // two symbols and four of just the most bits there may be, and of a few more or less
+        for parameter in [0u32, 1, 5, 11, 12, 20, 25] {
+            for total in 50..=62 {
+                for (count, at) in [(2usize, 0usize), (2, 4), (2, 6), (4, 0), (4, 4)] {
+                    let Some(high) = u32::checked_sub(total, count as u32 * (parameter + 1)) else { continue };
+                    let mut vals = [0i32; 24];
+                    vals[8 + at + count - 1] = ((high as i64) << parameter >> 1) as i32;
+                    let (mut plain, mut fast) = (BitWriter::new(), BitWriter::new());
+                    fast.set_rice_kernel(Some(write_rice));
+                    for writer in [&mut plain, &mut fast] {
+                        assert!(writer.write_raw_uint32(5, 7));
+                        writer.write_rice_signed_block(&vals, parameter);
+                        writer.zero_pad_to_byte_boundary();
+                    }
+                    assert!(plain.bytes() == fast.bytes(), "parameter {parameter}, {count} of {total} bits at {at}");
+                }
+            }
+        }
+        // a length that 32 bits don't hold
+        assert_eq!(write_rice(&[i32::MIN; 8], 0, &mut [0u8; 64], &mut 0, &mut 0), (0, 0));
+        assert_eq!(write_rice(&[i32::MIN + 1; 8], 0, &mut [0u8; 64], &mut 0, &mut 0), (0, 0));
         // no room, no symbols
         let (mut accum, mut bits) = (0u64, 0u32);
         assert_eq!(write_rice(&[1; 64], 3, &mut [0u8; 35], &mut accum, &mut bits), (0, 0));
