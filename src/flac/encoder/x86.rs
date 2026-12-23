@@ -59,7 +59,7 @@ pub fn install(kernels: &mut Kernels, max_lpc_order: u32) {
     kernels.lpc_compute_residual_from_qlp_coefficients_64bit = residual_wide;
     kernels.lpc_compute_residual_from_qlp_coefficients_limit_residual = residual_limit;
     kernels.precompute_partition_info_sums = precompute_partition_info_sums;
-    kernels.set_partitioned_rice = set_partitioned_rice;
+    kernels.set_partitioned_rice = Some(set_partitioned_rice);
     kernels.write_rice = Some(write_rice);
 }
 

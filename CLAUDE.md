@@ -120,7 +120,8 @@ a narrower set than FFmpeg can decode.
   steps is mispredicted nearly every time. In the loop that writes the numbers it gains nothing.
 - The sums in `sum_words` and `sum_frames` take eight values at a time, and a stream's sample buffer is
   kept from block to block (new memory costs page faults). With these, encoding takes 6 to 8% less time than
-  the figures above and decoding 3%.
+  the figures above and decoding 3%. On an A76 and an A55 encoding
+  takes 1 to 4% fewer cycles, and decoding under 1% and 1.5% fewer.
 - Extra mode's search: which preset is tried next depends on whether the last one won (about three
   in ten do), so `Step::ahead` picks the likeliest and `Pass::train_abreast` trains up to eight at once.
   Those not needed are dropped: the choice stays WavPack's. A delta of 0 trains on the whole block

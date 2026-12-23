@@ -114,7 +114,8 @@ pub struct Kernels {
     pub lpc_compute_residual_from_qlp_coefficients_16bit: lpc::ResidualFn,
     pub lpc_compute_residual_from_qlp_coefficients_limit_residual: lpc::LimitResidualFn,
     pub precompute_partition_info_sums: PartitionSumsFn,
-    pub set_partitioned_rice: PartitionedRiceFn,
+    /// None for [`set_partitioned_rice`], which is then compiled in line.
+    pub set_partitioned_rice: Option<PartitionedRiceFn>,
     /// For the frame's bit writer: see [`RiceKernel`].
     pub write_rice: Option<RiceKernel>,
 }
@@ -142,7 +143,7 @@ impl Kernels {
             lpc_compute_residual_from_qlp_coefficients_limit_residual:
                 lpc::compute_residual_from_qlp_coefficients_limit_residual,
             precompute_partition_info_sums,
-            set_partitioned_rice,
+            set_partitioned_rice: None,
             write_rice: None,
         }
     }
@@ -1747,16 +1748,15 @@ fn find_best_partition_order(
         bps,
     );
 
-    let (best_residual_bits, best_parameters_index, best_partition_order) = choose_partition_order(
-        k.set_partitioned_rice,
-        abs_residual_partition_sums,
-        residual_samples,
-        predictor_order,
-        rice_parameter_limit,
-        min_partition_order,
-        max_partition_order,
-        &mut scratch.rice_extra,
-    );
+    let (best_residual_bits, best_parameters_index, best_partition_order) = {
+        let (sums, parameters) = (abs_residual_partition_sums, &mut scratch.rice_extra);
+        let (order, limit) = (predictor_order, rice_parameter_limit);
+        let (min, max) = (min_partition_order, max_partition_order);
+        match k.set_partitioned_rice {
+            Some(kernel) => choose_partition_order(kernel, sums, residual_samples, order, limit, min, max, parameters),
+            None => choose_partition_order(set_partitioned_rice, sums, residual_samples, order, limit, min, max, parameters),
+        }
+    };
 
     subframe.partition_order = best_partition_order;
 
@@ -1780,8 +1780,11 @@ fn find_best_partition_order(
 /// it works out the Rice parameters and the estimated bits of every partition order from
 /// `max_partition_order` down to `min_partition_order`. Returns the fewest bits, which of the
 /// two `parameters` buffers holds the parameters that give them, and the partition order.
+///
+/// `set_partitioned_rice` is the portable routine or a kernel in its place.
+#[allow(clippy::too_many_arguments)]
 fn choose_partition_order(
-    set_partitioned_rice: PartitionedRiceFn,
+    set_partitioned_rice: impl Fn(&[u64], u32, u32, u32, u32, &mut [u32], &mut u32) -> bool,
     abs_residual_partition_sums: &[u64],
     residual_samples: u32,
     predictor_order: u32,
