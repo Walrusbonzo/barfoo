@@ -1,0 +1,33 @@
+//! What kind of ARM core a thread is on.
+
+/// Whether the thread is on one of the small cores that run instructions in the order given: some
+/// arrangements that keep a larger core busy only hold those up. Threads move between cores, so
+/// this is to be asked again now and then; the kernel answers, in about a microsecond.
+pub(crate) fn in_order() -> bool {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        extern "C" {
+            fn getauxval(kind: std::ffi::c_ulong) -> std::ffi::c_ulong;
+        }
+        const AT_HWCAP: std::ffi::c_ulong = 16;
+        const HWCAP_CPUID: std::ffi::c_ulong = 1 << 11;
+        // SAFETY: that flag says that the kernel answers for this register.
+        let id = unsafe {
+            if getauxval(AT_HWCAP) & HWCAP_CPUID == 0 {
+                return false;
+            }
+            let id: u64;
+            std::arch::asm!("mrs {}, midr_el1", out(reg) id, options(nomem, nostack, preserves_flags));
+            id
+        };
+        match (id >> 24 & 0xff, id >> 4 & 0xfff) {
+            // ARM's Cortex-A53, A35, A55, A510 and A520.
+            (0x41, 0xd03 | 0xd04 | 0xd05 | 0xd46 | 0xd80) => true,
+            // Qualcomm's names for the A53 and the A55.
+            (0x51, 0x801 | 0x803 | 0x805) => true,
+            _ => false,
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    false
+}

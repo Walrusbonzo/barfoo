@@ -1794,7 +1794,7 @@ mod tests {
                         1 => (n, [&window[..], &[][..]]),
                         _ => (2 * half, [&window[..half], &window[n - half..]]),
                     };
-                    let job = lpc::Four { signals: std::array::from_fn(|i| &data[i][n - len..]), window: pieces };
+                    let job = lpc::Four { signals: std::array::from_fn(|i| &data[i][n - len..]), two: false, window: pieces };
                     let want: Vec<[f64; 36]> = job
                         .signals
                         .iter()

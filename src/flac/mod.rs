@@ -9,6 +9,8 @@
 //! This source is made to be copied into another crate as a module tree (rename this file to
 //! `mod.rs`). Modules therefore refer to each other with `super::`, never `crate::`.
 
+#[cfg(target_arch = "aarch64")]
+mod cores;
 mod crc;
 mod error;
 pub mod format;
@@ -36,4 +38,6 @@ pub use format::{MetadataBlock, Picture, SeekPoint, StreamInfo, VorbisComment};
 pub use md5::{update_all, Md5, ABREAST};
 #[cfg(target_arch = "x86_64")]
 pub(crate) use md5::groups as md5_groups;
+#[cfg(target_arch = "aarch64")]
+pub(crate) use cores::in_order;
 pub(crate) use md5::Deferred;

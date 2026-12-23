@@ -1243,4 +1243,35 @@ mod tests {
         let si = stream_info(&out);
         assert_eq!((si.min_blocksize, si.total_samples), (1000, 9000));
     }
+
+    /// Whatever kernels the processor gets, and however the channels are grouped for them, the
+    /// files are those of the portable code.
+    #[test]
+    fn the_processors_kernels_write_the_portable_files() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        for channels in [1u32, 2, 3, 6, 8] {
+            for bits in [8u32, 16, 24, 32] {
+                let top = f64::from(i32::MAX >> (32 - bits));
+                let samples: Vec<i32> = (0..channels as usize * 9001)
+                    .map(|i| {
+                        seed ^= seed << 13;
+                        seed ^= seed >> 7;
+                        seed ^= seed << 17;
+                        let (t, channel) = ((i / channels as usize) as f64, (i % channels as usize) as f64);
+                        let noise = (seed >> 40) as f64 / (1u64 << 24) as f64 - 0.5;
+                        // the last block of the second channel is silent
+                        let loud = if channel == 1.0 && t > 8192.0 { 0.0 } else { 0.6 };
+                        (top * loud * ((t * (0.02 + 0.01 * channel)).sin() + 0.05 * noise)) as i32
+                    })
+                    .collect();
+                for level in 0..=8 {
+                    for limit_min_bitrate in [false, true] {
+                        let config = Config { level, limit_min_bitrate, streamable_subset: false, ..Config::new(48000, channels, bits) };
+                        let portable = encode(Config { portable_code_only: true, ..config.clone() }, &samples);
+                        assert!(encode(config, &samples) == portable, "{channels} channels of {bits} bits at level {level}");
+                    }
+                }
+            }
+        }
+    }
 }

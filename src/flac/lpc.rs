@@ -295,6 +295,8 @@ pub type AutocorrelationPairFn =
 pub struct Four<'a> {
     /// Each at least as long as the two pieces of the window together.
     pub signals: [&'a [i32]; 4],
+    /// Only the first two are wanted. A kernel may do all four anyway.
+    pub two: bool,
     /// The window: the first piece, and the second right after it (for a part of a block,
     /// see [`window_data_partial`]; empty for a whole one).
     pub window: [&'a [f32]; 2],

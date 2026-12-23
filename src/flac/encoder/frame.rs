@@ -87,6 +87,16 @@ pub type DeinterleaveStereoFn = fn(&[i32], u32, &mut [i32], &mut [i32]);
 /// partition_order, parameters, bits)`: see [`set_partitioned_rice`].
 pub type PartitionedRiceFn = fn(&[u64], u32, u32, u32, u32, &mut [u32], &mut u32) -> bool;
 
+/// Which of the kernels to use for a frame's autocorrelations, where there is a choice.
+pub struct Arrangement {
+    /// Four signals at a time.
+    pub four: bool,
+    /// The kernel for four is also the one for two.
+    pub two: bool,
+    /// The MD5 between their steps.
+    pub md5: bool,
+}
+
 /// The routines with processor-specific versions, chosen once when the encoder is created
 /// (libFLAC's `local_*` function pointers, and a few more). Each is a free function over
 /// slices, so a SIMD version can take the place of the portable one without touching the
@@ -100,6 +110,8 @@ pub struct Kernels {
     pub lpc_compute_autocorrelation_pair: Option<lpc::AutocorrelationPairFn>,
     /// Four at once, where that is faster still.
     pub lpc_compute_autocorrelation_four: Option<lpc::AutocorrelationFourFn>,
+    /// Asked for every frame, with the largest lag.
+    pub autocorrelation_arrangement: fn(u32) -> Arrangement,
     /// The predictors of four channels at once.
     pub lpc_compute_lp_coefficients_four: Option<lpc::CoefficientsFourFn>,
     /// The pair routine gains from signals held twice ([`lpc::Windowed`]) by more than
@@ -130,6 +142,7 @@ impl Kernels {
             lpc_compute_autocorrelation: lpc::autocorrelation_kernel(max_lpc_order + 1),
             lpc_compute_autocorrelation_pair: None,
             lpc_compute_autocorrelation_four: None,
+            autocorrelation_arrangement: |_| Arrangement { four: true, two: false, md5: true },
             lpc_compute_lp_coefficients_four: None,
             lpc_autocorrelation_pair_wants_twins: false,
             fixed_compute_best_predictor: fixed::compute_best_predictor,
@@ -1236,7 +1249,11 @@ fn compute_autocorrelations(
     // Signals of one length go by fours where there is a kernel for that; `done` marks them.
     let n = blocksize as usize;
     let mut done = [0u64; 4];
-    if let Some(four) = k.lpc_compute_autocorrelation_four {
+    let arrangement = (k.autocorrelation_arrangement)(lag);
+    if !arrangement.md5 {
+        md5 = None; // whoever holds it will hash it
+    }
+    if let Some(four) = k.lpc_compute_autocorrelation_four.filter(|_| arrangement.four) {
         let samples_of = |task: AutocorrelationTask| match task.parts {
             1 => n,
             parts => 2 * (blocksize / parts / 2) as usize,
@@ -1248,6 +1265,32 @@ fn compute_autocorrelations(
         while from < tasks.len().min(64) {
             let like = tasks[from];
             let same = tasks[from..].iter().take(64 - from).take_while(|t| (t.window, t.parts) == (like.window, like.parts)).count();
+            let len = samples_of(like);
+            let window = &shared.window[like.window][..n];
+            let window = if like.parts == 1 { [window, &[]] } else { [&window[..len / 2], &window[n - len / 2..]] };
+            // The first `$count` of the group, 4 or 2.
+            macro_rules! compute {
+                ($count:expr) => {
+                    let count: usize = $count;
+                    let job = lpc::Four {
+                        signals: std::array::from_fn(|i| {
+                            let (channel, t) = group[i % count];
+                            let Signal::Narrow(signal) = signals[channel] else { unreachable!("not put in a group") };
+                            let at = SIGNAL_PREFIX + (tasks[t].part * blocksize / tasks[t].parts) as usize;
+                            &signal[at..at + len]
+                        }),
+                        two: count == 2,
+                        window,
+                    };
+                    let mut results = [[0.0f64; MAX_LPC_ORDER + 1]; 4];
+                    four(&job, &mut results, ahead, md5.as_deref_mut());
+                    ahead = ahead.saturating_sub(len);
+                    for (&(channel, t), result) in group[..count].iter().zip(results) {
+                        autoc[channel][t] = result;
+                        done[channel] |= 1 << t;
+                    }
+                };
+            }
             let mut waiting = 0;
             for t in from..from + same {
                 for (channel, signal) in signals.iter().enumerate() {
@@ -1256,31 +1299,14 @@ fn compute_autocorrelations(
                     }
                     group[waiting] = (channel, t);
                     waiting += 1;
-                    if waiting < 4 {
-                        continue;
-                    }
-                    waiting = 0;
-                    let len = samples_of(like);
-                    let window = &shared.window[like.window][..n];
-                    let job = lpc::Four {
-                        signals: group.map(|(channel, t)| match signals[channel] {
-                            Signal::Narrow(signal) => {
-                                let task = tasks[t];
-                                let at = SIGNAL_PREFIX + (task.part * blocksize / task.parts) as usize;
-                                &signal[at..at + len]
-                            }
-                            Signal::Wide(_) => unreachable!("not put in a group"),
-                        }),
-                        window: if like.parts == 1 { [window, &[]] } else { [&window[..len / 2], &window[n - len / 2..]] },
-                    };
-                    let mut results = [[0.0f64; MAX_LPC_ORDER + 1]; 4];
-                    four(&job, &mut results, ahead, md5.as_deref_mut());
-                    ahead = ahead.saturating_sub(len);
-                    for (&(channel, t), result) in group.iter().zip(results) {
-                        autoc[channel][t] = result;
-                        done[channel] |= 1 << t;
+                    if waiting == 4 {
+                        waiting = 0;
+                        compute!(4);
                     }
                 }
+            }
+            if arrangement.two && waiting >= 2 {
+                compute!(2);
             }
             from += same;
         }

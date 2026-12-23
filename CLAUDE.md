@@ -80,9 +80,17 @@ a narrower set than FFmpeg can decode.
 - On x86-64 left, right, mid and side go through the encoder together: their autocorrelations
   (`autocorrelation_four_lags`: a register per lag, a lane per signal, windowed on the way) and
   predictors (`compute_lp_coefficients_of_four`) are worked out side by side, up to order 12. What
-  doesn't make up a four goes by pairs, as on ARM. Levels differ in what helps: at level 5 the MD5 alone sets the
+  doesn't make up a four goes by pairs. Levels differ in what helps: at level 5 the MD5 alone sets the
   pace, so the windowing rides along with it (`along`); at 13 lags there are no registers left for
   that and it costs time. Two steps to a group of MD5 (`unit`) is best; eight is 5 to 8% slower at level 5.
+- On ARM the four are two and two (`autocorrelation_two_lags`): with 32 registers the last 13 samples stay
+  in them beside the sums, so a step loads one row. The MD5 isn't woven in there: that made the small
+  cores 10 to 17% slower, and the large ones 3 to 6% at level 8. Only large cores with up to 9 lags (level 5) keep the
+  pairs with the MD5 between. `arrangement` picks per frame, by `in_order`
+  ([src/flac/cores.rs](src/flac/cores.rs), which WavPack asks too). Partition sums and Rice parameters are in NEON.
+  Cycles against the version before 2026-12-23's x86 work: A76 level 8 10% fewer at 16-bit and 5% at 24-bit, level 5
+  the same; A55 20 and 12%, level 5 15 and 11%, level 3 10%. A lone pair, as in stereo without mid and side, goes
+  through the same kernel there (`Arrangement::two`). Not run on the phone's cores.
 - Zen 4 (2026-12-23), time against the version before: level 8 23% less at 16-bit and 20% at 24-bit, level 5 7
   and 5%, level 0 the same. AVX-512 is used for the 24-bit residuals (VNNI, 2%) and the fixed
   predictors' estimate (2% at level 5). VNNI for 16-bit residuals gains nothing. Not timed on a Zen 2.
