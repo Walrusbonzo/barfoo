@@ -18,6 +18,8 @@
 use super::super::bitreader::{BitReader, RiceError};
 use super::super::crc::crc8;
 use super::restore;
+#[cfg(target_arch = "aarch64")]
+use super::arm;
 #[cfg(target_arch = "x86_64")]
 use super::x86;
 use super::FrameErrorKind;
@@ -437,6 +439,12 @@ pub(super) fn undo_predictions(
             return unsafe { undo_predictions_v3(frames, wide) };
         }
     }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if !portable {
+            return undo_frames_neon(frames, wide);
+        }
+    }
     let _ = portable;
     undo_predictions_baseline(frames, wide)
 }
@@ -712,11 +720,11 @@ fn undo_frames_one_channel_at_a_time(frames: &mut [ReadFrame<'_>], wide: &mut [i
 
 /// The fixed predictors of order 1 to 4 written as linear predictors with a shift of 0. In
 /// wrapping arithmetic they give what [`restore::fixed_restore`] gives.
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 const FIXED_AS_LPC: [[i32; 4]; 5] = [[0; 4], [1, 0, 0, 0], [2, -1, 0, 0], [3, -3, 1, 0], [4, -6, 4, -1]];
 
 /// How a subframe's prediction can be undone alongside others'.
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SumWidth {
     /// 32-bit sums.
@@ -728,7 +736,7 @@ enum SumWidth {
 }
 
 /// A channel whose prediction can be undone by the vector kernels, alongside others.
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 struct Lane<'a> {
     data: &'a mut [i32],
     coefficients: &'a [i32],
@@ -736,7 +744,7 @@ struct Lane<'a> {
     width: SumWidth,
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 impl<'a> Lane<'a> {
     /// The channel of `plan` as the kernels take it. `Err` gives the samples back if the
     /// subframe has no prediction to undo or needs the 33-bit path.
@@ -765,6 +773,12 @@ impl<'a> Lane<'a> {
         }
     }
 
+    #[cfg(target_arch = "aarch64")]
+    fn channel(self) -> arm::Channel<'a> {
+        arm::Channel { data: self.data, coefficients: self.coefficients, shift: self.shift }
+    }
+
+    #[cfg(target_arch = "x86_64")]
     fn channel(self) -> x86::Channel<'a> {
         x86::Channel { data: self.data, coefficients: self.coefficients, shift: self.shift }
     }
@@ -774,8 +788,8 @@ impl<'a> Lane<'a> {
     fn alone(self) {
         match self.width {
             SumWidth::Either => restore::fixed_restore(self.data, self.coefficients.len()),
-            SumWidth::Wide => restore::lpc_restore_wide(self.data, self.coefficients, self.shift, true),
-            SumWidth::Narrow => restore::lpc_restore(self.data, self.coefficients, self.shift, true),
+            SumWidth::Wide => restore::lpc_restore_wide(self.data, self.coefficients, self.shift, cfg!(target_arch = "x86_64")),
+            SumWidth::Narrow => restore::lpc_restore(self.data, self.coefficients, self.shift, cfg!(target_arch = "x86_64")),
         }
     }
 }
@@ -895,6 +909,54 @@ fn undo_frames_avx2(frames: &mut [ReadFrame<'_>], wide: &mut [i64]) -> bool {
         let wide: &mut [i64] = if index == 0 { &mut *wide } else { &mut [] };
         let bits = frame.bits;
         for (plan, out) in bits.plans[..bits.channels].iter().zip(frame.samples.chunks_exact_mut(bits.blocksize.max(1))) {
+            let in_wide = put_back_wasted_bits(plan, out, wide);
+            wide_side |= in_wide && index == 0;
+        }
+    }
+    wide_side
+}
+
+/// The second pass with the NEON kernel: a frame's channels two at a time, each with the next,
+/// where their sums have the same width. The wide buffer belongs to the first frame.
+#[cfg(target_arch = "aarch64")]
+fn undo_frames_neon(frames: &mut [ReadFrame<'_>], wide: &mut [i64]) -> bool {
+    let mut wide_side = false;
+    for (index, frame) in frames.iter_mut().enumerate() {
+        let wide: &mut [i64] = if index == 0 { &mut *wide } else { &mut [] };
+        let bits = frame.bits;
+        let blocksize = bits.blocksize.max(1);
+        let mut waiting: Option<Lane<'_>> = None;
+        for (plan, out) in bits.plans[..bits.channels].iter().zip(frame.samples.chunks_exact_mut(blocksize)) {
+            let lane = match Lane::new(plan, out) {
+                Ok(lane) if lane.coefficients.len() <= arm::MAX_ORDER => lane,
+                Ok(lane) => {
+                    lane.alone();
+                    continue;
+                }
+                Err(out) => {
+                    undo_prediction::<false>(plan, out, wide);
+                    continue;
+                }
+            };
+            let Some(before) = waiting.take() else {
+                waiting = Some(lane);
+                continue;
+            };
+            // A fixed predictor can ride with a linear one of either width. Two of them are
+            // quicker one after the other: each is a few additions.
+            let width = if before.width == SumWidth::Either { lane.width } else { before.width };
+            let agree = [before.width, lane.width].iter().all(|&w| w == width || w == SumWidth::Either);
+            if agree && width != SumWidth::Either {
+                arm::lpc_restore_pair([before.channel(), lane.channel()], width == SumWidth::Wide);
+            } else {
+                before.alone();
+                waiting = Some(lane);
+            }
+        }
+        if let Some(lane) = waiting {
+            lane.alone();
+        }
+        for (plan, out) in bits.plans[..bits.channels].iter().zip(frame.samples.chunks_exact_mut(blocksize)) {
             let in_wide = put_back_wasted_bits(plan, out, wide);
             wide_side |= in_wide && index == 0;
         }

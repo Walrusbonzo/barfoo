@@ -231,6 +231,10 @@ impl<'a> Words<'a> {
             // SAFETY: the processor has what it is compiled for.
             return unsafe { super::x86::read_words::<N>(self, frames) };
         }
+        #[cfg(target_arch = "aarch64")]
+        if super::arm::neon() {
+            return super::arm::read_words::<N>(self, frames);
+        }
         self.read_any::<N>(frames, 0)
     }
     /// `read`, of whose first frame `have` samples are there already.
@@ -390,6 +394,10 @@ impl Entropy {
             return unsafe {
                 if n == 1 { super::x86::write_one(self, frames) } else { super::x86::write_two(self, frames) }
             };
+        }
+        #[cfg(target_arch = "aarch64")]
+        if n == 2 && super::arm::neon() {
+            return super::arm::write_two(self, frames);
         }
         if n == 1 { self.write::<1, [[u32; 3]; 2]>(frames) } else { self.write::<2, [[u32; 3]; 2]>(frames) }
     }

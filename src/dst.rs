@@ -8,14 +8,20 @@
 //! Every bit of every channel is predicted from the 128 bits before it by a filter, and an
 //! arithmetic decoder says whether the prediction was right. Nearly all the time goes on
 //! that, in `stretch`. The prediction is split in two: the sixteen newest bits go through
-//! lookup tables, and the 112 before them are multiplied with the filter's coefficients as
-//! vectors, a few bits ahead of the decoder. There are two versions of it, chosen when the
-//! program runs: one in assembly (`x86`) for x86 CPUs with AVX2, and one in Rust that asks
-//! nothing of the CPU, which is also what other architectures get. `dstbench` in main.rs
-//! times them.
+//! lookup tables, and what the 112 before them come to is added up beforehand, four bits at a
+//! time (`Rows`), while the CPU waits for the arithmetic decoder. There are three versions of
+//! the loop, chosen when the program runs: one in assembly (`x86`) for x86 CPUs with AVX2, one
+//! in assembly for 64-bit ARM (`arm`), and one in Rust that asks nothing of the CPU.
+//! `dstbench` in main.rs times them.
 
+#[cfg(target_arch = "aarch64")]
+mod arm;
+#[cfg(target_arch = "aarch64")]
+use arm as asm;
 #[cfg(target_arch = "x86_64")]
 mod x86;
+#[cfg(target_arch = "x86_64")]
+use x86 as asm;
 
 use anyhow::{bail, Result};
 
@@ -38,18 +44,17 @@ const MAX_CHANNELS: usize = 6;
 const LAGS: usize = 128;
 /// The newest bits of a channel are predicted from lookup tables, a byte at a time.
 const NEAR: usize = 16;
-/// The bits before those are predicted by multiplying them with the coefficients directly.
+/// The bits before those are predicted from sums made as the bits come in: see `Rows`.
 const FAR: usize = LAGS - NEAR;
 /// How many bits a channel's sample buffer takes before its contents are moved back down.
 const WINDOW: usize = 512;
-/// The far parts of the predictions are worked out this many bits at a time,
+/// Bits are added to those sums this many at a time.
 const GROUP: usize = 4;
-/// and this many bits ahead of the bit being decoded. A far part reads bits from `NEAR` back,
-/// so one worked out this far ahead reads only bits decoded more than a `GROUP` ago, which
-/// are in the sample buffer by then.
-const AHEAD: usize = 8;
-/// How far past the window the far parts worked out ahead can reach.
-const SPILL: usize = AHEAD + GROUP;
+/// How many predictions, from `NEAR` past the first bit of a group on, have a part made up of
+/// the group's bits: `FAR + GROUP`, rounded up to whole vectors.
+const REACH: usize = FAR + 8;
+/// How far past the window the sums can reach.
+const SPILL: usize = LAGS;
 /// Zeros put after a frame's code, so that whole words can be read up to its end.
 const PADDING: usize = 16;
 
@@ -153,6 +158,8 @@ pub struct DstDecoder {
     /// Per filter, what the arithmetic decoder's bit loop reads: see `ChanWork`.
     near: Vec<[[i16; 256]; 2]>,
     far: Vec<[i16; FAR]>,
+    /// Per filter: see `Rows`.
+    rows: Vec<Rows>,
     /// Per probability table, likewise.
     p_code: Vec<[u64; AC_HISMAX]>,
     work: Box<Work>,
@@ -183,6 +190,7 @@ impl DstDecoder {
             half_prob: vec![false; channels],
             near: vec![[[0; 256]; 2]; 2 * channels],
             far: vec![[0; FAR]; 2 * channels],
+            rows: vec![Rows([[0; LAGS]; 16]); 2 * channels],
             p_code: vec![[0; AC_HISMAX]; 2 * channels],
             work: Box::new(Work::new()),
             padded: Vec::new(),
@@ -479,6 +487,7 @@ impl DstDecoder {
             for (m, v) in self.far[f].iter_mut().enumerate() {
                 *v = coef[LAGS - 1 - m];
             }
+            self.rows[f].fill(&self.far[f]);
         }
         // And for each probability table: the probabilities placed where the decoder's
         // arithmetic wants them. Entries past the table's length repeat its last one, which is
@@ -504,8 +513,8 @@ impl DstDecoder {
         let work = &mut *self.work;
         work.at = 0;
         work.near = [0xaaaa; MAX_CHANNELS];
-        for chan in &mut work.ch[..ch_count] {
-            for (m, v) in chan.samples[..LAGS].iter_mut().enumerate() {
+        for samples in &mut work.samples[..ch_count] {
+            for (m, v) in samples[..LAGS].iter_mut().enumerate() {
                 *v = if m % 2 == 0 { 1 } else { -1 };
             }
         }
@@ -544,24 +553,28 @@ impl DstDecoder {
                 let first = held[ch].0 == usize::MAX;
                 if first || held[ch].0 != f {
                     chan.near = self.near[f];
+                    #[cfg(target_arch = "aarch64")]
+                    chan.arm.set_near(&self.near[f]);
                     chan.far = self.far[f];
-                    chan.far_used = self.pred_order[f] > NEAR;
+                    work.rows[ch] = &raw const self.rows[f];
+                    chan.sums_current = false;
                 }
                 if first || held[ch].1 != table {
                     chan.p = table.map_or(HALF, |t| self.p_code[t]);
+                    #[cfg(target_arch = "aarch64")]
+                    chan.arm.set_p(&chan.p);
                 }
                 held[ch] = (f, table);
             }
+            let rows: [&Rows; MAX_CHANNELS] = std::array::from_fn(|ch| &self.rows[if ch < ch_count { held[ch].0 } else { 0 }]);
             // One copy of the loop per channel count.
             macro_rules! go {
                 ($($n:literal)*) => {
                     match ch_count {
                         $($n => {
                             ac = match tier {
-                                // Safety: the tier says the CPU has the features this is built for.
-                                #[cfg(target_arch = "x86_64")]
-                                Tier::Avx2 => unsafe { stretch_avx2::<$n>(ac, work, out, start, end) },
-                                _ => stretch::<$n, PLAIN>(ac, work, out, start, end),
+                                Tier::Plain => stretch::<$n, false>(ac, work, &rows, out, start, end),
+                                _ => stretch::<$n, true>(ac, work, &rows, out, start, end),
                             };
                         })*
                         _ => unreachable!(),
@@ -591,21 +604,22 @@ struct ChanWork {
     p: [u64; AC_HISMAX],
     /// The filter's other coefficients, the one for the oldest bit first.
     far: [i16; FAR],
-    /// Whether any of `far` is not zero.
-    far_used: bool,
-    /// The far parts of the predictions, by step of the window. They are worked out up to
-    /// `SPILL` steps ahead; what lies past the window moves to its start with the samples.
-    sums: [i16; WINDOW + SPILL],
-    /// Every bit as +1 or -1, oldest first. At step `at` of the window, `samples[at..]`
-    /// starts with the bit `LAGS` back and the bit about to be decoded goes in
-    /// `samples[at + LAGS]`. After `WINDOW` steps the last `LAGS` are moved to the start.
-    samples: [i16; LAGS + WINDOW],
+    /// Whether `sums` were worked out with this filter.
+    sums_current: bool,
+    /// The bits of the group before the one in progress, the newest lowest. For the version in
+    /// Rust.
+    last_group: u8,
+    /// The tables again, placed as the ARM version wants them.
+    #[cfg(target_arch = "aarch64")]
+    arm: arm::Tables,
 }
 
-/// What the bit loop works on. The fields up to `groups`, `most` and `table` are for the
-/// assembly version, which keeps the arithmetic decoder here between runs.
+/// What the bit loop works on. The fields up to `rows`, `most` and `table` are for the
+/// assembly versions, which keep the arithmetic decoder here between runs.
 #[repr(C, align(64))]
 struct Work {
+    /// `SAMPLES`.
+    table: [[i16; GROUP]; 16],
     /// `Ac::a`, `Ac::v` and `Ac::valid`.
     a: u64,
     v: u64,
@@ -619,12 +633,19 @@ struct Work {
     at: u64,
     /// How many groups to decode.
     groups: u64,
+    /// The rows of each channel's filter.
+    rows: [*const Rows; MAX_CHANNELS],
     /// The newest bits of each channel as bits, bit 0 the newest.
     near: [u32; MAX_CHANNELS],
-    /// The highest index into `ChanWork::p`.
-    most: u32,
-    /// `SAMPLES`.
-    table: [[i16; GROUP]; 16],
+    /// The highest index into `ChanWork::p`. Its size keeps what follows on whole words.
+    most: u64,
+    /// The far parts of each channel's predictions, by step of the window. They are complete
+    /// at least a group ahead; what lies past the window moves to its start with the samples.
+    sums: [[i16; WINDOW + SPILL]; MAX_CHANNELS],
+    /// Every bit as +1 or -1, oldest first. At step `at` of the window, a channel's
+    /// `samples[at..]` starts with the bit `LAGS` back and the bit about to be decoded goes in
+    /// `samples[at + LAGS]`. After `WINDOW` steps the last `LAGS` are moved to the start.
+    samples: [[i16; LAGS + WINDOW]; MAX_CHANNELS],
     ch: [ChanWork; MAX_CHANNELS],
 }
 
@@ -634,11 +655,13 @@ impl Work {
             near: [[0; 256]; 2],
             p: [0; AC_HISMAX],
             far: [0; FAR],
-            far_used: false,
-            sums: [0; WINDOW + SPILL],
-            samples: [0; LAGS + WINDOW],
+            sums_current: false,
+            last_group: 0,
+            #[cfg(target_arch = "aarch64")]
+            arm: arm::Tables::new(),
         };
         Work {
+            table: SAMPLES,
             a: 0,
             v: 0,
             valid: 0,
@@ -647,9 +670,11 @@ impl Work {
             out: 0,
             at: 0,
             groups: 0,
+            rows: [std::ptr::null(); MAX_CHANNELS],
             near: [0; MAX_CHANNELS],
-            most: AC_HISMAX as u32 - 1,
-            table: SAMPLES,
+            most: AC_HISMAX as u64 - 1,
+            sums: [[0; WINDOW + SPILL]; MAX_CHANNELS],
+            samples: [[0; LAGS + WINDOW]; MAX_CHANNELS],
             ch: [chan; MAX_CHANNELS],
         }
     }
@@ -719,62 +744,46 @@ impl Ac<'_> {
     }
 }
 
-/// The far parts of `GROUP` predictions in a row. `bits[k..]` starts with the bits that
-/// prediction `k` multiplies with `coef`.
+/// What each value of a group's four bits adds to the far parts of the `REACH` predictions it
+/// has a part in, the first of them being the one `NEAR` past the group's first bit.
 ///
-/// This is the form for any CPU. The sums are kept in sixteen bits, which they fit (at most
-/// `FAR` coefficients of nine bits each), because that is what compilers turn into the
-/// plainest vector code: one multiply and one add for each eight or sixteen coefficients.
-#[inline(always)]
-fn far_plain(bits: &[i16; GROUP + FAR - 1], coef: &[i16; FAR], out: &mut [i16; GROUP]) {
-    const { assert!(FAR * 256 <= i16::MAX as usize) };
-    for (k, out) in out.iter_mut().enumerate() {
-        let bits: &[i16; FAR] = bits[k..k + FAR].try_into().unwrap();
-        *out = bits.iter().zip(coef).fold(0i16, |sum, (b, c)| sum.wrapping_add(b.wrapping_mul(*c)));
+/// The far parts can be worked out from either end: a prediction at a time, multiplying the
+/// `FAR` bits before it with the coefficients; or a group of bits at a time, adding to every
+/// prediction that will want them. The second takes one addition where the first takes
+/// `GROUP` multiplications and additions, since four bits have only sixteen values, and all
+/// their products can be summed beforehand.
+///
+/// Only the first `REACH` numbers of a row are used; the rest make its size a power of two.
+#[derive(Clone)]
+#[repr(C, align(64))]
+struct Rows([[i16; LAGS]; 16]);
+
+impl Rows {
+    fn fill(&mut self, far: &[i16; FAR]) {
+        for (row, samples) in self.0.iter_mut().zip(&SAMPLES) {
+            *row = [0; LAGS];
+            for (m, sample) in samples.iter().enumerate() {
+                // Bit `m` of the group is `NEAR + 1` bits before the prediction `m + 1` on from
+                // the first, and that is the distance of the last coefficient in `far`.
+                for (sum, coef) in row[m + 1..].iter_mut().zip(far.iter().rev()) {
+                    *sum += coef * sample;
+                }
+            }
+        }
     }
 }
 
-/// Four predictions, each as eight partial sums, added up and stored.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-#[inline]
-fn store_sums(partial: [std::arch::x86_64::__m256i; GROUP], out: &mut [i16; GROUP]) {
-    use std::arch::x86_64::*;
-    // Two rounds of adding neighbours leave, in each half, the four predictions' sums over
-    // that half.
-    let sums = _mm256_hadd_epi32(_mm256_hadd_epi32(partial[0], partial[1]), _mm256_hadd_epi32(partial[2], partial[3]));
-    let sums = _mm_add_epi32(_mm256_castsi256_si128(sums), _mm256_extracti128_si256::<1>(sums));
-    // Safety: four i16, which is all of `out`.
-    unsafe { _mm_storel_epi64(out.as_mut_ptr().cast(), _mm_packs_epi32(sums, sums)) };
-}
-
-/// `far_plain` with AVX2: sixteen bits at a time.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-#[inline]
-fn far_avx2(bits: &[i16; GROUP + FAR - 1], coef: &[i16; FAR], out: &mut [i16; GROUP]) {
-    use std::arch::x86_64::*;
-    const { assert!(FAR == 7 * 16 && GROUP == 4) };
-    // Safety: every load is of sixteen i16 inside `bits` or `coef`.
-    unsafe {
-        let c = coef.as_ptr().cast::<__m256i>();
-        let (c0, c1, c2, c3) = (_mm256_loadu_si256(c), _mm256_loadu_si256(c.add(1)), _mm256_loadu_si256(c.add(2)), _mm256_loadu_si256(c.add(3)));
-        let (c4, c5, c6) = (_mm256_loadu_si256(c.add(4)), _mm256_loadu_si256(c.add(5)), _mm256_loadu_si256(c.add(6)));
-        macro_rules! partial {
-            ($k:expr) => {{
-                let b = bits.as_ptr().add($k).cast::<__m256i>();
-                let lo = _mm256_add_epi32(
-                    _mm256_add_epi32(_mm256_madd_epi16(c0, _mm256_loadu_si256(b)), _mm256_madd_epi16(c1, _mm256_loadu_si256(b.add(1)))),
-                    _mm256_add_epi32(_mm256_madd_epi16(c2, _mm256_loadu_si256(b.add(2))), _mm256_madd_epi16(c3, _mm256_loadu_si256(b.add(3)))),
-                );
-                let hi = _mm256_add_epi32(
-                    _mm256_add_epi32(_mm256_madd_epi16(c4, _mm256_loadu_si256(b.add(4))), _mm256_madd_epi16(c5, _mm256_loadu_si256(b.add(5)))),
-                    _mm256_madd_epi16(c6, _mm256_loadu_si256(b.add(6))),
-                );
-                _mm256_add_epi32(lo, hi)
-            }};
-        }
-        store_sums([partial!(0), partial!(1), partial!(2), partial!(3)], out);
+/// Works out the sums for the next `count` steps from step `at` of the window on directly, from
+/// the samples, as far as the bits before the group in progress make them up. With `count`
+/// `LAGS`, that is what `stretch` would have left had it used this filter from the start.
+#[inline(never)]
+fn whole_sums(sums: &mut [i16; WINDOW + SPILL], samples: &[i16; LAGS + WINDOW], far: &[i16; FAR], at: usize, count: usize) {
+    // The groups added in by now: all before the one in progress, or, at the start of a group,
+    // all but the last, which is added during this one.
+    let known = if at % GROUP == 0 { at + LAGS - GROUP } else { at / GROUP * GROUP + LAGS };
+    for (t, sum) in (at..).zip(&mut sums[at..at + count]) {
+        let bits = &samples[t.min(known)..known.min(t + FAR)];
+        *sum = bits.iter().zip(far).map(|(b, c)| b * c).sum();
     }
 }
 
@@ -784,14 +793,12 @@ enum Tier {
     /// Rust, with nothing beyond what every CPU of the target has.
     Plain,
     /// Assembly for whole groups, with AVX2 and the bit-manipulation instructions.
-    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    #[cfg(target_arch = "x86_64")]
     Avx2,
+    /// Assembly for whole groups, with NEON, which every 64-bit ARM CPU has.
+    #[cfg(target_arch = "aarch64")]
+    Neon,
 }
-
-/// The tiers as the number `stretch` is built for.
-const PLAIN: u8 = 0;
-#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
-const AVX2: u8 = 1;
 
 impl Tier {
     /// The tiers this CPU can run, best first.
@@ -801,6 +808,8 @@ impl Tier {
         if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("bmi1") && is_x86_feature_detected!("bmi2") && is_x86_feature_detected!("lzcnt") {
             tiers.push(Tier::Avx2);
         }
+        #[cfg(target_arch = "aarch64")]
+        tiers.push(Tier::Neon);
         tiers.push(Tier::Plain);
         tiers
     }
@@ -817,59 +826,62 @@ impl Tier {
 }
 
 /// Decode bits `start..end` of every channel into `out`, a byte for each eight bits.
-/// `TIER`: the instructions to use, which the caller must have been built with.
+/// `ASM`: leave whole groups to the assembly, which this CPU must be able to run.
 #[inline(always)]
-fn stretch<'a, const N: usize, const TIER: u8>(ac: Ac<'a>, work: &mut Work, out: &mut [u8], start: usize, end: usize) -> Ac<'a> {
+fn stretch<'a, const N: usize, const ASM: bool>(ac: Ac<'a>, work: &mut Work, rows: &[&Rows; MAX_CHANNELS], out: &mut [u8], start: usize, end: usize) -> Ac<'a> {
     let mut at = work.at as usize;
     assert!(end.div_ceil(8) * N <= out.len() && at <= WINDOW);
-    const { assert!(WINDOW % 8 == 0 && WINDOW % GROUP == 0 && 8 % GROUP == 0 && AHEAD % GROUP == 0 && AHEAD + GROUP <= NEAR) };
-    // What `look_ahead` reads ends inside the samples, wherever in the window it starts.
-    const { assert!(AHEAD + GROUP + FAR - 1 <= LAGS) };
+    const { assert!(WINDOW % 8 == 0 && WINDOW % GROUP == 0 && 8 % GROUP == 0) };
     // Bit numbers and window steps agree on where groups and bytes end.
     assert!(at % 8 == start % 8);
     // Everything the bit loop changes at every bit is a local, so that it stays in registers.
     let mut ac = ac;
     let mut near: [u32; N] = work.near[..N].try_into().unwrap();
-    // The far parts stay zero for a filter without far coefficients.
-    for chan in &mut work.ch[..N] {
-        if !chan.far_used {
-            chan.sums = [0; WINDOW + SPILL];
-        }
-    }
-    // The far parts of channel `ch` for the group of bits that starts at step `first` of the
-    // window, a multiple of `GROUP` no further ahead than `AHEAD`. They read bits decoded
-    // before the group in progress, which are in the sample buffer, and none of this waits
-    // for the arithmetic decoder.
-    macro_rules! look_ahead {
-        ($ch:expr, $first:expr) => {
-            if work.ch[$ch].far_used {
-                let chan = &mut work.ch[$ch];
-                // Safety: `first` is at most `AHEAD` past a step below or at `WINDOW`, so these
-                // end before the sample that step itself writes or would write, and the sums
-                // before the end of theirs.
-                let (older, sums): (&[i16; GROUP + FAR - 1], &mut [i16; GROUP]) =
-                    unsafe { (&*chan.samples.as_ptr().add($first).cast(), &mut *chan.sums.as_mut_ptr().add($first).cast()) };
-                match TIER {
-                    // Safety: `TIER` says the caller was built with AVX2.
-                    #[cfg(target_arch = "x86_64")]
-                    AVX2 => unsafe { far_avx2(older, &chan.far, sums) },
-                    _ => far_plain(older, &chan.far, sums),
-                }
+    // The version in Rust and some of the others keep all the sums up to date with `Rows`. The
+    // rest work out a few whole ones ahead of each group, and leave them behind for the next.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    let rows_kept = !ASM || asm::KEEPS_SUMS;
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    let rows_kept = true;
+    macro_rules! whole_sums {
+        () => {
+            for ch in 0..N {
+                whole_sums(&mut work.sums[ch], &work.samples[ch], &work.ch[ch].far, at, NEAR - GROUP);
             }
         };
     }
-    // The far parts that the loop would have worked out before `at`, had it been running
-    // with these filters.
-    for group in 0..=AHEAD / GROUP {
-        for ch in 0..N {
-            look_ahead!(ch, at / GROUP * GROUP + group * GROUP);
+    for (ch, near) in near.iter().enumerate() {
+        let chan = &mut work.ch[ch];
+        chan.last_group = *near as u8;
+        if rows_kept && !std::mem::replace(&mut chan.sums_current, true) {
+            whole_sums(&mut work.sums[ch], &work.samples[ch], &chan.far, at, LAGS);
         }
+    }
+    if !rows_kept {
+        whole_sums!();
+    }
+    // Adds the group of channel `ch`'s bits that ended before step `first` of the window to the
+    // sums it has a part in. The first of those is wanted at `first + NEAR - GROUP`, so any
+    // time in the group from `first` on will do.
+    macro_rules! add_group {
+        ($ch:expr, $first:expr) => {
+            let row = &rows[$ch].0[(work.ch[$ch].last_group & 15) as usize];
+            // Safety: `first` is at most `WINDOW - GROUP`, so these end inside the sums.
+            const { assert!(NEAR - 2 * GROUP + REACH <= SPILL) };
+            let sums: &mut [i16; REACH] = unsafe { &mut *work.sums[$ch].as_mut_ptr().add($first + NEAR - GROUP).cast() };
+            let (sums, new) = sums.split_at_mut(FAR);
+            for (sum, add) in sums.iter_mut().zip(&row[..FAR]) {
+                *sum = sum.wrapping_add(*add);
+            }
+            // The last have had nothing added yet: what is there is left over.
+            new.copy_from_slice(&row[FAR..REACH]);
+        };
     }
     let mut bit_nr = start;
     // One step: a bit of every channel. `$last`: it ends a group, so the group's samples are
-    // due. `$k`: its place in a whole group, during which the far parts of the group `AHEAD`
-    // on are worked out, one channel's after every fourth bit. Spread like that they fill the
-    // time the CPU spends waiting for the arithmetic decoder.
+    // due. `$k`: its place in a whole group, during which the group before is added to the
+    // sums, one channel's after every fourth bit. Spread like that the additions fill the time
+    // the CPU spends waiting for the arithmetic decoder.
     macro_rules! step {
         ($last:expr, $k:expr) => {{
             // Written out for each channel, not looped over, so that each copy has its
@@ -888,7 +900,7 @@ fn stretch<'a, const N: usize, const TIER: u8>(ac: Ac<'a>, work: &mut Work, out:
             if $ch < N {
                 let chan = &mut work.ch[$ch];
                 let h = near[$ch];
-                let predict = chan.sums[at].wrapping_add(chan.near[1][(h >> 8) as u8 as usize]).wrapping_add(chan.near[0][h as u8 as usize]);
+                let predict = work.sums[$ch][at].wrapping_add(chan.near[1][(h >> 8) as u8 as usize]).wrapping_add(chan.near[0][h as u8 as usize]);
                 let idx = (predict.unsigned_abs() as u32 >> AC_QSTEP).min(AC_HISMAX as u32 - 1);
                 // The decoded bit says whether the prediction was wrong. Only it waits for the
                 // arithmetic decoder; the prediction is put in place before.
@@ -899,7 +911,8 @@ fn stretch<'a, const N: usize, const TIER: u8>(ac: Ac<'a>, work: &mut Work, out:
                     // step's is inside the channel's samples. `bit_nr < end`, so by the
                     // assertion above its byte is inside `out`.
                     unsafe {
-                        *chan.samples.as_mut_ptr().add(at + LAGS + 1 - GROUP).cast() = SAMPLES[(near[$ch] & 15) as usize];
+                        *work.samples[$ch].as_mut_ptr().add(at + LAGS + 1 - GROUP).cast() = SAMPLES[(near[$ch] & 15) as usize];
+                        chan.last_group = near[$ch] as u8;
                         if bit_nr % 8 == 7 {
                             // The eight newest bits are a finished byte, oldest bit first.
                             *out.as_mut_ptr().add((bit_nr >> 3) * N + $ch) = near[$ch] as u8;
@@ -910,8 +923,8 @@ fn stretch<'a, const N: usize, const TIER: u8>(ac: Ac<'a>, work: &mut Work, out:
                     // The group's bits number from 0 to `GROUP * N`, so this comes to every
                     // channel once.
                     let bit: usize = k * N + $ch;
-                    if bit % GROUP == (N > 1) as usize && bit / GROUP < N {
-                        look_ahead!(bit / GROUP, at - k + AHEAD);
+                    if rows_kept && bit % GROUP == (N > 1) as usize && bit / GROUP < N {
+                        add_group!(bit / GROUP, at - k);
                     }
                 }
             }
@@ -919,15 +932,15 @@ fn stretch<'a, const N: usize, const TIER: u8>(ac: Ac<'a>, work: &mut Work, out:
     }
     while bit_nr < end {
         if at == WINDOW {
-            for chan in &mut work.ch[..N] {
-                chan.samples.copy_within(WINDOW.., 0);
-                chan.sums.copy_within(WINDOW.., 0);
+            for ch in 0..N {
+                work.samples[ch].copy_within(WINDOW.., 0);
+                work.sums[ch].copy_within(WINDOW.., 0);
             }
             at = 0;
         }
         if at % GROUP == 0 && end - bit_nr >= GROUP {
-            #[cfg(target_arch = "x86_64")]
-            if TIER == AVX2 {
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+            if ASM && N >= asm::MIN_CHANNELS && ac.byte + asm::MARGIN <= ac.data.len() {
                 // As many whole groups as the stretch and the window have, in assembly.
                 let groups = (end - bit_nr).min(WINDOW - at) / GROUP;
                 if ac.valid == 64 {
@@ -938,19 +951,27 @@ fn stretch<'a, const N: usize, const TIER: u8>(ac: Ac<'a>, work: &mut Work, out:
                 }
                 let code = ac.data.as_ptr().expose_provenance();
                 (work.a, work.v, work.valid) = (ac.a, ac.v, ac.valid as u64);
-                (work.next, work.last) = (code + ac.byte, code + ac.data.len() - 8);
+                (work.next, work.last) = (code + ac.byte, code + ac.data.len() - asm::MARGIN);
                 work.out = out[(bit_nr >> 3) * N..].as_mut_ptr().expose_provenance();
                 (work.at, work.groups) = (at as u64, groups as u64);
                 work.near[..N].copy_from_slice(&near);
-                // Safety: `TIER` says the CPU has the instructions. The groups end inside the
-                // window, and inside `out` by the assertion above. The code is followed by
-                // `PADDING` zeros, so there are eight bytes at `last`.
-                unsafe { x86::decode_groups::<N>(work) };
+                // Safety: `ASM` says the CPU has the instructions. The groups end inside the
+                // window, and inside `out` by the assertion above. `next` is at or before
+                // `last`, which has `MARGIN` bytes after it. `rows` are those of the filters.
+                unsafe { asm::decode_groups::<N>(work) };
                 (ac.a, ac.v, ac.valid, ac.byte) = (work.a, work.v, work.valid as u32, work.next - code);
                 near.copy_from_slice(&work.near[..N]);
-                at += groups * GROUP;
-                bit_nr += groups * GROUP;
+                // Near the end of the code it can stop early.
+                let done = groups - work.groups as usize;
+                at += done * GROUP;
+                bit_nr += done * GROUP;
+                for (chan, near) in work.ch.iter_mut().zip(near) {
+                    chan.last_group = near as u8;
+                }
                 continue;
+            }
+            if !rows_kept {
+                whole_sums!();
             }
             // A whole group, with nothing to test along the way.
             const { assert!(GROUP == 4) };
@@ -960,8 +981,12 @@ fn stretch<'a, const N: usize, const TIER: u8>(ac: Ac<'a>, work: &mut Work, out:
             step!(true, Some(3));
         } else {
             if at % GROUP == 0 {
-                for ch in 0..N {
-                    look_ahead!(ch, at + AHEAD);
+                if rows_kept {
+                    for ch in 0..N {
+                        add_group!(ch, at);
+                    }
+                } else {
+                    whole_sums!();
                 }
             }
             step!(at % GROUP == GROUP - 1, None::<usize>);
@@ -970,13 +995,6 @@ fn stretch<'a, const N: usize, const TIER: u8>(ac: Ac<'a>, work: &mut Work, out:
     work.near[..N].copy_from_slice(&near);
     work.at = at as u64;
     ac
-}
-
-/// `stretch` built for CPUs with AVX2 and the bit-manipulation instructions it gains from.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
-fn stretch_avx2<'a, const N: usize>(ac: Ac<'a>, work: &mut Work, out: &mut [u8], start: usize, end: usize) -> Ac<'a> {
-    stretch::<N, AVX2>(ac, work, out, start, end)
 }
 
 #[cfg(test)]

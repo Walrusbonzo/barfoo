@@ -33,12 +33,14 @@
 //! The routines the time goes into (autocorrelation, the predictors' residuals and estimates,
 //! Rice coding) are reached through a table, `frame::Kernels`, filled when the encoder is
 //! created: with portable code, or on an x86-64 processor that has AVX2 with the versions in
-//! `x86.rs`, found at run time. Both write the same bytes; [`Config::portable_code_only`]
-//! keeps to the portable ones.
+//! `x86.rs`, found at run time, or on a 64-bit ARM processor with those in `arm.rs`. All write
+//! the same bytes; [`Config::portable_code_only`] keeps to the portable ones.
 
 mod apodization;
 mod frame;
 mod framing;
+#[cfg(target_arch = "aarch64")]
+mod arm;
 #[cfg(target_arch = "x86_64")]
 mod x86;
 

@@ -123,7 +123,7 @@ impl Pass {
             return;
         }
         #[cfg(target_arch = "aarch64")]
-        if frames.len() >= 64 && passes.len() > 1 && steady {
+        if frames.len() >= 64 && passes.len() > 1 && super::arm::available() {
             // SAFETY: the lengths and weights are in range.
             unsafe { super::arm::passes::<ENCODE>(passes, frames, n) };
             return;
@@ -151,9 +151,11 @@ impl Pass {
             return unsafe { super::x86::fan::<COST, SUM>(passes, frames, n, limit) };
         }
         #[cfg(target_arch = "aarch64")]
-        if frames.len() >= 64 && passes.len() > 1 && Self::steady(passes, frames.len()) {
-            // SAFETY: the lengths and weights are in range.
-            return unsafe { super::arm::fan::<COST, SUM>(passes, frames, n, limit) };
+        if frames.len() >= 64 && passes.len() > 1 && super::arm::available() {
+            // SAFETY: the lengths are in range, and it sees to the weights.
+            if let Some(fan) = unsafe { super::arm::fan::<COST, SUM>(passes, frames, n, limit) } {
+                return fan;
+            }
         }
         let mut fan = Fan::default();
         let mut data = Vec::with_capacity(frames.len());

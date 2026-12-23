@@ -13,9 +13,15 @@
 //!   eax ebx ecx edx r12 r13 the newest bits of channels 0 to 5
 //!   rsi rdi rbp r11, ymm    scratch
 
-use super::{ChanWork, Work, GROUP, LAGS, NEAR};
+use super::{ChanWork, Work, GROUP, LAGS, NEAR, SPILL, WINDOW};
 use std::arch::naked_asm;
 use std::mem::{offset_of, size_of};
+
+/// The far parts of the predictions are worked out this many bits ahead of the group being
+/// decoded, all of a prediction at once. The rows that the other versions add up (`Rows`) take
+/// fewer instructions, but with six channels they are too much for a 32 KB first-level cache,
+/// which cost more than they saved (Zen 4: 3.4 ns a bit against 3.05).
+const AHEAD: usize = 8;
 
 /// A channel's newest bits, as 32 bits and as the low byte.
 macro_rules! newest {
@@ -99,7 +105,7 @@ macro_rules! part {
             "movzx edi, ", newest_byte!($c), "\n",
             "movzx esi, word ptr [r15 + rsi*2 + ", of!($c, "near1"), "]\n",
             "add si, word ptr [r15 + rdi*2 + ", of!($c, "near0"), "]\n",
-            "add si, word ptr [r15 + r14*2 + ", of!($c, "sums"), " + 2*", $k, "]\n",
+            "add si, word ptr [r15 + r14*2 + {sums} + ", $c, "*{sums_size} + 2*", $k, "]\n",
             // its size, in edi, and its sign as the newest bit,
             "mov edi, esi\n",
             "neg di\n",
@@ -133,12 +139,11 @@ macro_rules! part {
             "sub r10, r11\n",
         )
     };
-    // The far parts of channel `$c`'s predictions for the group `AHEAD` on: `far_avx2`.
+    // The far parts of channel `$c`'s predictions for the group `AHEAD` on. They read
+    // bits decoded before the group in progress, which are among the samples by then.
     (sums $c:tt) => {
         concat!(
-            "cmp byte ptr [r15 + ", of!($c, "far_used"), "], 0\n",
-            "je 3", $c, "f\n",
-            "lea rsi, [r15 + r14*2 + ", of!($c, "ahead_samples"), "]\n",
+            "lea rsi, [r15 + r14*2 + {ahead_samples} + ", $c, "*{samples_size}]\n",
             "vmovdqu ymm0, ymmword ptr [r15 + ", of!($c, "far"), "]\n",
             "vmovdqu ymm1, ymmword ptr [r15 + ", of!($c, "far"), " + 32]\n",
             "vmovdqu ymm2, ymmword ptr [r15 + ", of!($c, "far"), " + 64]\n",
@@ -156,8 +161,7 @@ macro_rules! part {
             "vextracti128 xmm9, ymm8, 1\n",
             "vpaddd xmm8, xmm8, xmm9\n",
             "vpackssdw xmm8, xmm8, xmm8\n",
-            "vmovq qword ptr [r15 + r14*2 + ", of!($c, "ahead_sums"), "], xmm8\n",
-            "3", $c, ":\n",
+            "vmovq qword ptr [r15 + r14*2 + {ahead_sums} + ", $c, "*{sums_size}], xmm8\n",
         )
     };
 }
@@ -184,7 +188,7 @@ macro_rules! groups {
                         "mov esi, ", newest!($c), "\n",
                         "and esi, 15\n",
                         "mov rsi, qword ptr [r15 + rsi*8 + {table}]\n",
-                        "mov qword ptr [r15 + r14*2 + ", of!($c, "new_samples"), "], rsi\n",
+                        "mov qword ptr [r15 + r14*2 + {new_samples} + ", $c, "*{samples_size}], rsi\n",
                     )*
                     "test r14b, 4\n",
                     "jz 5f\n",
@@ -222,11 +226,12 @@ macro_rules! groups {
                 near1 = const offset_of!(ChanWork, near) + 512,
                 p = const offset_of!(ChanWork, p),
                 far = const offset_of!(ChanWork, far),
-                far_used = const offset_of!(ChanWork, far_used),
-                sums = const offset_of!(ChanWork, sums),
-                ahead_sums = const offset_of!(ChanWork, sums) + 2 * super::AHEAD,
-                ahead_samples = const offset_of!(ChanWork, samples) + 2 * super::AHEAD,
-                new_samples = const offset_of!(ChanWork, samples) + 2 * LAGS,
+                sums = const offset_of!(Work, sums),
+                sums_size = const size_of::<[i16; WINDOW + SPILL]>(),
+                ahead_sums = const offset_of!(Work, sums) + 2 * AHEAD,
+                ahead_samples = const offset_of!(Work, samples) + 2 * AHEAD,
+                new_samples = const offset_of!(Work, samples) + 2 * LAGS,
+                samples_size = const size_of::<[i16; LAGS + WINDOW]>(),
             )
         }
     };
@@ -267,6 +272,13 @@ groups! { groups_6, 6: (0 1 2 3 4 5)
     [refill] [bit 0 3] [bit 1 3] [bit 2 3] [bit 3 3] [sums 5] [bit 4 3] [bit 5 3]
 }
 
+/// It leaves `Work::sums` right only for the next `AHEAD` steps,
+pub(super) const KEEPS_SUMS: bool = false;
+/// does any number of channels,
+pub(super) const MIN_CHANNELS: usize = 1;
+/// and reads up to the end of the code: eight bytes at a time.
+pub(super) const MARGIN: usize = 8;
+
 /// Decode `work.groups` groups of `N` channels, at least one.
 ///
 /// # Safety
@@ -277,7 +289,7 @@ groups! { groups_6, 6: (0 1 2 3 4 5)
 /// `N` bytes for every group that ends a byte.
 pub(super) unsafe fn decode_groups<const N: usize>(work: &mut Work) {
     // The numbers written into the code above.
-    const { assert!(GROUP == 4 && NEAR == 16 && super::FAR == 7 * 16 && super::AC_QSTEP == 3 && super::AC_HISMAX == 64) };
+    const { assert!(GROUP == 4 && NEAR == 16 && super::FAR == 7 * 16 && AHEAD + GROUP <= NEAR && super::AC_QSTEP == 3 && super::AC_HISMAX == 64) };
     debug_assert!(work.groups > 0 && work.at as usize % GROUP == 0 && work.at as usize + work.groups as usize * GROUP <= super::WINDOW);
     debug_assert!(work.valid < 64);
     // Safety: as the caller promises.

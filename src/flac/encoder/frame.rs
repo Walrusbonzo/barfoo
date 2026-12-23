@@ -144,6 +144,10 @@ impl Kernels {
         if !portable_code_only {
             super::x86::install(&mut kernels, max_lpc_order);
         }
+        #[cfg(target_arch = "aarch64")]
+        if !portable_code_only {
+            super::arm::install(&mut kernels, max_lpc_order);
+        }
         let _ = portable_code_only;
         kernels
     }

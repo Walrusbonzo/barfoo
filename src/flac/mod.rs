@@ -35,5 +35,5 @@ pub use format::{MetadataBlock, Picture, SeekPoint, StreamInfo, VorbisComment};
 /// audio of its own against a stream's.
 pub use md5::Md5;
 #[cfg(target_arch = "x86_64")]
-pub(crate) use md5::x86 as md5_groups;
+pub(crate) use md5::groups as md5_groups;
 pub(crate) use md5::Deferred;

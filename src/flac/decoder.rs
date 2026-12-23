@@ -60,7 +60,9 @@
 //! `unsafe` code is confined to calling the second copy after the processor has been asked
 //! (in the modules `frame` and `crc`), to calling the AVX-512 loop likewise, and to the
 //! unaligned loads and stores of the vector code through references to fixed-size arrays
-//! (in `x86` and `crc/x86`). Other architectures use the first copy's source.
+//! (in `x86` and `crc/x86`). Other architectures use the first copy's source, and 64-bit ARM
+//! with it NEON's version of the second pass, for two channels at once (the module `arm`), and
+//! of CRC-16 (`crc/arm`).
 //!
 //! Deliberate differences from libFLAC:
 //!
@@ -88,6 +90,8 @@ mod frame;
 mod input;
 mod output;
 mod restore;
+#[cfg(target_arch = "aarch64")]
+mod arm;
 #[cfg(target_arch = "x86_64")]
 mod x86;
 

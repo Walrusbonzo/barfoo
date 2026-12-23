@@ -11,9 +11,11 @@
 //! frame. Both process the most significant bit first and start from zero.
 //!
 //! CRC-16 has two implementations that give the same result: tables, for any processor, and
-//! carry-less multiplication (`crc/x86.rs`) for x86-64 processors that have it, chosen at run
+//! carry-less multiplication (`crc/x86.rs`, `crc/arm.rs`) for processors that have it, chosen at run
 //! time for inputs long enough to gain.
 
+#[cfg(target_arch = "aarch64")]
+mod arm;
 #[cfg(target_arch = "x86_64")]
 mod x86;
 
@@ -100,6 +102,14 @@ pub fn crc16_update(crc: u16, data: &[u8]) -> u16 {
             // SAFETY: `crc16_update_clmul` needs PCLMULQDQ and SSSE3, and the checks just made
             // say that this processor has both.
             return unsafe { x86::crc16_update_clmul(crc, data) };
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if data.len() >= arm::MIN_LENGTH && std::arch::is_aarch64_feature_detected!("aes") {
+            // SAFETY: `crc16_update_pmull` needs the "aes" feature, which PMULL on 64-bit
+            // numbers is part of, and the check just made says that this processor has it.
+            return unsafe { arm::crc16_update_pmull(crc, data) };
         }
     }
     crc16_update_portable(crc, data)

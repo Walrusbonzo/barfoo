@@ -14,6 +14,8 @@ use super::predict::Pass;
 /// Vectors of 32-bit lanes; two neighbours, a pair, are the channels of one predictor.
 pub(super) trait Vector: Copy {
     const PAIRS: usize;
+    /// Weights, and what is added to them, are kept shifted up by this much.
+    const SCALE: u32 = 0;
     unsafe fn load(p: *const i32) -> Self;
     unsafe fn store(self, p: *mut i32);
     unsafe fn add(self, o: Self) -> Self;
@@ -45,6 +47,30 @@ pub(super) trait Vector: Copy {
     /// `words::log` of the absolute values. Something of 6912 or more for 27 bits or more.
     unsafe fn size(self) -> Self;
     unsafe fn max(self, o: Self) -> Self;
+    /// `self + pred * w`, `w` being a weight, as `apply` has it.
+    #[inline(always)]
+    unsafe fn plus(self, pred: Self, w: Self) -> Self {
+        self.add(pred.apply(w))
+    }
+    #[inline(always)]
+    unsafe fn minus(self, pred: Self, w: Self) -> Self {
+        self.sub(pred.apply(w))
+    }
+    /// The weight `self` after a frame: `delta` further, or back where the signs differ.
+    #[inline(always)]
+    unsafe fn moved(self, delta: Self, a: Self, b: Self) -> Self {
+        self.add(delta.signed(a, b))
+    }
+    /// A weight as it is.
+    #[inline(always)]
+    unsafe fn unscaled(self) -> Self {
+        self
+    }
+    /// The predictions of terms 1, 17 and 18 from the last sample and what it rose by.
+    #[inline(always)]
+    unsafe fn near(self, rise: Self, near: Self, slope: Self, half: Self) -> Self {
+        self.double(half).and(near).add(rise.and(slope)).halve(half)
+    }
     /// See `steps`, for a processor that has a better way.
     #[inline(always)]
     unsafe fn steps<const G: usize, const ENCODE: bool, const CROSS: bool>(s: &mut State, frame: *mut [i32; 2], count: usize) {
@@ -103,6 +129,8 @@ pub(super) unsafe fn steps<V: Vector, const G: usize, const ENCODE: bool, const 
     let (delta, near, slope, half) = (get(&s.delta), get(&s.near), get(&s.slope), get(&s.half));
     let (cross, same, distant) = (get(&s.cross), get(&s.same), get(&s.distant));
     let (floor, limit) = (get(&s.floor), get(&s.limit));
+    let any = |r: &Row| -> [bool; G] { std::array::from_fn(|g| r[g * lanes..(g + 1) * lanes].iter().any(|&m| m != 0)) };
+    let (across, old) = (any(&std::array::from_fn(|i| s.cross[i] | s.same[i])), any(&s.distant));
     for row in 8..8 + count {
         let row = s.rows.as_mut_ptr().add(row).cast::<i32>();
         let entering = V::enter(frame);
@@ -110,31 +138,33 @@ pub(super) unsafe fn steps<V: Vector, const G: usize, const ENCODE: bool, const 
             let x = out[g].slide(if g == 0 { entering } else { out[g - 1] });
             let back = |n: usize| V::load(row.sub(n * LANES).add(g * lanes));
             let h = if ENCODE { back(1) } else { out[g] };
-            let mut pred = h.double(half[g]).and(near[g]).add(h.sub(back(2)).and(slope[g])).halve(half[g]);
-            let old = V::gather(row.cast(), &s.far[g * V::PAIRS..(g + 1) * V::PAIRS]);
-            pred = pred.or(old.and(distant[g]));
-            if CROSS {
+            let mut pred = h.near(h.sub(back(2)), near[g], slope[g], half[g]);
+            if old[g] {
+                pred = pred.or(V::gather(row.cast(), &s.far[g * V::PAIRS..(g + 1) * V::PAIRS]).and(distant[g]));
+            }
+            let across = CROSS && across[g];
+            if across {
                 pred = pred.or(h.swap().and(cross[g]));
             }
             let mut y;
             if ENCODE {
-                if CROSS {
+                if across {
                     pred = pred.or(x.swap().and(same[g]));
                 }
-                y = x.sub(pred.apply(weight[g]));
-                weight[g] = weight[g].add(delta[g].signed(y, pred));
+                y = x.minus(pred, weight[g]);
+                weight[g] = weight[g].moved(delta[g], y, pred);
                 x.store(row.add(g * lanes));
             } else {
-                y = x.add(pred.apply(weight[g]));
-                if CROSS {
+                y = x.plus(pred, weight[g]);
+                if across {
                     // The channel that follows the other's sample of the same frame.
                     pred = pred.or(y.swap().and(same[g]));
-                    y = y.blend(x.add(pred.apply(weight[g])), same[g]);
+                    y = y.blend(x.plus(pred, weight[g]), same[g]);
                 }
-                weight[g] = weight[g].add(delta[g].signed(x, pred));
+                weight[g] = weight[g].moved(delta[g], x, pred);
                 y.store(row.add(g * lanes));
             }
-            if CROSS {
+            if across {
                 weight[g] = weight[g].clamp(floor[g], limit[g]);
             }
             out[g] = y;
@@ -193,8 +223,8 @@ pub(super) unsafe fn run<V: Vector, const G: usize, const ENCODE: bool, const CR
         let next = count - 1 - p;
         for c in 0..n {
             let i = 2 * p + c;
-            s.weight[i] = pass.weights()[c];
-            s.delta[i] = pass.delta();
+            s.weight[i] = pass.weights()[c] << V::SCALE;
+            s.delta[i] = pass.delta() << V::SCALE;
             s.near[i] = -((term == 1 || term > 8) as i32);
             s.slope[i] = -((term > 8) as i32);
             s.half[i] = (term == 18) as i32;
@@ -202,7 +232,7 @@ pub(super) unsafe fn run<V: Vector, const G: usize, const ENCODE: bool, const CR
                 let same = (term == -1 && c == 1) || (term == -2 && c == 0);
                 s.same[i] = -(same as i32);
                 s.cross[i] = -(!same as i32);
-                (s.floor[i], s.limit[i]) = (-1024, 1024);
+                (s.floor[i], s.limit[i]) = (-1024 << V::SCALE, 1024 << V::SCALE);
             }
             if !ENCODE && p + 1 == count {
                 s.out[i] = pass.sample(c, next, 1);
@@ -235,7 +265,7 @@ pub(super) unsafe fn run<V: Vector, const G: usize, const ENCODE: bool, const CR
         let next = total - p;
         for c in 0..n {
             let i = 2 * p + c;
-            pass.set_weight(c, s.weight[i]);
+            pass.set_weight(c, s.weight[i] >> V::SCALE);
             for back in 1..=reach(pass.term()) {
                 pass.set_sample(c, next, back, s.rows[filled - back][i]);
             }
@@ -322,8 +352,8 @@ pub(super) unsafe fn fan<V: Vector, const G: usize, const COST: bool, const SUM:
         let term = pass.term();
         for c in 0..n {
             let i = 2 * p + c;
-            weight[i] = pass.weights()[c];
-            delta[i] = pass.delta();
+            weight[i] = pass.weights()[c] << V::SCALE;
+            delta[i] = pass.delta() << V::SCALE;
             near[i] = -((term == 1 || term > 8) as i32);
             slope[i] = -((term > 8) as i32);
             half[i] = (term == 18) as i32;
@@ -331,7 +361,7 @@ pub(super) unsafe fn fan<V: Vector, const G: usize, const COST: bool, const SUM:
                 let now = (term == -1 && c == 1) || (term == -2 && c == 0);
                 same[i] = -(now as i32);
                 cross[i] = -(!now as i32);
-                (floor[i], most[i]) = (-1024, 1024);
+                (floor[i], most[i]) = (-1024 << V::SCALE, 1024 << V::SCALE);
             }
         }
         if (2..=8).contains(&term) {
@@ -354,20 +384,20 @@ pub(super) unsafe fn fan<V: Vector, const G: usize, const COST: bool, const SUM:
         let (x, h) = (V::all(frame), V::all(frame.sub(1)));
         let rise = h.sub(V::all(frame.sub(2)));
         for g in 0..G {
-            let mut pred = h.double(half[g]).and(near[g]).add(rise.and(slope[g])).halve(half[g]);
+            let mut pred = h.near(rise, near[g], slope[g], half[g]);
             if back[g] {
                 pred = pred.or(V::gather(frame, &far[g * V::PAIRS..(g + 1) * V::PAIRS]).and(distant[g]));
             }
             if across[g] {
                 pred = pred.or(h.swap().and(cross[g])).or(x.swap().and(same[g]));
             }
-            let y = x.sub(pred.apply(w[g]));
-            w[g] = w[g].add(delta[g].signed(y, pred));
+            let y = x.minus(pred, w[g]);
+            w[g] = w[g].moved(delta[g], y, pred);
             if across[g] {
                 w[g] = w[g].clamp(floor[g], most[g]);
             }
             if SUM {
-                heavy[g] = heavy[g].add(w[g]);
+                heavy[g] = heavy[g].add(w[g].unscaled());
             }
             if COST {
                 let size = y.size();
@@ -396,7 +426,7 @@ pub(super) unsafe fn fan<V: Vector, const G: usize, const COST: bool, const SUM:
     for (p, pass) in passes.iter_mut().enumerate() {
         for c in 0..n {
             let i = 2 * p + c;
-            pass.set_weight(c, weight[i]);
+            pass.set_weight(c, weight[i] >> V::SCALE);
             for back in 1..=reach(pass.term()) {
                 pass.set_sample(c, total, back, frames[total - back][c]);
             }

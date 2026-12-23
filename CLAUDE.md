@@ -59,9 +59,14 @@ a narrower set than FFmpeg can decode.
   else a copy that replaces the file. The time of change is kept. Metadata that can't be read
   with certainty is an error before anything is written.
 - `barfoo verify <files>` checks decoding against the files' MD5s. SIMD is chosen at run time on
-  x86-64; ARM takes the portable path. The arm64 Android build, run on the x86_64 emulator
+  x86-64. The arm64 Android build, run on the x86_64 emulator
   (which translates ARM code), decodes, seeks, encodes and edits tags bit for bit as Linux does
-  (2026-12-22). Not run on a real ARM processor, and its speed there isn't known.
+  (2026-12-22).
+- ARM's own code (2026-12-23), all with the portable path's results: two channels' prediction side
+  by side when decoding ([src/flac/decoder/arm.rs](src/flac/decoder/arm.rs)); residuals, fixed predictors,
+  autocorrelation with MD5 woven in, and Rice writing when encoding
+  ([src/flac/encoder/arm.rs](src/flac/encoder/arm.rs)); CRC-16 with PMULL; MD5 in assembly. Loading a
+  group ahead in the Rice reader was slower on every core but the A510: don't add it.
 - A stream cut from a longer one keeps that one's frame numbers: where the length isn't given,
   positions and seeks count from the first frame (`Flac::first`).
 - MD5 is in assembly on x86-64 ([src/flac/md5.rs](src/flac/md5.rs)), about 1,100 MB/s on the Zen 4, and
@@ -87,8 +92,10 @@ a narrower set than FFmpeg can decode.
   ([src/wavpack/wave.rs](src/wavpack/wave.rs)). The loops of `predict.rs` are the reference, and do the
   first and last frames. `wave::fan` tries the extra mode's 13 terms side by side.
 - `wave` is written once over the `Vector` trait: AVX2 in [src/wavpack/x86.rs](src/wavpack/x86.rs), where the
-  main loop and the entropy reader are assembly, and NEON in [src/wavpack/arm.rs](src/wavpack/arm.rs). x86
-  without AVX2 takes the plain loops; `BARFOO_WAVPACK=plain` forces them. Change all together:
+  main loop and the entropy reader are assembly, and NEON in [src/wavpack/arm.rs](src/wavpack/arm.rs), where
+  the entropy reader is. x86 without AVX2 takes the plain loops, and so do ARM processors without
+  ARMv8.1's `rdm` and ARM's small in-order cores (`in_order`, asked for every block), which are faster
+  with them; `BARFOO_WAVPACK=plain` forces them. Change all together:
   `vectors_do_as_the_loops_do` compares them.
 - Damaged blocks play as silence, so what follows keeps its time. `barfoo verify` takes `.wv` files
   with a stored MD5.
@@ -101,8 +108,8 @@ a narrower set than FFmpeg can decode.
   steps is mispredicted nearly every time. In the loop that writes the numbers it gains nothing.
 - An AVX-512 version of `fan` is 6% slower on Zen 4: don't add one. The decoder mostly waits for its own
   last results, so wider vectors don't help it.
-- Built for ARM and run under qemu it gives the same samples and files (2026-12-23). Not run on a
-  real ARM processor, a Zen 2 or Windows, and its speed there isn't known.
+- On ARM the encoder's MD5 isn't woven into the prediction loop. Not run on a Zen 2 or Windows, and
+  its speed there isn't known.
 
 ## MP3 and AAC encoding ([src/lossy.rs](src/lossy.rs))
 
@@ -142,9 +149,26 @@ One binary per architecture, no `target-cpu=native`: CPU-specific code is chosen
 
 - x86-64 with AVX-512 (Zen 4): the development machine.
 - x86-64 with AVX2 but no AVX-512 (Zen 2).
-- aarch64 Linux: none of the x86 code paths apply.
+- aarch64 Linux and Android: none of the x86 code paths apply. Both large cores and small in-order
+  ones matter.
 
-Any x86-only fast path needs a portable path beside it that stays correct and reasonably fast.
+Any x86-only or ARM-only fast path needs a portable path beside it that stays correct and reasonably fast.
+
+ARM speeds, one thread, multiples of real time before and after the ARM work of 2026-12-23, on a
+2.96 GHz Cortex-A76 / a 1.79 GHz A55 (WavPack and FLAC 44.1 kHz 16-bit unless given):
+
+| | A76 | A55 |
+|---|---|---|
+| DST stereo | 12 → 30 | 2.5 → 6.3 |
+| DST 5.1 | 4.0 → 11.5 | 0.8 → 2.0 |
+| WavPack decode, normal / very high | 453 → 624 / 164 → 282 | 133 → 160 / 43 → 86 |
+| WavPack encode, normal / very high | 314 → 378 / 157 → 188 | 100 → 103 / 40 → 56 |
+| FLAC decode with MD5, level 5 | 1260 → 1431 | 373 → 509 |
+| FLAC decode with MD5, 24-bit/96 kHz level 8 | 339 → 492 | 117 → 169 |
+| FLAC encode, level 0 / 5 / 8 | 957 → 1158 / 475 → 734 / 129 → 224 | 333 → 396 / 130 → 153 / 30 → 40 |
+
+Phones change their clock all the time: compare cycles there, not times. Tests and outputs were also
+checked on a Cortex-X3, A715 and A510.
 
 ## Windows
 
@@ -162,18 +186,20 @@ Any x86-only fast path needs a portable path beside it that stays correct and re
 
 ## DST decoder ([src/dst.rs](src/dst.rs))
 
-- Two versions of the bit loop, chosen at run time: assembly for x86-64 with AVX2 (+BMI/LZCNT),
-  [src/dst/x86.rs](src/dst/x86.rs), and portable Rust (`stretch`), which ARM and Android use.
-  `BARFOO_DST=plain` forces the portable one, which is how to test it on an x86 machine. They
-  share one layout (`Work`, `ChanWork`) and must do the same steps: change both together.
+- Three versions of the bit loop, chosen at run time: assembly for x86-64 with AVX2 (+BMI/LZCNT),
+  [src/dst/x86.rs](src/dst/x86.rs), assembly for 64-bit ARM, [src/dst/arm.rs](src/dst/arm.rs), and portable
+  Rust (`stretch`). `BARFOO_DST=plain` forces the portable one. They share one layout (`Work`,
+  `ChanWork`) and must decode the same bits: change them together.
+- The far part of a prediction comes from sums made four bits at a time out of precomputed `Rows`
+  (portable and ARM). The x86 assembly multiplies instead (`AHEAD`): with `Rows`, 5.1 was slower.
 - `barfoo dstbench <sacd.iso> [frames] [stereo|multi]` times the decoder on frames held in
   memory and prints an MD5 of the output. The MD5 must not change when the decoder does.
-- `cargo test dst::` checks that both versions decode the same bits, against fixed checksums that
+- `cargo test dst::` checks that the versions decode the same bits, against fixed checksums that
   came from the decoder before the assembly (frames in several segments included).
-- Measured on a Zen 4 desktop with made-up frames of 128-coefficient filters, stereo / 5.1, as
-  multiples of real time (2026-12-23, idle): assembly 50 / 19, portable 29.5 / 9.4. Before, the
-  AVX2 loop did 41 / 14.4 and the portable one 24.7 / 9.1. Not timed on a real disc since.
-- The gain comes from where the far predictions are worked out: one channel's after every fourth
+- Zen 4, made-up frames of 128-coefficient filters, stereo / 5.1, multiples of real time
+  (2026-12-23, idle): assembly 50 / 19, portable 46 / 15. Such frames need code for all their bits:
+  with less, the end is decoded from zeros, by the portable loop. Not timed on a real disc since.
+- The x86 gain comes from where the far predictions are worked out: one channel's after every fourth
   bit, filling the time spent waiting for the arithmetic decoder (about 11 of the 15 to 18
   cycles a bit takes). In one lump at the start of a group they save little, and intrinsics in
   the same order gain less than assembly, as the compiler reorders them and spills registers.
@@ -185,9 +211,9 @@ Any x86-only fast path needs a portable path beside it that stays correct and re
 - FFmpeg's `dst` decoder gives the same bits on frames in one segment, which is all it supports.
   It differs where a probability table has a single entry: it reads that entry from the frame,
   barfoo takes 128 without reading, as libdstdec does.
-- The portable version passes its tests built for ARM and run under qemu (2026-12-23). Not run on
-  a real ARM processor, and its speed there isn't known. The assembly hasn't been built on
-  Windows or run on a Zen 2.
+- On ARM, 64-bit multiplications held up the A76's only multiplier: the assembly uses 32-bit ones.
+  Reading the near table before the newest bit is known made stereo slower.
+- The assembly hasn't been built on Windows or run on a Zen 2.
 
 ## DLNA device profiles ([src/profile.rs](src/profile.rs))
 

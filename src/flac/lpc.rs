@@ -203,6 +203,17 @@ pub fn compute_autocorrelation(data: &[f32], lag: u32, autoc: &mut [f64]) {
     }
 }
 
+/// `sum + a * b`, for products that a double holds exactly. A fused multiply-add then gives the
+/// same as the two operations, and where every processor of the target has one, it is used.
+#[inline(always)]
+fn add_exact_product(sum: f64, a: f64, b: f64) -> f64 {
+    if cfg!(target_arch = "aarch64") {
+        a.mul_add(b, sum)
+    } else {
+        sum + a * b
+    }
+}
+
 /// The sums of the first `data.len().min(N - 1)` samples of an autocorrelation with `N`
 /// running sums: `acc[k]` is the sum for lag `N - 1 - k`. What [`autocorrelation_lags`] and
 /// the vector kernels start from, since a sample this early has fewer than `N - 1` before it.
@@ -213,7 +224,7 @@ pub fn autocorrelation_head<const N: usize>(data: &[f64]) -> [f64; N] {
     for i in 0..head {
         let d = data[i];
         for j in 0..=i {
-            acc[N - 1 - j] += d * data[i - j];
+            acc[N - 1 - j] = add_exact_product(acc[N - 1 - j], d, data[i - j]);
         }
     }
     acc
@@ -237,7 +248,7 @@ fn autocorrelation_lags<const N: usize>(data: &[f64], lag: u32, autoc: &mut [f64
         let w: &[f64; N] = w.try_into().unwrap();
         let d = w[N - 1];
         for k in 0..N {
-            acc[k] += d * w[k];
+            acc[k] = add_exact_product(acc[k], d, w[k]);
         }
     }
     for (j, a) in autoc[..lag].iter_mut().enumerate() {
@@ -520,7 +531,7 @@ pub enum FormState {
 /// A "pair" is two neighbouring samples, each cut to 16 bits, in one `i32`: sample `m` in the
 /// low half and sample `m + 1` in the high half.
 #[derive(Default)]
-#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+#[allow(dead_code)] // each processor uses its own
 pub struct SignalForms {
     /// How many samples, from the start of the signal buffer, the layouts cover.
     pub len: usize,
@@ -532,6 +543,8 @@ pub struct SignalForms {
     pub magnitude_bits: u32,
     /// Pairs of the samples.
     pub pairs: Vec<i32>,
+    /// The samples themselves in 16 bits: what NEON takes, with the state of `pairs`.
+    pub halves: Vec<i16>,
     /// Pairs of the samples shifted right by [`SPLIT_BITS`](Self::SPLIT_BITS).
     pub pairs_high: Vec<i32>,
     /// Pairs of the low [`SPLIT_BITS`](Self::SPLIT_BITS) bits of the samples.
@@ -596,12 +609,12 @@ fn residual_in_double<const ORDER: usize>(c: &[f64; ORDER], window: &[f64], scal
     let (mut even, mut odd) = (0.0f64, 0.0f64);
     let mut j = 0;
     while j + 1 < ORDER {
-        even += c[j] * window[ORDER - 1 - j];
-        odd += c[j + 1] * window[ORDER - 2 - j];
+        even = add_exact_product(even, c[j], window[ORDER - 1 - j]);
+        odd = add_exact_product(odd, c[j + 1], window[ORDER - 2 - j]);
         j += 2;
     }
     if j < ORDER {
-        even += c[j] * window[ORDER - 1 - j];
+        even = add_exact_product(even, c[j], window[ORDER - 1 - j]);
     }
     // sum >> lp_quantization is floor(sum / 2^lp_quantization): scale (exact), round to an
     // integer, and step down if that rounded up.
