@@ -91,6 +91,14 @@ a narrower set than FFmpeg can decode.
   Cycles against the version before 2026-12-23's x86 work: A76 level 8 10% fewer at 16-bit and 5% at 24-bit, level 5
   the same; A55 20 and 12%, level 5 15 and 11%, level 3 10%. A lone pair, as in stereo without mid and side, goes
   through the same kernel there (`Arrangement::two`). Not run on the phone's cores.
+- On x86-64 the MD5 also goes with the fixed predictors' estimate (`fixed_best_predictor_hashing`) and the
+  fixed residual (`fixed_residual_hashing`), four steps of eight samples to a group, up to order 8. Above that the
+  autocorrelations have room for all of it. The input's range is checked while the channels are taken apart
+  (stereo), and for 16-bit samples the partition sums are added up while the residual is made
+  (`residual_pairs_and_sums`, 1% at level 8). Tried without gain: the partition sums beside the MD5, and taking the
+  channels apart with intrinsics.
+  Together, on the Zen 4: 5 / 5 / 2% less time at levels 0 / 5 / 8 with 16-bit, 3 / 6 / 0% with 24-bit. ARM gains from
+  the single pass over the input: 0 to 1% on the A76, up to 3% on the A55.
 - Zen 4 (2026-12-23), time against the version before: level 8 23% less at 16-bit and 20% at 24-bit, level 5 7
   and 5%, level 0 the same. AVX-512 is used for the 24-bit residuals (VNNI, 2%) and the fixed
   predictors' estimate (2% at level 5). VNNI for 16-bit residuals gains nothing. Not timed on a Zen 2.

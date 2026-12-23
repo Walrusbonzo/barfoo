@@ -629,24 +629,28 @@ impl<W: Write> Encoder<W> {
             let (chunk, tail) = rest.split_at(n * channels);
             rest = tail;
 
-            // The range of the samples first, over the chunk as it lies, then the copy into
-            // the channels' buffers.
-            let (smallest, largest) = (self.shared.k.sample_range)(chunk, shift);
-            if smallest < sample_min || largest > sample_max {
-                self.failed = true;
-                return Err(Error::Encode("a sample is outside the range of the configured bits per sample"));
-            }
+            // The copy into the channels' buffers, and the range of the samples. (If that is
+            // wrong the encoder has failed, and what is in the buffers doesn't matter.)
             let at = SIGNAL_PREFIX + current;
-            match &mut self.bufs.integer_signal[..] {
+            let sample_range = self.shared.k.sample_range;
+            let (smallest, largest) = match &mut self.bufs.integer_signal[..] {
                 [signal] => {
                     for (d, &v) in signal[at..at + n].iter_mut().zip(chunk) {
                         *d = v >> shift;
                     }
+                    sample_range(chunk, shift)
                 }
                 [left, right] => {
-                    (self.shared.k.deinterleave_stereo)(chunk, shift, &mut left[at..at + n], &mut right[at..at + n]);
+                    (self.shared.k.deinterleave_stereo)(chunk, shift, &mut left[at..at + n], &mut right[at..at + n])
                 }
-                signals => frame::deinterleave(chunk, shift, signals, at),
+                signals => {
+                    frame::deinterleave(chunk, shift, signals, at);
+                    sample_range(chunk, shift)
+                }
+            };
+            if smallest < sample_min || largest > sample_max {
+                self.failed = true;
+                return Err(Error::Encode("a sample is outside the range of the configured bits per sample"));
             }
             self.current_sample_number += n as u32;
 

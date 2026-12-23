@@ -53,12 +53,15 @@ pub fn install(kernels: &mut Kernels, max_lpc_order: u32) {
     kernels.fixed_compute_best_predictor = fixed_compute_best_predictor;
     kernels.fixed_compute_best_predictor_wide = fixed_compute_best_predictor_wide;
     kernels.fixed_compute_best_predictor_limit_residual = fixed_compute_best_predictor_limit_residual;
+    kernels.fixed_compute_best_predictor_hashing = Some(fixed_compute_best_predictor_hashing);
+    kernels.fixed_compute_residual_hashing = Some(fixed_compute_residual_hashing);
     kernels.fixed_compute_residual = fixed_compute_residual;
     kernels.lpc_compute_residual_from_qlp_coefficients = residual;
     kernels.lpc_compute_residual_from_qlp_coefficients_16bit = residual;
     kernels.lpc_compute_residual_from_qlp_coefficients_64bit = residual_wide;
     kernels.lpc_compute_residual_from_qlp_coefficients_limit_residual = residual_limit;
     kernels.precompute_partition_info_sums = precompute_partition_info_sums;
+    kernels.lpc_compute_residual_and_sums = Some(residual_and_sums);
     kernels.set_partitioned_rice = Some(set_partitioned_rice);
     kernels.write_rice = Some(write_rice);
 }
@@ -266,7 +269,7 @@ compiled_for_avx2! {
 
 compiled_for_avx2! {
     /// [`frame::deinterleave_stereo`].
-    fn deinterleave_stereo(frames: &[i32], shift: u32, left: &mut [i32], right: &mut [i32]) =
+    fn deinterleave_stereo(frames: &[i32], shift: u32, left: &mut [i32], right: &mut [i32]) -> (i32, i32) =
         frame::deinterleave_stereo_inline;
 }
 
@@ -438,9 +441,55 @@ fn fixed_error_sums_512(data: &[i32]) -> ([__m256i; 5], usize) {
     (sums, steps * 8)
 }
 
-/// The two estimators, with one of the two routines above.
+/// One step of [`fixed_error_sums`]: the eight samples of `$data` from `$at` on. `$before` is for
+/// the other version. (A macro, as it goes between the groups of MD5: a call would push the sums
+/// out of their registers.)
+macro_rules! fixed_step {
+    ($data:ident, $at:expr, $before:ident, $sums:ident) => {{
+        let near: &[i32; 12] = $data[$at - 4..$at + 8].try_into().unwrap();
+        let back = |by: usize| load_epi32(near[4 - by..12 - by].try_into().unwrap());
+        let (d0, d1, d2, d3, d4) = (back(0), back(1), back(2), back(3), back(4));
+        let (a0, a1, a2, a3) =
+            (_mm256_sub_epi32(d0, d1), _mm256_sub_epi32(d1, d2), _mm256_sub_epi32(d2, d3), _mm256_sub_epi32(d3, d4));
+        let (b0, b1, b2) = (_mm256_sub_epi32(a0, a1), _mm256_sub_epi32(a1, a2), _mm256_sub_epi32(a2, a3));
+        let (c0, c1) = (_mm256_sub_epi32(b0, b1), _mm256_sub_epi32(b1, b2));
+        let e0 = _mm256_sub_epi32(c0, c1);
+        add_magnitudes!($sums, d0, a0, b0, c0, e0);
+        let _ = &mut $before;
+    }};
+}
+
+/// One step of [`fixed_error_sums_512`]; `$before` is the first three differences of the step
+/// before.
+macro_rules! fixed_step_512 {
+    ($data:ident, $at:expr, $before:ident, $sums:ident) => {{
+        let near: &[i32; 9] = $data[$at - 1..$at + 8].try_into().unwrap();
+        let d = load_epi32(near[1..].try_into().unwrap());
+        let a = _mm256_sub_epi32(d, load_epi32(near[..8].try_into().unwrap()));
+        let b = _mm256_sub_epi32(a, _mm256_alignr_epi32::<7>(a, $before[0]));
+        let c = _mm256_sub_epi32(b, _mm256_alignr_epi32::<7>(b, $before[1]));
+        let e = _mm256_sub_epi32(c, _mm256_alignr_epi32::<7>(c, $before[2]));
+        $before = [a, b, c];
+        add_magnitudes!($sums, d, a, b, c, e);
+    }};
+}
+
+macro_rules! add_magnitudes {
+    ($sums:ident, $d:expr, $a:expr, $b:expr, $c:expr, $e:expr) => {
+        $sums[0] = _mm256_add_epi32($sums[0], _mm256_abs_epi32($d));
+        $sums[1] = _mm256_add_epi32($sums[1], _mm256_abs_epi32($a));
+        $sums[2] = _mm256_add_epi32($sums[2], _mm256_abs_epi32($b));
+        $sums[3] = _mm256_add_epi32($sums[3], _mm256_abs_epi32($c));
+        $sums[4] = _mm256_add_epi32($sums[4], _mm256_abs_epi32($e));
+    };
+}
+
+/// Steps of the estimate to each of the eight groups of an MD5 block's steps.
+const FIXED_STEPS: usize = 4;
+
+/// The two estimators, with one of the two routines above, and the one that goes with the MD5.
 macro_rules! fixed_kernels {
-    ($module:ident, $features:literal, $sums:ident) => {
+    ($module:ident, $features:literal, $sums:ident, $step:ident) => {
         mod $module {
             use super::*;
 
@@ -476,11 +525,125 @@ macro_rules! fixed_kernels {
                 }
                 fixed::best_predictor_for_errors(errors, data_len, bits)
             }
+
+            /// The samples have at most `bps` bits, 25 at the most. A 32-bit partial sum can take
+            /// `2^(28 - bps)` steps then: those that go with a block of MD5 if `bps` is up to 23, and
+            /// otherwise (`OFTEN`) those that go with a group.
+            #[target_feature(enable = $features)]
+            pub fn fixed_best_predictor_hashing<const OFTEN: bool>(
+                signal: &[i32],
+                at: usize,
+                data_len: u32,
+                bits: &mut [f32; 5],
+                bps: u32,
+                md5: Option<&mut md5::Deferred<'_>>,
+            ) -> u32 {
+                debug_assert!(bps <= if OFTEN { 25 } else { 23 });
+                let data = &signal[at - 4..at + data_len as usize];
+                let mut errors = [0u64; 5];
+                let mut done = 0;
+                if let Some(md5) = md5 {
+                    const SAMPLES: usize = 8 * 8 * FIXED_STEPS;
+                    let (blocks, mut state) = md5.waiting();
+                    let count = blocks.len().min((data.len() - 4) / SAMPLES);
+                    if count > 0 {
+                        let zero = _mm256_setzero_si256();
+                        let low = _mm256_set1_epi64x(0xffff_ffff);
+                        let mut wide = [zero; 5];
+                        let mut sums = [zero; 5];
+                        // As in `fixed_error_sums_512`.
+                        let (d3, d2, d1, d0) = (data[3], data[2], data[1], data[0]);
+                        let (a, a1, a2) = (d3.wrapping_sub(d2), d2.wrapping_sub(d1), d1.wrapping_sub(d0));
+                        let (b, b1) = (a.wrapping_sub(a1), a1.wrapping_sub(a2));
+                        let mut before = [_mm256_set1_epi32(a), _mm256_set1_epi32(b), _mm256_set1_epi32(b.wrapping_sub(b1))];
+                        macro_rules! widen {
+                            () => {
+                                for k in 0..5 {
+                                    let both = _mm256_add_epi64(_mm256_and_si256(sums[k], low), _mm256_srli_epi64::<32>(sums[k]));
+                                    wide[k] = _mm256_add_epi64(wide[k], both);
+                                    sums[k] = zero;
+                                }
+                            };
+                        }
+                        for (block, data) in blocks[..count].iter().zip(data.windows(SAMPLES + 4).step_by(SAMPLES)) {
+                            let data: &[i32; SAMPLES + 4] = data.try_into().unwrap();
+                            let mut words = state;
+                            macro_rules! then_group {
+                                ($at:literal $group:ident) => {
+                                    for step in 0..FIXED_STEPS {
+                                        $step!(data, 4 + 8 * ($at * FIXED_STEPS + step), before, sums);
+                                    }
+                                    if OFTEN {
+                                        widen!();
+                                    }
+                                    md5::x86::$group(&mut words, block);
+                                };
+                            }
+                            then_group!(0 group_0);
+                            then_group!(1 group_1);
+                            then_group!(2 group_2);
+                            then_group!(3 group_3);
+                            then_group!(4 group_4);
+                            then_group!(5 group_5);
+                            then_group!(6 group_6);
+                            then_group!(7 group_7);
+                            if !OFTEN {
+                                widen!();
+                            }
+                            for (state, word) in state.iter_mut().zip(words) {
+                                *state = state.wrapping_add(word);
+                            }
+                        }
+                        md5.taken(count, state);
+                        for (error, wide) in errors.iter_mut().zip(wide) {
+                            let mut lanes = [0u64; 4];
+                            // SAFETY: there is room for four.
+                            unsafe { _mm256_storeu_si256(lanes.as_mut_ptr().cast(), wide) };
+                            *error = lanes.iter().sum();
+                        }
+                        done = count * SAMPLES;
+                    }
+                }
+                let steps = 1usize << (28 - bps).min(16);
+                while data.len() - done >= 12 {
+                    let run = &data[done..(done + 8 * steps + 4).min(data.len())];
+                    let (sums, len) = $sums(run);
+                    for (error, sum) in errors.iter_mut().zip(sums) {
+                        *error += sum_lanes_64(sum);
+                    }
+                    done += len;
+                }
+                let rest = fixed::total_errors_64(&data[done..]);
+                for (error, rest) in errors.iter_mut().zip(rest) {
+                    *error = error.wrapping_add(rest);
+                }
+                fixed::best_predictor_for_errors(errors, data_len, bits)
+            }
         }
     };
 }
-fixed_kernels!(fixed_avx2, "avx2", fixed_error_sums);
-fixed_kernels!(fixed_avx512, "avx2,avx512f,avx512vl", fixed_error_sums_512);
+fixed_kernels!(fixed_avx2, "avx2", fixed_error_sums, fixed_step);
+fixed_kernels!(fixed_avx512, "avx2,avx512f,avx512vl", fixed_error_sums_512, fixed_step_512);
+
+/// [`frame::HashingEstimatorFn`].
+fn fixed_compute_best_predictor_hashing(
+    signal: &[i32],
+    at: usize,
+    data_len: u32,
+    bits: &mut [f32; 5],
+    bps: u32,
+    md5: Option<&mut md5::Deferred<'_>>,
+) -> u32 {
+    // SAFETY: needs AVX2; reachable only through the table `install` fills after detecting it.
+    unsafe {
+        match (avx512vl(), bps <= 23) {
+            (true, true) => fixed_avx512::fixed_best_predictor_hashing::<false>(signal, at, data_len, bits, bps, md5),
+            (true, false) => fixed_avx512::fixed_best_predictor_hashing::<true>(signal, at, data_len, bits, bps, md5),
+            (false, true) => fixed_avx2::fixed_best_predictor_hashing::<false>(signal, at, data_len, bits, bps, md5),
+            (false, false) => fixed_avx2::fixed_best_predictor_hashing::<true>(signal, at, data_len, bits, bps, md5),
+        }
+    }
+}
 
 /// [`fixed::compute_best_predictor`].
 fn fixed_compute_best_predictor(signal: &[i32], at: usize, data_len: u32, bits: &mut [f32; 5]) -> u32 {
@@ -504,6 +667,101 @@ fn fixed_compute_best_predictor_wide(signal: &[i32], at: usize, data_len: u32, b
             fixed_avx2::fixed_best_predictor_64(signal, at, data_len, bits)
         }
     }
+}
+
+/// Steps of the residual to each of the eight groups of an MD5 block's steps.
+const RESIDUAL_STEPS: usize = 4;
+
+/// [`frame::HashingResidualFn`].
+fn fixed_compute_residual_hashing(
+    signal: &[i32],
+    at: usize,
+    data_len: u32,
+    order: u32,
+    residual: &mut [i32],
+    md5: &mut md5::Deferred<'_>,
+) {
+    // SAFETY: needs AVX2; reachable only through the table `install` fills after detecting it.
+    let done = unsafe {
+        match order {
+            1 => fixed_residual_hashing::<1>(signal, at, data_len, residual, md5),
+            2 => fixed_residual_hashing::<2>(signal, at, data_len, residual, md5),
+            3 => fixed_residual_hashing::<3>(signal, at, data_len, residual, md5),
+            4 => fixed_residual_hashing::<4>(signal, at, data_len, residual, md5),
+            _ => 0,
+        }
+    };
+    fixed_compute_residual(signal, at + done, data_len - done as u32, order, &mut residual[done..]);
+}
+
+/// Does as many samples as go with whole blocks of MD5, and says how many.
+#[target_feature(enable = "avx2")]
+fn fixed_residual_hashing<const ORDER: usize>(
+    signal: &[i32],
+    at: usize,
+    data_len: u32,
+    residual: &mut [i32],
+    md5: &mut md5::Deferred<'_>,
+) -> usize {
+    const SAMPLES: usize = 8 * 8 * RESIDUAL_STEPS;
+    let data = &signal[at - 4..at + data_len as usize];
+    let (blocks, mut state) = md5.waiting();
+    let count = blocks.len().min(data_len as usize / SAMPLES);
+    let residual = residual.as_chunks_mut::<SAMPLES>().0;
+    for ((block, data), residual) in blocks[..count].iter().zip(data.windows(SAMPLES + 4).step_by(SAMPLES)).zip(&mut residual[..count]) {
+        let data: &[i32; SAMPLES + 4] = data.try_into().unwrap();
+        let mut words = state;
+        macro_rules! then_group {
+            ($at:literal $group:ident) => {
+                for step in 0..RESIDUAL_STEPS {
+                    let from = 8 * ($at * RESIDUAL_STEPS + step);
+                    let near: &[i32; 12] = data[from..from + 12].try_into().unwrap();
+                    macro_rules! back {
+                        ($by:literal) => {
+                            load_epi32(near[4 - $by..12 - $by].try_into().unwrap())
+                        };
+                    }
+                    // The differences multiplied out, modulo 2^32.
+                    let value = match ORDER {
+                        1 => _mm256_sub_epi32(back!(0), back!(1)),
+                        2 => {
+                            let middle = back!(1);
+                            _mm256_sub_epi32(_mm256_add_epi32(back!(0), back!(2)), _mm256_add_epi32(middle, middle))
+                        }
+                        3 => {
+                            let middle = _mm256_sub_epi32(back!(1), back!(2));
+                            let three = _mm256_add_epi32(_mm256_add_epi32(middle, middle), middle);
+                            _mm256_sub_epi32(_mm256_sub_epi32(back!(0), back!(3)), three)
+                        }
+                        _ => {
+                            let (outer, inner, middle) =
+                                (_mm256_add_epi32(back!(0), back!(4)), _mm256_add_epi32(back!(1), back!(3)), back!(2));
+                            let twice = _mm256_add_epi32(middle, middle);
+                            let six = _mm256_add_epi32(twice, _mm256_add_epi32(twice, twice));
+                            _mm256_sub_epi32(_mm256_add_epi32(outer, six), _mm256_slli_epi32::<2>(inner))
+                        }
+                    };
+                    let out: &mut [i32; 8] = (&mut residual[from..from + 8]).try_into().unwrap();
+                    // SAFETY: there is room for eight.
+                    unsafe { _mm256_storeu_si256(out.as_mut_ptr().cast(), value) };
+                }
+                md5::x86::$group(&mut words, block);
+            };
+        }
+        then_group!(0 group_0);
+        then_group!(1 group_1);
+        then_group!(2 group_2);
+        then_group!(3 group_3);
+        then_group!(4 group_4);
+        then_group!(5 group_5);
+        then_group!(6 group_6);
+        then_group!(7 group_7);
+        for (state, word) in state.iter_mut().zip(words) {
+            *state = state.wrapping_add(word);
+        }
+    }
+    md5.taken(count, state);
+    count * SAMPLES
 }
 
 // ---------------------------------------------------------------------------------------
@@ -791,6 +1049,52 @@ fn residual_pairs<const K: usize>(
     });
 }
 
+/// [`residual_pairs`] that adds up the residuals of each partition of `step` samples on the way, in
+/// 32 bits. The first partition is `order` short, and what it has over eights is added singly.
+#[target_feature(enable = "avx2")]
+fn residual_pairs_and_sums<const K: usize>(
+    pairs: &[i32],
+    data: &[i32],
+    qlp_coeff: &[i32; MAX_LPC_ORDER],
+    order: usize,
+    shift: u32,
+    residual: &mut [i32],
+    step: usize,
+    sums: &mut [u64],
+) {
+    let n = residual.len();
+    assert!(step % 8 == 0 && step >= order + 8 && sums.len() * step == n + order);
+    let (pairs, data) = (&pairs[..n + 2 * K - 2], &data[..n]);
+    let coefficients = coefficient_pairs::<K>(qlp_coeff, order);
+    let shift = _mm_cvtsi32_si128(shift as i32);
+    macro_rules! eight {
+        ($t:expr) => {{
+            let t = $t;
+            let sum = pairs_avx2::pair_sums::<K>(&pairs[t..t + 2 * K + 6], &coefficients);
+            let samples = load_epi32(data[t..t + 8].try_into().unwrap());
+            let value = _mm256_sub_epi32(samples, _mm256_sra_epi32(sum, shift));
+            store_epi32((&mut residual[t..t + 8]).try_into().unwrap(), value);
+            value
+        }};
+    }
+    let _ = eight!(0);
+    let mut t = (step - order) % 8;
+    let mut first = residual[..t].iter().fold(0u32, |sum, x| sum.wrapping_add(x.unsigned_abs()));
+    for (partition, sum) in sums.iter_mut().enumerate() {
+        let end = (partition + 1) * step - order;
+        let mut eights = _mm256_setzero_si256();
+        while t < end {
+            eights = _mm256_add_epi32(eights, _mm256_abs_epi32(eight!(t)));
+            t += 8;
+        }
+        let four = _mm_add_epi32(_mm256_castsi256_si128(eights), _mm256_extracti128_si256::<1>(eights));
+        let two = _mm_add_epi32(four, _mm_shuffle_epi32::<0b01_00_11_10>(four));
+        let one = _mm_add_epi32(two, _mm_shuffle_epi32::<0b10_11_00_01>(two));
+        *sum = u64::from((_mm_cvtsi128_si32(one) as u32).wrapping_add(first));
+        first = 0;
+    }
+}
+
 /// Whether the processor has AVX-512's instructions for 256-bit vectors.
 fn avx512vl() -> bool {
     is_x86_feature_detected!("avx512f") && is_x86_feature_detected!("avx512vl")
@@ -869,6 +1173,55 @@ fn residual(
         }
     }
     residual_compiled(signal, at, data_len, qlp_coeff, order, lp_quantization, residual)
+}
+
+/// [`frame::ResidualAndSumsFn`], where the samples fit in 16 bits and the sums in 32.
+#[allow(clippy::too_many_arguments)]
+fn residual_and_sums(
+    signal: &[i32],
+    at: usize,
+    data_len: u32,
+    qlp_coeff: &[i32; MAX_LPC_ORDER],
+    order: u32,
+    lp_quantization: i32,
+    residual: &mut [i32],
+    forms: &mut SignalForms,
+    bps: u32,
+    partition_orders: std::ops::RangeInclusive<u32>,
+    sums: &mut [u64],
+) -> bool {
+    let blocksize = data_len + order;
+    let step = blocksize >> partition_orders.end();
+    let partitions = 1usize << partition_orders.end();
+    if step % 8 != 0
+        || step < order + 8
+        || step as usize * partitions != blocksize as usize
+        || bps + frame::MAX_EXTRA_RESIDUAL_BPS >= 32 - step.ilog2()
+        || !pairs_apply(at, data_len, qlp_coeff, order, lp_quantization)
+    {
+        return false;
+    }
+    let (n, order) = (data_len as usize, order as usize);
+    let end = at + n;
+    forms_for_length(forms, end);
+    // SAFETY: needs AVX2; reachable only through the table `install` fills after detecting it.
+    unsafe {
+        if forms.narrow == lpc::FormState::NotMade {
+            make_pairs(&signal[..end], forms);
+        }
+        if forms.narrow != lpc::FormState::Made {
+            return false;
+        }
+        let pairs = &forms.pairs[at - 2 * ((order + 1) / 2)..end];
+        let (data, residual) = (&signal[at..end], &mut residual[..n]);
+        let (shift, step) = (lp_quantization as u32, step as usize);
+        {
+            let sums = &mut sums[..partitions];
+            by_pairs!(self, residual_pairs_and_sums, [], order, pairs, data, qlp_coeff, order, shift, residual, step, sums);
+        }
+        merge_sums(sums, partitions, partition_orders.end() - partition_orders.start());
+    }
+    true
 }
 
 /// True if [`residual_split`] computes the 64-bit prediction sums exactly in its 32-bit lanes
@@ -2238,6 +2591,33 @@ mod tests {
                     assert_eq!(got.map(f32::to_bits), want.map(f32::to_bits), "bits {bits} case {case}");
                 }
 
+                // the one that goes with the MD5
+                if bits <= 25 {
+                    let mut want = [0f32; 5];
+                    let order = fixed::compute_best_predictor_wide(&data, 4, n as u32, &mut want);
+                    let bytes: Vec<u8> = (0..3000).map(|_| rng.next() as u8).collect();
+                    let mut plain = md5::Md5::new();
+                    plain.update(&bytes);
+                    let hash = plain.finalize();
+                    for version in 0..4 {
+                        let mut got = [1f32; 5];
+                        let mut md5 = md5::Md5::new();
+                        let mut deferred = md5.defer(&bytes);
+                        let found = match version {
+                            0 => fixed_compute_best_predictor_hashing(&data, 4, n as u32, &mut got, bits, None),
+                            1 => fixed_compute_best_predictor_hashing(&data, 4, n as u32, &mut got, bits, Some(&mut deferred)),
+                            // SAFETY: AVX2 is there (`no_avx2`).
+                            2 => unsafe { fixed_avx2::fixed_best_predictor_hashing::<true>(&data, 4, n as u32, &mut got, bits, Some(&mut deferred)) },
+                            _ if bits > 23 => continue,
+                            // SAFETY: as above.
+                            _ => unsafe { fixed_avx2::fixed_best_predictor_hashing::<false>(&data, 4, n as u32, &mut got, bits, Some(&mut deferred)) },
+                        };
+                        drop(deferred);
+                        assert_eq!((found, got.map(f32::to_bits)), (order, want.map(f32::to_bits)), "bits {bits} case {case} version {version}");
+                        assert_eq!(md5.finalize(), hash);
+                    }
+                }
+
                 // the AVX2 ones too where the processor takes the others
                 for wide in [false, true] {
                     let mut want = [0f32; 5];
@@ -2262,6 +2642,19 @@ mod tests {
                     fixed::compute_residual(&data, 4, n as u32, order, &mut want);
                     fixed_compute_residual(&data, 4, n as u32, order, &mut got);
                     assert_eq!(got, want, "bits {bits} case {case} order {order}");
+
+                    // and with the MD5, of more than there is time for and of less
+                    for len in [1000usize, 200] {
+                        let bytes: Vec<u8> = (0..len).map(|_| rng.next() as u8).collect();
+                        let (mut plain, mut md5) = (md5::Md5::new(), md5::Md5::new());
+                        plain.update(&bytes);
+                        let mut deferred = md5.defer(&bytes);
+                        got.fill(1);
+                        fixed_compute_residual_hashing(&data, 4, n as u32, order, &mut got, &mut deferred);
+                        drop(deferred);
+                        assert_eq!(got, want, "bits {bits} case {case} order {order}");
+                        assert_eq!(md5.finalize(), plain.finalize());
+                    }
                 }
 
                 // the input: its range and the split into two channels
@@ -2270,8 +2663,9 @@ mod tests {
                     let frames = data.len() / 2;
                     let (mut want_l, mut want_r) = (vec![0i32; frames], vec![0i32; frames]);
                     let (mut got_l, mut got_r) = (vec![1i32; frames], vec![1i32; frames]);
-                    frame::deinterleave_stereo(&data[..2 * frames], shift, &mut want_l, &mut want_r);
-                    deinterleave_stereo(&data[..2 * frames], shift, &mut got_l, &mut got_r);
+                    let range = frame::deinterleave_stereo(&data[..2 * frames], shift, &mut want_l, &mut want_r);
+                    assert_eq!(range, frame::sample_range(&data[..2 * frames], shift));
+                    assert_eq!(deinterleave_stereo(&data[..2 * frames], shift, &mut got_l, &mut got_r), range);
                     assert_eq!((got_l, got_r), (want_l, want_r), "bits {bits} case {case} shift {shift}");
                 }
 
@@ -2293,9 +2687,9 @@ mod tests {
         for blocksize in [16u32, 192, 1152, 4096] {
             for predictor_order in [0u32, 1, 4, 12] {
                 let residual_samples = blocksize - predictor_order;
-                for bps in [8u32, 16, 24, 32] {
+                for (bps, max_limit) in [8u32, 16, 24, 32].into_iter().flat_map(|bps| [(bps, 8), (bps, 6), (bps, 5), (bps, 3)]) {
                     let residual = signal(residual_samples as usize, bps, rng.below(3), &mut rng);
-                    let max_limit = blocksize.trailing_zeros().min(8);
+                    let max_limit = blocksize.trailing_zeros().min(max_limit);
                     let max_order = frame::get_max_rice_partition_order_from_blocksize_limited_max_and_predictor_order(
                         max_limit,
                         blocksize,
@@ -2319,6 +2713,38 @@ mod tests {
                             }
                             from += 1 << order;
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn residual_and_sums_match_the_portable_ones() {
+        if no_avx2() {
+            return;
+        }
+        let mut rng = Rng(0x5a5a_1234_9876);
+        for (blocksize, partition_order) in [(4096usize, 6u32), (4096, 3), (4608, 5), (192, 0), (1152, 4)] {
+            for order in 1..=32usize {
+                for bps in [8u32, 16, 17] {
+                    let data = signal(blocksize + 2, bps.min(16), rng.below(3), &mut rng);
+                    let mut coeff = [0i32; MAX_LPC_ORDER];
+                    coeff[..order].iter_mut().for_each(|c| *c = rng.below(1024) as i32 - 512);
+                    let (at, n) = (order + 2, blocksize - order);
+                    let (mut want, mut got) = (vec![0i32; n], vec![1i32; n]);
+                    let (mut want_sums, mut got_sums) = (vec![0u64; 128], vec![0u64; 128]);
+                    let mut forms = SignalForms::default();
+                    let (from, to) = (partition_order / 2, partition_order);
+                    let did = residual_and_sums(
+                        &data, at, n as u32, &coeff, order as u32, 10, &mut got, &mut forms, bps, from..=to, &mut got_sums,
+                    );
+                    assert_eq!(did, (blocksize >> to) >= order + 8, "block {blocksize} order {order} bits {bps}");
+                    if did {
+                        lpc::compute_residual_from_qlp_coefficients(&data, at, n as u32, &coeff, order as u32, 10, &mut want, &mut SignalForms::default());
+                        frame::precompute_partition_info_sums(&want, &mut want_sums, n as u32, order as u32, from, to, bps);
+                        assert_eq!(got, want, "block {blocksize} order {order} bits {bps}");
+                        assert_eq!(got_sums, want_sums, "block {blocksize} order {order} bits {bps}");
                     }
                 }
             }

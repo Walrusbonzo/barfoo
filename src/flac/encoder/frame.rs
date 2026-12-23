@@ -81,11 +81,35 @@ pub type PartitionSumsFn = fn(&[i32], &mut [u64], u32, u32, u32, u32, u32);
 /// `(samples, shift)`: see [`sample_range`].
 pub type SampleRangeFn = fn(&[i32], u32) -> (i32, i32);
 /// `(frames, shift, left, right)`: see [`deinterleave_stereo`].
-pub type DeinterleaveStereoFn = fn(&[i32], u32, &mut [i32], &mut [i32]);
+pub type DeinterleaveStereoFn = fn(&[i32], u32, &mut [i32], &mut [i32]) -> (i32, i32);
 
 /// `(abs_residual_partition_sums, residual_samples, predictor_order, rice_parameter_limit,
 /// partition_order, parameters, bits)`: see [`set_partitioned_rice`].
 pub type PartitionedRiceFn = fn(&[u64], u32, u32, u32, u32, &mut [u32], &mut u32) -> bool;
+
+/// As [`FixedEstimatorFn`] for samples of up to 25 bits, with their number of bits and the MD5 to
+/// work on meanwhile.
+pub type HashingEstimatorFn = fn(&[i32], usize, u32, &mut [f32; 5], u32, Option<&mut Deferred<'_>>) -> u32;
+
+/// [`fixed::compute_residual`] with the MD5 to work on meanwhile.
+pub type HashingResidualFn = fn(&[i32], usize, u32, u32, &mut [i32], &mut Deferred<'_>);
+
+/// As [`lpc::compute_residual_from_qlp_coefficients`], and also [`precompute_partition_info_sums`]
+/// of the result, for samples of so many bits, from the smallest partition order to the largest.
+/// False if it did neither.
+pub type ResidualAndSumsFn = fn(
+    &[i32],
+    usize,
+    u32,
+    &[i32; MAX_LPC_ORDER],
+    u32,
+    i32,
+    &mut [i32],
+    &mut lpc::SignalForms,
+    u32,
+    std::ops::RangeInclusive<u32>,
+    &mut [u64],
+) -> bool;
 
 /// Which of the kernels to use for a frame's autocorrelations, where there is a choice.
 pub struct Arrangement {
@@ -120,6 +144,10 @@ pub struct Kernels {
     pub fixed_compute_best_predictor: FixedEstimatorFn,
     pub fixed_compute_best_predictor_wide: FixedEstimatorFn,
     pub fixed_compute_best_predictor_limit_residual: FixedEstimatorFn,
+    /// In place of the first two, if there is one.
+    pub fixed_compute_best_predictor_hashing: Option<HashingEstimatorFn>,
+    pub fixed_compute_residual_hashing: Option<HashingResidualFn>,
+    pub lpc_compute_residual_and_sums: Option<ResidualAndSumsFn>,
     pub fixed_compute_residual: FixedResidualFn,
     pub lpc_compute_residual_from_qlp_coefficients: lpc::ResidualFn,
     pub lpc_compute_residual_from_qlp_coefficients_64bit: lpc::ResidualFn,
@@ -148,6 +176,9 @@ impl Kernels {
             fixed_compute_best_predictor: fixed::compute_best_predictor,
             fixed_compute_best_predictor_wide: fixed::compute_best_predictor_wide,
             fixed_compute_best_predictor_limit_residual: fixed::compute_best_predictor_limit_residual,
+            fixed_compute_best_predictor_hashing: None,
+            fixed_compute_residual_hashing: None,
+            lpc_compute_residual_and_sums: None,
             fixed_compute_residual: fixed::compute_residual,
             lpc_compute_residual_from_qlp_coefficients: lpc::compute_residual_from_qlp_coefficients,
             lpc_compute_residual_from_qlp_coefficients_64bit: lpc::compute_residual_from_qlp_coefficients_wide,
@@ -197,18 +228,25 @@ pub fn sample_range_inline(samples: &[i32], shift: u32) -> (i32, i32) {
     (smallest, largest)
 }
 
-/// Interleaved stereo samples, each shifted right by `shift`, to a buffer for each channel.
-pub fn deinterleave_stereo(frames: &[i32], shift: u32, left: &mut [i32], right: &mut [i32]) {
+/// Interleaved stereo samples, each shifted right by `shift`, to a buffer for each channel. Gives
+/// their range as well, as [`sample_range`] does: a block is as large as the processor's nearest
+/// cache, so it is better gone through once.
+pub fn deinterleave_stereo(frames: &[i32], shift: u32, left: &mut [i32], right: &mut [i32]) -> (i32, i32) {
     deinterleave_stereo_inline(frames, shift, left, right)
 }
 
 /// The body of [`deinterleave_stereo`], for the copies compiled for newer processors.
 #[inline(always)]
-pub fn deinterleave_stereo_inline(frames: &[i32], shift: u32, left: &mut [i32], right: &mut [i32]) {
+pub fn deinterleave_stereo_inline(frames: &[i32], shift: u32, left: &mut [i32], right: &mut [i32]) -> (i32, i32) {
+    debug_assert!(frames.len() == 2 * left.len() && left.len() == right.len());
+    let (mut smallest, mut largest) = (0i32, 0i32);
     for ((l, r), f) in left.iter_mut().zip(right.iter_mut()).zip(frames.chunks_exact(2)) {
         *l = f[0] >> shift;
         *r = f[1] >> shift;
+        smallest = smallest.min(*l).min(*r);
+        largest = largest.max(*l).max(*r);
     }
+    (smallest, largest)
 }
 
 /// Interleaved samples of `C` channels, each shifted right by `shift`, to the channels'
@@ -775,9 +813,10 @@ fn process_subframe_group(
     signals: &[Signal<'_>],
     work: &mut [&mut SubframeWork],
     disable_constant_subframes: bool,
-    md5: Option<&mut Deferred<'_>>,
+    mut md5: Option<&mut Deferred<'_>>,
 ) {
     debug_assert!(signals.len() == work.len() && work.len() <= 4);
+    let s = &shared.s;
     let mut try_lpc = [false; 4];
     for ((signal, work), try_lpc) in signals.iter().zip(work.iter_mut()).zip(try_lpc.iter_mut()) {
         *try_lpc = process_subframe_fixed(
@@ -789,6 +828,8 @@ fn process_subframe_group(
             *signal,
             work,
             disable_constant_subframes,
+            // With many lags the autocorrelations have room for all of it.
+            if s.max_lpc_order > 8 { None } else { md5.as_deref_mut() },
         );
     }
 
@@ -827,6 +868,7 @@ fn process_subframe_fixed(
     signal: Signal<'_>,
     work: &mut SubframeWork,
     disable_constant_subframes: bool,
+    mut md5: Option<&mut Deferred<'_>>,
 ) -> bool {
     let s = &shared.s;
     let k = &shared.k;
@@ -853,7 +895,9 @@ fn process_subframe_fixed(
         let data_len = blocksize - MAX_FIXED_ORDER;
         let guess_fixed_order = match signal {
             Signal::Narrow(signal) => {
-                if subframe_bps < 28 {
+                if let (Some(kernel), ..=25) = (k.fixed_compute_best_predictor_hashing, subframe_bps) {
+                    kernel(signal, at, data_len, &mut fixed_residual_bits_per_sample, subframe_bps, md5.as_deref_mut())
+                } else if subframe_bps < 28 {
                     if subframe_bps + bitmath::ilog2((blocksize - MAX_FIXED_ORDER) * 17) < 32 {
                         (k.fixed_compute_best_predictor)(signal, at, data_len, &mut fixed_residual_bits_per_sample)
                     } else {
@@ -930,6 +974,7 @@ fn process_subframe_fixed(
                         max_partition_order,
                         &mut work.subframe[candidate],
                         &mut work.rice_parameters[candidate],
+                        md5.as_deref_mut(),
                     );
                     if candidate_bits < best_bits {
                         best_subframe = candidate;
@@ -1511,13 +1556,16 @@ fn evaluate_fixed_subframe(
     max_partition_order: u32,
     subframe: &mut Subframe,
     rice_parameters: &mut [u32],
+    md5: Option<&mut Deferred<'_>>,
 ) -> u32 {
     let residual_samples = blocksize - order;
     let at = SIGNAL_PREFIX + order as usize;
 
     match signal {
         Signal::Narrow(signal) => {
-            if subframe_bps + order <= 32 {
+            if let (Some(kernel), Some(md5), true) = (k.fixed_compute_residual_hashing, md5, subframe_bps + order <= 32) {
+                kernel(signal, at, residual_samples, order, residual, md5);
+            } else if subframe_bps + order <= 32 {
                 (k.fixed_compute_residual)(signal, at, residual_samples, order, residual);
             } else {
                 fixed::compute_residual_wide(signal, at, residual_samples, order, residual);
@@ -1541,6 +1589,7 @@ fn evaluate_fixed_subframe(
         subframe_bps,
         subframe,
         rice_parameters,
+        false,
     );
 
     subframe.order = order;
@@ -1617,6 +1666,7 @@ fn evaluate_lpc_subframe(
         return 0; // this is a hack to indicate to the caller that we can't do lp at this order on this subframe
     }
 
+    let mut have_sums = false;
     match signal {
         Signal::Narrow(signal) => {
             let forms = &mut scratch.forms;
@@ -1634,7 +1684,29 @@ fn evaluate_lpc_subframe(
                     return 0;
                 }
             } else if lpc::max_prediction_before_shift_bps(subframe_bps, &qlp_coeff, order) <= 32 {
-                if subframe_bps <= 16 && qlp_coeff_precision <= 16 {
+                if let Some(kernel) = k.lpc_compute_residual_and_sums {
+                    let most = get_max_rice_partition_order_from_blocksize_limited_max_and_predictor_order(
+                        max_partition_order,
+                        blocksize,
+                        order,
+                    );
+                    have_sums = kernel(
+                        signal,
+                        at,
+                        residual_samples,
+                        &qlp_coeff,
+                        order,
+                        quantization,
+                        residual,
+                        forms,
+                        subframe_bps,
+                        min_partition_order.min(most)..=most,
+                        &mut scratch.abs_residual_partition_sums,
+                    );
+                }
+                if have_sums {
+                    // done with them
+                } else if subframe_bps <= 16 && qlp_coeff_precision <= 16 {
                     (k.lpc_compute_residual_from_qlp_coefficients_16bit)(
                         signal,
                         at,
@@ -1702,6 +1774,7 @@ fn evaluate_lpc_subframe(
         subframe_bps,
         subframe,
         rice_parameters,
+        have_sums,
     );
 
     subframe.order = order;
@@ -1753,6 +1826,7 @@ fn find_best_partition_order(
     bps: u32,
     subframe: &mut Subframe,
     rice_parameters: &mut [u32],
+    have_sums: bool,
 ) -> u32 {
     let blocksize = residual_samples + predictor_order;
     let abs_residual_partition_sums = &mut scratch.abs_residual_partition_sums[..];
@@ -1764,15 +1838,17 @@ fn find_best_partition_order(
     );
     min_partition_order = min_partition_order.min(max_partition_order);
 
-    (k.precompute_partition_info_sums)(
-        residual,
-        abs_residual_partition_sums,
-        residual_samples,
-        predictor_order,
-        min_partition_order,
-        max_partition_order,
-        bps,
-    );
+    if !have_sums {
+        (k.precompute_partition_info_sums)(
+            residual,
+            abs_residual_partition_sums,
+            residual_samples,
+            predictor_order,
+            min_partition_order,
+            max_partition_order,
+            bps,
+        );
+    }
 
     let (best_residual_bits, best_parameters_index, best_partition_order) = {
         let (sums, parameters) = (abs_residual_partition_sums, &mut scratch.rice_extra);
