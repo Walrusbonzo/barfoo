@@ -43,6 +43,7 @@ mod tags;
 mod titlefmt;
 mod track;
 mod vfs;
+mod wavpack;
 #[cfg(feature = "gui")]
 mod ui;
 
@@ -55,7 +56,7 @@ fn usage() {
         "barfoo                      start the player\n\
          barfoo daemon               run without a window, controlled by the companion app\n\
          barfoo play <paths...>      play files/folders without the GUI\n\
-         barfoo verify <paths...>    decode FLAC files and compare with their embedded MD5\n\
+         barfoo verify <paths...>    decode FLAC and WavPack files and compare with their stored MD5\n\
          barfoo decode <paths...>    decode fully and print the PCM format and MD5\n\
          barfoo probe <file>         show stream info and tags\n\
          barfoo isoformats           find the formats of every disc image in the playlists\n\
@@ -584,7 +585,7 @@ fn flac_streaminfo(path: &str) -> Option<([u8; 16], u8)> {
 fn verify(paths: Vec<PathBuf>) {
     let (mut ok, mut bad, mut skipped) = (0, 0, 0);
     for f in scan::expand(&paths) {
-        let Some((stored, bits)) = flac_streaminfo(&f) else {
+        let Some((stored, bits)) = flac_streaminfo(&f).or_else(|| wavpack::stored_md5(&f).filter(|s| s.1 > 8)) else {
             skipped += 1;
             continue;
         };
@@ -607,5 +608,5 @@ fn verify(paths: Vec<PathBuf>) {
             }
         }
     }
-    println!("\n{ok} bit-perfect, {bad} failed, {skipped} skipped (not FLAC, no stored MD5, or odd bit depth)");
+    println!("\n{ok} bit-perfect, {bad} failed, {skipped} skipped (not FLAC or WavPack, no stored MD5, or odd bit depth)");
 }

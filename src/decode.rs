@@ -1,4 +1,4 @@
-//! Decoding: FLAC with barfoo's own decoder (`flac`, read through `flacsrc`), everything else
+//! Decoding: FLAC and lossless integer WavPack with native decoders, everything else
 //! with FFmpeg. Integer PCM is passed through untouched (left-justified in i32); only
 //! float-output codecs (lossy formats, DSD) are converted.
 
@@ -161,6 +161,7 @@ enum Source {
     Dvda { reader: dvda::Reader, first_pts: u32, duration: f64 },
     /// FLAC, decoded by barfoo itself: FFmpeg is never asked to.
     Flac(Flac),
+    WavPack(Box<crate::wavpack::Decoder>),
     /// A DTS stream stored as 16-bit PCM (DTS-CD rips): `inner` yields the PCM, whose bytes
     /// are cut into DTS frames of `spacing` bytes.
     DtsPcm { inner: Box<Decoder>, buf: Vec<u8>, spacing: usize },
@@ -229,7 +230,7 @@ impl Diag {
 pub struct Decoder {
     src: Source,
     diag: Diag,
-    /// FFmpeg's decoder; none for FLAC, which `src` decodes itself.
+    /// Absent when the source has its own decoder.
     dec: Option<ff::decoder::Audio>,
     frame: ff::frame::Audio,
     resampler: Option<Resampler>,
@@ -295,6 +296,12 @@ fn is_iso(path: &str) -> bool {
 }
 
 impl Decoder {
+    // Playback uses at least 16 bits. A lossless conversion can preserve the
+    // original 8-bit WavPack storage without requantising those samples.
+    pub fn is_wavpack_8bit(&self) -> bool {
+        matches!(&self.src, Source::WavPack(w) if w.storage == 1)
+    }
+
     pub fn open(path: &str, subtrack: u32) -> Result<Self> {
         Self::open_limited(path, subtrack, None)
     }
@@ -323,7 +330,7 @@ impl Decoder {
         if !unwrap_dts {
             return Ok(d);
         }
-        let candidate = matches!(d.src, Source::File { bd: None, .. } | Source::Flac(_))
+        let candidate = matches!(d.src, Source::File { bd: None, .. } | Source::Flac(_) | Source::WavPack(_))
             && d.resampler.is_none()
             && d.fmt.bits == 16
             && d.fmt.channels == 2
@@ -417,7 +424,12 @@ impl Decoder {
     fn open_plain(path: &str, subtrack: u32, max_rate: Option<u32>, input: Option<(ff::format::context::Input, usize)>) -> Result<Self> {
         if input.is_none() && crate::flacsrc::is_flac(path) {
             if let Some(f) = Flac::open(path)? {
-                return Self::open_flac(path, subtrack, max_rate, f);
+                return Self::open_native(path, subtrack, max_rate, Source::Flac(f));
+            }
+        }
+        if path.to_ascii_lowercase().ends_with(".wv") {
+            if let Some(w) = crate::wavpack::Decoder::open(path)? {
+                return Self::open_native(path, subtrack, max_rate, Source::WavPack(Box::new(w)));
             }
         }
         // (channel order, valid bits) for sources whose layout FFmpeg cannot know.
@@ -504,7 +516,7 @@ impl Decoder {
             // FLAC in another container (Ogg, Matroska, MP4): FFmpeg only takes it apart.
             if ictx.stream(stream).unwrap().parameters().id() == ff::codec::Id::FLAC {
                 let bare = ictx.format().name() == "flac";
-                return Self::open_flac(path, subtrack, max_rate, if bare { Flac::open_bare(path)? } else { Flac::contained(ictx, stream)? });
+                return Self::open_native(path, subtrack, max_rate, Source::Flac(if bare { Flac::open_bare(path)? } else { Flac::contained(ictx, stream)? }));
             }
             // A length estimated from the bitrate (MP3 without a VBR header) is too rough to
             // tell a short file from a damaged one.
@@ -594,12 +606,17 @@ impl Decoder {
         Ok(d)
     }
 
-    /// A decoder for FLAC, which barfoo decodes itself.
-    fn open_flac(path: &str, subtrack: u32, max_rate: Option<u32>, flac: Flac) -> Result<Self> {
+    /// Both native decoders deliver interleaved, left-justified PCM.
+    fn open_native(path: &str, subtrack: u32, max_rate: Option<u32>, src: Source) -> Result<Self> {
+        let (codec, fmt) = match &src {
+            Source::Flac(f) => ("flac", f.fmt.clone()),
+            Source::WavPack(w) => ("wavpack", w.fmt.clone()),
+            _ => unreachable!(),
+        };
         let mut d = Decoder {
             diag: Diag::new(path, subtrack),
-            fmt: flac.fmt.clone(),
-            src: Source::Flac(flac),
+            fmt,
+            src,
             dec: None,
             frame: ff::frame::Audio::empty(),
             resampler: None,
@@ -613,15 +630,18 @@ impl Decoder {
             range_start: 0.0,
             range_len: None,
             trim_to: None,
-            codec: "flac".to_string(),
+            codec: codec.to_string(),
         };
         if !d.pull()? {
             return Err(anyhow!("no decodable audio in {path}"));
         }
         // The real format is only certain after the first block.
-        let Source::Flac(flac) = &d.src else { unreachable!() };
-        let source = flac.fmt.clone();
-        d.diag.expected = flac.duration();
+        let (source, duration) = match &d.src {
+            Source::Flac(f) => (f.fmt.clone(), f.duration()),
+            Source::WavPack(w) => (w.fmt.clone(), w.duration()),
+            _ => unreachable!(),
+        };
+        d.diag.expected = duration;
         d.fmt = max_rate.map_or(source.clone(), |m| source.limited(m));
         if d.fmt.rate != source.rate {
             // The resampler takes FFmpeg's frames: an empty one tells it the source's format.
@@ -680,6 +700,14 @@ impl Decoder {
 
     /// Decode until `self.frame` holds a frame. Returns false at end of stream.
     fn pull(&mut self) -> Result<bool> {
+        if let Source::WavPack(w) = &mut self.src {
+            let got = w.read();
+            for at in w.damage() {
+                self.diag.damaged(at);
+            }
+            self.diag.settling = false;
+            return got;
+        }
         let Some(dec) = self.dec.as_mut() else { return self.pull_flac() };
         let mut pkt = ff::Packet::empty();
         // Times the decoder failed to give a frame since the last good one (a good frame
@@ -724,8 +752,8 @@ impl Decoder {
                     }
                     Err(e) => return Err(e.into()),
                 },
-                // Has no FFmpeg decoder: `pull_flac` reads it.
-                Source::Flac(_) => return Ok(false),
+                // Native sources were handled above.
+                Source::Flac(_) | Source::WavPack(_) => return Ok(false),
                 Source::DtsPcm { inner, buf, spacing } => {
                     // Top up to one whole frame, aligned on a sync word.
                     let mut ended = false;
@@ -801,13 +829,18 @@ impl Decoder {
 
     /// Turn the frame in `self.frame` into interleaved output samples.
     fn produce(&mut self) -> Vec<i32> {
-        if let Source::Flac(flac) = &mut self.src {
+        let native = match &mut self.src {
+            Source::Flac(f) => Some((f.at(), &f.fmt, &mut f.data)),
+            Source::WavPack(w) => Some((w.at(), &w.fmt, &mut w.data)),
+            _ => None,
+        };
+        if let Some((at, fmt, samples)) = native {
             if std::mem::take(&mut self.resync) {
-                self.pos = flac.at();
+                self.pos = at;
             }
-            let data = std::mem::take(&mut flac.data);
+            let data = std::mem::take(samples);
             return match self.resampler.as_mut() {
-                Some(r) => unsafe { r.run(crate::flacsrc::frame(&data, flac.fmt.channels, flac.fmt.rate).as_ptr()) },
+                Some(r) => unsafe { r.run(crate::flacsrc::frame(&data, fmt.channels, fmt.rate).as_ptr()) },
                 None => data,
             };
         }
@@ -978,6 +1011,11 @@ impl Decoder {
                 self.pos = secs;
                 self.resync = true;
             }
+            Source::WavPack(w) => {
+                w.seek(secs)?;
+                self.pos = secs;
+                self.resync = true;
+            }
             Source::Flac(flac) => {
                 flac.seek(secs)?;
                 self.pos = secs;
@@ -1058,7 +1096,7 @@ impl Stream {
     /// `sink` lists the compressed formats the output accepts (empty = always decode).
     pub fn open(track: &Track, sink: &[String]) -> Result<Self> {
         let (path, subtrack) = (track.path.as_str(), track.subtrack);
-        let passthrough = if crate::flacsrc::is_flac(path) {
+        let passthrough = if crate::flacsrc::is_flac(path) || path.to_ascii_lowercase().ends_with(".wv") {
             // Never a bitstream a receiver takes: no need to open it to see.
             Ok(crate::spdif::Tried::No(None))
         } else if subtrack == 0 && !is_iso(path) {
@@ -1146,12 +1184,23 @@ pub fn probe_file(path: &str) -> Result<Vec<Track>> {
     let size = crate::vfs::size(path);
     let mut tags: HashMap<String, String> = HashMap::new();
     let flac = if crate::flacsrc::is_flac(path) { crate::flacsrc::info(path)? } else { None };
-    let (codec, rate, channels, bits, duration, bitrate) = if let Some(f) = flac {
+    // FFmpeg refuses WavPack whose channels have no speakers, which barfoo plays.
+    let input = if flac.is_none() { Some(open_input(path)) } else { None };
+    let own = match &input {
+        Some(Err(_)) if path.to_ascii_lowercase().ends_with(".wv") => crate::wavpack::Decoder::open(path)?,
+        _ => None,
+    };
+    let (codec, rate, channels, bits, duration, bitrate) = if let Some(w) = own {
+        tags = crate::tags::wavpack_items(path)?;
+        let duration = w.duration().unwrap_or(0.0);
+        let kbps = if duration > 0.0 { size as f64 * 8.0 / duration / 1000.0 } else { 0.0 };
+        ("wavpack".to_string(), w.fmt.rate, w.fmt.channels, w.fmt.bits, duration, kbps as u32)
+    } else if let Some(f) = flac {
         tags.extend(f.tags);
         let kbps = if f.duration > 0.0 { size as f64 * 8.0 / f.duration / 1000.0 } else { 0.0 };
         ("flac".to_string(), f.rate, f.channels, f.bits, f.duration, kbps as u32)
     } else {
-        let (ictx, idx) = open_input(path)?;
+        let (ictx, idx) = input.context("open")??;
         let st = ictx.stream(idx).unwrap();
         for (k, v) in st.metadata().iter().chain(ictx.metadata().iter()) {
             tags.insert(k.to_lowercase(), v.to_string());

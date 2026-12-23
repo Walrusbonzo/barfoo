@@ -13,7 +13,7 @@ somewhere and start barfoo.exe. Keep the other files beside it.
   device meanwhile.
 - For network amps and TVs: Settings > Outputs > Search network.
 
-Converting to WavPack also needs the wavpack program on the PATH. It is not included.
+The built-in WavPack codec handles lossless integer PCM. Its licence is in licenses/wavpack.txt.
 
 Phone app
 ---------

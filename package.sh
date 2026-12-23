@@ -14,6 +14,7 @@ rm -rf dist/linux
 mkdir -p "$out"
 install -m 755 target/release/barfoo "$out/barfoo"
 install -m 644 COPYING.Xiph "$out/COPYING.Xiph"
+install -m 644 COPYING.WavPack "$out/COPYING.WavPack"
 [ -z "$apk" ] || install -m 644 "$apk" "$out/barfoo-remote.apk"
 
 # The libraries that tie it to a system, from the program itself.

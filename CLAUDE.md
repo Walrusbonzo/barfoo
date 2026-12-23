@@ -14,11 +14,11 @@ FFmpeg shared libraries (`libavcodec`, `libavformat`, `libavutil`, `libswresampl
 - `./check-personal.sh <files>` fails when a file, or an APK's contents, names a home folder.
   `build.sh`, `package.sh`, `build-engine.sh` (release) and `sign-release.sh` all run it.
 - `./package.sh` makes the archive to give away, with [linux/README.txt](linux/README.txt) inside.
-- Don't make FFmpeg static or add heavy crates without asking: keep the binary small. External tools (curl, ffmpeg, wavpack) are run as subprocesses.
+- Don't make FFmpeg static or add heavy crates without asking: keep the binary small. External tools (curl, ffmpeg) are run as subprocesses.
 
 ## What FFmpeg decodes vs what barfoo does itself
 
-FFmpeg does all ordinary codec decoding and demuxing except FLAC: ALAC, APE, WavPack, TTA, TAK, WMA
+FFmpeg does all ordinary codec decoding and demuxing except FLAC and lossless integer WavPack PCM: ALAC, APE, TTA, TAK, WMA
 Lossless, PCM; MP3, AAC, Vorbis, Opus, Musepack, WMA; AC-3, E-AC-3, DTS/DTS-HD (`dca`),
 TrueHD, MLP, DSD, DST; containers such as Matroska, MP4, Ogg, DSF/DFF. Its spdif muxer builds
 the IEC 61937 bursts for HDMI passthrough ([src/spdif.rs](src/spdif.rs)).
@@ -27,6 +27,7 @@ barfoo's own code covers what FFmpeg doesn't:
 
 | Area | barfoo | FFmpeg |
 |---|---|---|
+| WavPack | Lossless integer PCM playback and conversion ([src/wavpack](src/wavpack/mod.rs)), APEv2 via lofty | Hybrid, floating point and DSD playback |
 | FLAC | Decoder, encoder and tag editor ([src/flac](src/flac/mod.rs), [src/flacsrc.rs](src/flacsrc.rs)) | Takes Ogg, Matroska and MP4 apart |
 | SACD ISO | TOC, areas, disc text, DSD/DST frame extraction ([src/sacd.rs](src/sacd.rs)) | DSD to PCM |
 | DST | Own decoder ported from libdstdec, the default ([src/dst.rs](src/dst.rs)) | Its `dst` decoder exists but isn't used by default |
@@ -74,11 +75,37 @@ a narrower set than FFmpeg can decode.
   AVX-512 MD5 is slower than the scalar one. Don't add those. (2026-12-22, Zen 4 only, with the
   machine busy: differences under about 3% aren't certain.)
 
+## WavPack ([src/wavpack](src/wavpack/mod.rs))
+
+- barfoo's own port of WavPack 5.9.0 for lossless integer PCM, decoding and encoding. Hybrid
+  (`.wvc` too), floating point and DSD files still go to FFmpeg. Next in line: DSD, then hybrid.
+  Keep the file headers; the licence is `COPYING.WavPack`.
+- The encoder's files are those of `wavpack --no-threads`, byte for byte, in all six qualities.
+  Without that option `wavpack` 5.9 uses several threads, which changes its output.
+- Single thread only, on purpose: the converter runs a track per thread.
+- All of a block's predictors run in one loop, each a frame behind the one before it
+  ([src/wavpack/wave.rs](src/wavpack/wave.rs)). The loops of `predict.rs` are the reference, and do the
+  first and last frames. `wave::fan` tries the extra mode's 13 terms side by side.
+- `wave` is written once over the `Vector` trait: AVX2 in [src/wavpack/x86.rs](src/wavpack/x86.rs), where the
+  main loop and the entropy reader are assembly, and NEON in [src/wavpack/arm.rs](src/wavpack/arm.rs). x86
+  without AVX2 takes the plain loops; `BARFOO_WAVPACK=plain` forces them. Change all together:
+  `vectors_do_as_the_loops_do` compares them.
+- Damaged blocks play as silence, so what follows keeps its time. `barfoo verify` takes `.wv` files
+  with a stored MD5.
+- Zen 4, one thread, multiples of real time (2026-12-23), fast / normal / high / very high:
+  decoding 1695 / 1460 / 1157 / 1059 at 16-bit and 765 / 668 / 525 / 481 at 24-bit; encoding 1113 / 979 / 891 / 815 and 442 / 399 / 366 / 337, extra mode 35 and 16.
+  Official `wavpack` with its assembly, 16-bit: decoding 1101 / 843 / 601 / 475, encoding
+  664 / 553 / 437 / 339, extra 13.
+- An AVX-512 version of `fan` is 6% slower on Zen 4: don't add one. The decoder mostly waits for its own
+  last results, so wider vectors don't help it. MD5 isn't interleaved with the encoder as FLAC's is.
+- Built for ARM and run under qemu it gives the same samples and files (2026-12-23). Not run on a
+  real ARM processor, a Zen 2 or Windows, and its speed there isn't known.
+
 ## MP3 and AAC encoding ([src/lossy.rs](src/lossy.rs))
 
 - Both go through the FFmpeg libraries, in the process (`Pump::run_lossy`): LAME as FFmpeg's
   `libmp3lame` encoder, and FFmpeg's own `aac`. Never run the `lame` program or `ffmpeg` to
-  encode. Only WavPack still gets WAV through a pipe (`Pump::run_wav`).
+  encode.
 - Files are written by FFmpeg's `mp3` muxer (ID3v2.4, Xing/LAME header with the padding) and
   `ipod` muxer (M4A); the phone's MP3 stream is the encoder's bare frames.
 - Checked against the programs they replace (2026-12-22, Linux): MP3 decodes to the same samples
@@ -256,8 +283,8 @@ with `BARFOO_LISTEN=127.0.0.1` (no mDNS, and the API can't be reached from the n
   colours, which can be too faint: keep white text on the primary blue at 4.5:1 or better.
 - Code that checks a track's file is there uses `vfs::exists`, not `Path::exists`, or every
   file on a share looks missing.
-- Not on Android yet: the helper programs (WavPack conversion, writing tags other than FLAC's).
-  Converting to FLAC, MP3 and AAC and editing FLAC tags need none of them and work there from
+- Android lacks the helper programs for some tag operations.
+  Converting to FLAC, WavPack, MP3 and AAC and editing FLAC and WavPack tags work from
   the command line (`barfoo convert`, `tag`, `util`), but the app has no screens for them.
 - Running the arm64 engine by hand on the x86_64 emulator: the translator ignores
   `LD_LIBRARY_PATH`, so link a test build with `-C link-arg=-Wl,-rpath,<folder on the device>`.

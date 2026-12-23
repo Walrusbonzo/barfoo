@@ -170,8 +170,9 @@ To build a daemon-only binary that doesn't need GTK:
 cargo build --release --no-default-features
 ```
 
-The converter and some utilities call command-line tools when they're used: `wavpack`,
-`ffmpeg` and `curl`. MP3 and AAC are encoded through the FFmpeg libraries.
+Barfoo decodes and encodes lossless integer WavPack PCM in Rust. Hybrid, floating-point
+and DSD WavPack playback still uses FFmpeg. MP3 and AAC encoding uses the FFmpeg libraries.
+Some utilities call `ffmpeg` and `curl`.
 
 ### Windows
 

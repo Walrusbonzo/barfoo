@@ -361,6 +361,16 @@ fn read_wavpack_ape(path: &str) -> Result<lofty::ape::ApeTag> {
     Ok(wv.ape().cloned().unwrap_or_default())
 }
 
+/// A WavPack file's text tags under their own names in lower case.
+pub fn wavpack_items(path: &str) -> Result<std::collections::HashMap<String, String>> {
+    let ape = read_wavpack_ape(path)?;
+    let text = |i: &lofty::ape::ApeItem| match i.value() {
+        lofty::tag::ItemValue::Text(t) => Some((i.key().to_lowercase(), t.replace('\0', ";"))),
+        _ => None,
+    };
+    Ok((&ape).into_iter().filter_map(text).collect())
+}
+
 fn save_ape(path: &str, ape: &lofty::ape::ApeTag) -> Result<()> {
     use lofty::tag::TagExt;
     ape.save_to_path(path, lofty::config::WriteOptions::default()).context("write WavPack tags")
@@ -368,7 +378,7 @@ fn save_ape(path: &str, ape: &lofty::ape::ApeTag) -> Result<()> {
 
 /// WavPack keeps an APEv2 tag at the end of the file, edited in place with lofty (FFmpeg
 /// can't write WavPack files that carry cover art).
-fn write_wavpack(path: &str, current: &Fields, changes: &Fields) -> Result<()> {
+pub(crate) fn write_wavpack(path: &str, current: &Fields, changes: &Fields) -> Result<()> {
     use lofty::ape::ApeItem;
     use lofty::tag::ItemValue;
     let mut ape = read_wavpack_ape(path)?;

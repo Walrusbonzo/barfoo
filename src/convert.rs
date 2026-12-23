@@ -1,7 +1,4 @@
-//! The converter: decode, remix channels, resample, dither and quantise, then encode: FLAC with
-//! barfoo's own encoder (`flac`), MP3 and AAC through the FFmpeg libraries (`lossy`: LAME and
-//! FFmpeg's AAC encoder), WavPack by handing a WAV stream to the `wavpack` program, the way
-//! foobar2000's converter drives command-line encoders.
+//! The converter uses native FLAC and WavPack encoders and FFmpeg for MP3 and AAC.
 //!
 //! Untouched audio stays bit-exact: when no remix, resample or bit-depth reduction is
 //! asked for, samples go to the encoder as decoded. Otherwise the work is done in 64-bit
@@ -17,9 +14,8 @@ use crate::titlefmt::{self, Fields};
 use crate::track::Track;
 use anyhow::{bail, Context, Result};
 use std::collections::HashSet;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::Arc;
@@ -349,6 +345,14 @@ pub fn fold(input: &[i32], output: &[i32], foobar: bool) -> Vec<Vec<f64>> {
     const H: f64 = std::f64::consts::FRAC_1_SQRT_2;
     let has = |id: i32| output.contains(&id);
     let mut m = vec![vec![0.0; input.len()]; output.len()];
+    // An unlabelled layout can contain several -1 IDs. Looking up each
+    // by name would mix them all into the first channel.
+    if input == output {
+        for (i, row) in m.iter_mut().enumerate() {
+            row[i] = 1.0;
+        }
+        return m;
+    }
     let put = |m: &mut Vec<Vec<f64>>, out: i32, i: usize, w: f64| {
         if let Some(o) = output.iter().position(|&x| x == out) {
             m[o][i] += w;
@@ -469,29 +473,6 @@ fn channel_mask(layout: &[i32]) -> u32 {
     }
 }
 
-fn wav_header(channels: u16, rate: u32, bits: u8, mask: u32) -> Vec<u8> {
-    let block = channels as u32 * (bits as u32 / 8);
-    let mut h = Vec::with_capacity(68);
-    h.extend_from_slice(b"RIFF");
-    h.extend_from_slice(&u32::MAX.to_le_bytes());
-    h.extend_from_slice(b"WAVEfmt ");
-    h.extend_from_slice(&40u32.to_le_bytes());
-    h.extend_from_slice(&0xfffeu16.to_le_bytes());
-    h.extend_from_slice(&channels.to_le_bytes());
-    h.extend_from_slice(&rate.to_le_bytes());
-    h.extend_from_slice(&(rate * block).to_le_bytes());
-    h.extend_from_slice(&(block as u16).to_le_bytes());
-    h.extend_from_slice(&(bits as u16).to_le_bytes());
-    h.extend_from_slice(&22u16.to_le_bytes());
-    h.extend_from_slice(&(bits as u16).to_le_bytes());
-    h.extend_from_slice(&mask.to_le_bytes());
-    // KSDATAFORMAT_SUBTYPE_PCM
-    h.extend_from_slice(&[1, 0, 0, 0, 0, 0, 0x10, 0, 0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x71]);
-    h.extend_from_slice(b"data");
-    h.extend_from_slice(&(u32::MAX - 68).to_le_bytes());
-    h
-}
-
 /// Sample-rate conversion of interleaved f64 with the SoX engine at full precision.
 struct Swr {
     ctx: *mut ff::ffi::SwrContext,
@@ -598,32 +579,6 @@ fn lossy_spec(codec: Codec, quality: usize, channels: usize) -> Option<lossy::Sp
     }
 }
 
-/// The `wavpack` command, reading WAV on stdin and writing `out`.
-fn wavpack(quality: usize, fields: &Fields, out: &Path) -> Command {
-    let mut c = crate::config::tool("wavpack");
-    // foobar2000's line is "-i -q [mode] -m"; -y lets the temporary file be replaced.
-    c.args(["-i", "-q", "-y", "-m"]);
-    c.args(match quality {
-        0 => &["-f"][..],
-        1 => &[][..],
-        2 => &["-h"][..],
-        3 => &["-hh"][..],
-        4 => &["-hx"][..],
-        _ => &["-hhx4"][..],
-    });
-    for (k, v) in tags::writable_fields(fields) {
-        let v = match k.as_str() {
-            "tracknumber" => fields.get("totaltracks").map(|t| format!("{v}/{t}")).unwrap_or(v.clone()),
-            "discnumber" => fields.get("totaldiscs").map(|t| format!("{v}/{t}")).unwrap_or(v.clone()),
-            "totaltracks" | "totaldiscs" => continue,
-            _ => v.clone(),
-        };
-        c.arg("-w").arg(format!("{}={v}", tags::ape_key(k)));
-    }
-    c.arg("-").arg("-o").arg(out);
-    c
-}
-
 /// Decoded audio on its way to an encoder: remixed, resampled and quantised as planned.
 struct Pump {
     mix: Vec<Vec<f64>>,
@@ -653,6 +608,9 @@ impl Pump {
     /// the source frames done so far.
     fn run(&mut self, dec: &mut Decoder, put: &mut dyn FnMut(&[i32]) -> Result<()>, cancel: &AtomicBool, progress: &dyn Fn(u64)) -> Result<()> {
         let (in_ch, out_ch) = (self.in_ch, self.out_ch);
+        // The encoder can borrow the decoded chunk when no samples move.
+        let direct = !self.float && in_ch == out_ch
+            && self.perm.as_ref().is_some_and(|p| p.iter().copied().eq((0..in_ch).map(Some)));
         let shift = 32 - self.bits as u32;
         let mut buf: Vec<i32> = Vec::new();
         let quantise = |buf: &mut Vec<i32>, q: &mut Quantiser, data: &[f64]| buf.extend(data.iter().map(|&x| q.run(x) << shift));
@@ -676,13 +634,13 @@ impl Pump {
                     None => mixed,
                 };
                 quantise(&mut buf, &mut self.q, &data);
-            } else {
+            } else if !direct {
                 let perm = self.perm.as_ref().unwrap();
                 for src in chunk.data.chunks_exact(in_ch) {
                     buf.extend(perm.iter().map(|p| p.map_or(0, |i| src[i])));
                 }
             }
-            put(&buf)?;
+            put(if direct { &chunk.data } else { &buf })?;
             done += frames as u64;
             progress(done);
         }
@@ -692,25 +650,6 @@ impl Pump {
             quantise(&mut buf, &mut self.q, &tail);
             put(&buf)?;
         }
-        Ok(())
-    }
-
-    /// `run` into `pipe` as one WAV stream, for the encoder that is a program.
-    fn run_wav(&mut self, dec: &mut Decoder, pipe: impl Write, cancel: &AtomicBool, progress: &dyn Fn(u64)) -> Result<()> {
-        let mut pipe = std::io::BufWriter::with_capacity(1 << 20, pipe);
-        pipe.write_all(&wav_header(self.out_ch as u16, self.rate, self.bits, channel_mask(&self.layout)))?;
-        let skip = 4 - self.bits as usize / 8;
-        let mut bytes: Vec<u8> = Vec::new();
-        let mut put = |samples: &[i32]| {
-            bytes.clear();
-            for v in samples {
-                // The top bytes: the samples are left-justified.
-                bytes.extend_from_slice(&v.to_le_bytes()[skip..]);
-            }
-            Ok(pipe.write_all(&bytes)?)
-        };
-        self.run(dec, &mut put, cancel, progress)?;
-        pipe.flush()?;
         Ok(())
     }
 
@@ -826,35 +765,22 @@ fn encode_lossy(dec: &mut Decoder, pump: &mut Pump, spec: lossy::Spec, fields: &
     pump.run_lossy(dec, enc, cancel, progress)
 }
 
-/// Write the pump's audio to the file `tmp` through the `wavpack` program.
-fn encode_with_program(dec: &mut Decoder, pump: &mut Pump, s: &Settings, fields: &Fields, tmp: &Path, cancel: &AtomicBool, progress: &dyn Fn(u64)) -> Result<()> {
-    let mut child = wavpack(s.quality, fields, tmp)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .with_context(|| format!("start the {:?} encoder", s.codec))?;
-    let mut err = child.stderr.take().unwrap();
-    let err_reader = std::thread::spawn(move || {
-        let mut s = String::new();
-        let _ = err.read_to_string(&mut s);
-        s
-    });
-    let pipe = child.stdin.take().unwrap();
-    let result = pump.run_wav(dec, pipe, cancel, progress);
-    // Closing stdin (dropped with the writer) lets the encoder finish.
-    if result.as_ref().is_err_and(|e| e.to_string() == "cancelled") {
-        let _ = child.kill();
-    }
-    let status = child.wait()?;
-    let stderr = err_reader.join().unwrap_or_default();
-    if !status.success() && !cancel.load(Ordering::Relaxed) {
-        // A write failing is usually the encoder having stopped: its own words say why.
-        bail!("encoder failed: {}", stderr.trim());
-    }
-    result?;
-    if !status.success() {
-        bail!("encoder failed: {}", stderr.trim());
+fn encode_wavpack(dec: &mut Decoder, pump: &mut Pump, s: &Settings, fields: &Fields, tmp: &Path, cancel: &AtomicBool, progress: &dyn Fn(u64)) -> Result<()> {
+    let file = std::fs::File::create(tmp).with_context(|| format!("create {}", tmp.display()))?;
+    let bits = if !pump.float && s.bits.is_none() && dec.is_wavpack_8bit() { 8 } else { pump.bits };
+    // One or two channels without speakers (a plain WAV) are mono and stereo, as the `wavpack`
+    // program takes them: other players refuse unnamed ones.
+    let layout = match pump.layout[..] {
+        [-1] => &[2][..],
+        [-1, -1] => &[0, 1],
+        _ => &pump.layout,
+    };
+    let mut enc = crate::wavpack::Encoder::new(file, layout, channel_mask(layout), bits, pump.rate, s.quality)?;
+    pump.run(dec, &mut |samples| enc.write(samples), cancel, progress)?;
+    enc.finish()?;
+    let tags: Fields = tags::writable_fields(fields).map(|(k, v)| (k.clone(), v.clone())).collect();
+    if !tags.is_empty() {
+        tags::write_wavpack(tmp.to_str().context("invalid output path")?, &Fields::new(), &tags)?;
     }
     Ok(())
 }
@@ -922,7 +848,7 @@ fn convert(t: &Track, s: &Settings, taken: &std::sync::Mutex<HashSet<PathBuf>>, 
     let made = match (s.codec, lossy_spec(s.codec, s.quality, pump.out_ch)) {
         (Codec::Flac, _) => encode_flac(&mut dec, &mut pump, s.quality, &fields, &tmp, cancel, &report),
         (_, Some(spec)) => encode_lossy(&mut dec, &mut pump, spec, &fields, &tmp, cancel, &report),
-        _ => encode_with_program(&mut dec, &mut pump, s, &fields, &tmp, cancel, &report),
+        _ => encode_wavpack(&mut dec, &mut pump, s, &fields, &tmp, cancel, &report),
     };
     if let Err(e) = made {
         let _ = std::fs::remove_file(&tmp);
@@ -941,6 +867,17 @@ fn convert(t: &Track, s: &Settings, taken: &std::sync::Mutex<HashSet<PathBuf>>, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preserve_unlabelled_channels() {
+        for layout in [&[-1][..], &[-1, -1], &[0, 1, -1, -1, 4, 5]] {
+            let expected: Vec<_> = (0..layout.len()).map(Some).collect();
+            for foobar in [false, true] {
+                let mix = fold(layout, &source_layout(layout), foobar);
+                assert_eq!(as_permutation(&mix).unwrap(), expected);
+            }
+        }
+    }
 
     #[test]
     fn downmix() {
