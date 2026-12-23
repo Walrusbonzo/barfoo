@@ -20,8 +20,8 @@ On another distribution, or after a major FFmpeg update, build barfoo from its s
 - With a firewall, let in TCP ports 8973 (music for network amps) and 8974 (the phone app), and
   UDP port 5353 (so that the app finds barfoo).
 
-Converting music, tag repairs, downloading covers and playing on the phone also use the programs
-lame, wavpack, ffmpeg and curl, when they are installed.
+Converting to WavPack, tag repairs and downloading covers also use the programs wavpack, ffmpeg
+and curl, when they are installed. MP3 needs an FFmpeg built with LAME, as distributions' are.
 
 barfoo's FLAC decoder and encoder are ported from libFLAC, whose licence is in COPYING.Xiph.
 

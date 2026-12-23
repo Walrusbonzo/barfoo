@@ -14,7 +14,7 @@ FFmpeg shared libraries (`libavcodec`, `libavformat`, `libavutil`, `libswresampl
 - `./check-personal.sh <files>` fails when a file, or an APK's contents, names a home folder.
   `build.sh`, `package.sh`, `build-engine.sh` (release) and `sign-release.sh` all run it.
 - `./package.sh` makes the archive to give away, with [linux/README.txt](linux/README.txt) inside.
-- Don't make FFmpeg static or add heavy crates without asking: keep the binary small. External tools (curl, ffmpeg, wavpack, lame) are run as subprocesses.
+- Don't make FFmpeg static or add heavy crates without asking: keep the binary small. External tools (curl, ffmpeg, wavpack) are run as subprocesses.
 
 ## What FFmpeg decodes vs what barfoo does itself
 
@@ -53,8 +53,7 @@ a narrower set than FFmpeg can decode.
   pictures. A container's packets are put back together as a plain FLAC stream for the same
   decoder. A `.flac` file without a FLAC header is identified by FFmpeg, then decoded here.
 - Seeking is exact to the sample. The first block's format counts, not the stream info's.
-- The converter and the phone's FLAC stream encode in the process (`Pump::run_flac`); the other
-  codecs still get WAV through a pipe (`Pump::run_wav`).
+- The converter and the phone's FLAC stream encode in the process (`Pump::run_flac`).
 - Tags are edited by `tags::edit_flac`: in place when the padding can take up the difference,
   else a copy that replaces the file. The time of change is kept. Metadata that can't be read
   with certainty is an error before anything is written.
@@ -74,6 +73,21 @@ a narrower set than FFmpeg can decode.
   assembly copy of the LPC loop is no faster than the compiled one, 32 registers gain 2%, and an
   AVX-512 MD5 is slower than the scalar one. Don't add those. (2026-12-22, Zen 4 only, with the
   machine busy: differences under about 3% aren't certain.)
+
+## MP3 and AAC encoding ([src/lossy.rs](src/lossy.rs))
+
+- Both go through the FFmpeg libraries, in the process (`Pump::run_lossy`): LAME as FFmpeg's
+  `libmp3lame` encoder, and FFmpeg's own `aac`. Never run the `lame` program or `ffmpeg` to
+  encode. Only WavPack still gets WAV through a pipe (`Pump::run_wav`).
+- Files are written by FFmpeg's `mp3` muxer (ID3v2.4, Xing/LAME header with the padding) and
+  `ipod` muxer (M4A); the phone's MP3 stream is the encoder's bare frames.
+- Checked against the programs they replace (2026-12-22, Linux): MP3 decodes to the same samples
+  at CBR 320, V2 and V4, and AAC files are the same bytes, 4.0 and 5.1 included.
+- MP3 tags come from `tags::ffmpeg_pairs`, as the tag editor writes them: every field is kept,
+  and the comment is a TXXX frame, not COMM.
+- The FFmpeg must have `libmp3lame`. The Android and Windows build scripts ask for it
+  (`build-deps.sh`: LAME 3.100 static into libavcodec; `setup-deps.ps1`: vcpkg's `mp3lame`),
+  but neither has been run since (2026-12-22): the libraries there need rebuilding first.
 
 ## Configuration
 
@@ -145,7 +159,7 @@ second, every two with the screen off, and at once after telling the engine some
 with Android's MediaPlayer and posts `/api/phone/report` (position, paused, ended, error).
 Quality High sends the original file when Android plays it and it is at most 16-bit stereo,
 otherwise FLAC 16-bit stereo at 44.1/48 kHz; Low is LAME V4. Encoding is `convert::stream`
-(the converter's pipeline into `lame`/`flac` on stdout). Encoded streams have no length, so a
+(the converter's pipeline into barfoo's FLAC encoder or LAME, in the process). Encoded streams have no length, so a
 seek is a new stream with `?start=`. Test on the emulator: the host is `10.0.2.2`.
 
 ## Android Player mode (proof of concept)

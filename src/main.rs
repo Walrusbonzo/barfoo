@@ -17,6 +17,7 @@ mod errlog;
 mod flac;
 mod flacsrc;
 mod isoformat;
+mod lossy;
 mod metabase;
 mod mp3fix;
 #[cfg(target_os = "android")]

@@ -1,7 +1,7 @@
 //! The converter: decode, remix channels, resample, dither and quantise, then encode: FLAC with
-//! barfoo's own encoder (`flac`), the others by handing a WAV stream to a reference encoder
-//! (wavpack, lame) or to FFmpeg's AAC encoder, the way foobar2000's converter drives
-//! command-line encoders.
+//! barfoo's own encoder (`flac`), MP3 and AAC through the FFmpeg libraries (`lossy`: LAME and
+//! FFmpeg's AAC encoder), WavPack by handing a WAV stream to the `wavpack` program, the way
+//! foobar2000's converter drives command-line encoders.
 //!
 //! Untouched audio stays bit-exact: when no remix, resample or bit-depth reduction is
 //! asked for, samples go to the encoder as decoded. Otherwise the work is done in 64-bit
@@ -10,11 +10,12 @@
 
 use crate::decode::{Decoder, PcmFormat};
 use crate::flac::encoder::{Config as FlacConfig, Encoder as FlacEncoder};
+use crate::lossy;
 use ffmpeg_next as ff;
 use crate::tags;
 use crate::titlefmt::{self, Fields};
 use crate::track::Track;
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{bail, Context, Result};
 use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -305,15 +306,22 @@ fn plan(fmt: &PcmFormat, s: &Settings) -> Plan {
             bits = 24;
         }
         Codec::Aac => {
-            while rate > 96000 {
-                rate /= 2;
-            }
-            if Some(rate) != s.rate.or(Some(fmt.rate)) {
+            if rate > 96000 {
+                while rate > 96000 {
+                    rate /= 2;
+                }
                 notes.push(format!("AAC goes up to 96 kHz: resampled to {} kHz", rate as f64 / 1000.0));
             }
             bits = 24;
         }
         Codec::Flac | Codec::WavPack => {}
+    }
+    // A rate the format hasn't got becomes the next one up that it has.
+    if let Some(spec) = lossy_spec(s.codec, s.quality, layout.len()) {
+        if let Some(&r) = spec.rates().iter().find(|&&r| r >= rate).filter(|&&r| r != rate) {
+            notes.push(format!("{} has no {} Hz: resampled to {} kHz", if s.codec == Codec::Mp3 { "MP3" } else { "AAC" }, rate, r as f64 / 1000.0));
+            rate = r;
+        }
     }
     Plan { layout, rate, bits, notes }
 }
@@ -577,83 +585,42 @@ fn flac_config(pump: &Pump, quality: usize, fields: &Fields) -> FlacConfig {
     c
 }
 
-/// The encoder command, reading WAV on stdin and writing `out`, or stdout when `out` is None.
-fn encoder(codec: Codec, quality: usize, channels: usize, fields: &Fields, out: Option<&Path>) -> Command {
-    let mut c;
+/// What `lossy` is to encode as for a codec and its quality setting; None for the lossless ones.
+fn lossy_spec(codec: Codec, quality: usize, channels: usize) -> Option<lossy::Spec> {
     match codec {
-        Codec::Flac => unreachable!("barfoo encodes FLAC itself"),
-        Codec::WavPack => {
-            c = crate::config::tool("wavpack");
-            // foobar2000's line is "-i -q [mode] -m"; -y lets the temporary file be replaced.
-            c.args(["-i", "-q", "-y", "-m"]);
-            c.args(match quality {
-                0 => &["-f"][..],
-                1 => &[][..],
-                2 => &["-h"][..],
-                3 => &["-hh"][..],
-                4 => &["-hx"][..],
-                _ => &["-hhx4"][..],
-            });
-            for (k, v) in tags::writable_fields(fields) {
-                let v = match k.as_str() {
-                    "tracknumber" => fields.get("totaltracks").map(|t| format!("{v}/{t}")).unwrap_or(v.clone()),
-                    "discnumber" => fields.get("totaldiscs").map(|t| format!("{v}/{t}")).unwrap_or(v.clone()),
-                    "totaltracks" | "totaldiscs" => continue,
-                    _ => v.clone(),
-                };
-                c.arg("-w").arg(format!("{}={v}", tags::ape_key(k)));
-            }
-            match out {
-                Some(out) => c.arg("-").arg("-o").arg(out),
-                None => c.args(["-", "-o", "-"]),
-            };
-        }
-        Codec::Mp3 => {
-            c = crate::config::tool("lame");
-            c.args(["-S", "--noreplaygain", "--add-id3v2", "--ignore-tag-errors"]);
-            match quality {
-                0 => c.args(["-b", "320"]),
-                q => c.args(["-V", &(q - 1).min(9).to_string()]),
-            };
-            for (k, v) in tags::writable_fields(fields) {
-                let v = v.clone();
-                let tn = |v: &String| fields.get("totaltracks").map(|t| format!("{v}/{t}")).unwrap_or(v.clone());
-                match k.as_str() {
-                    "title" => c.arg("--tt").arg(v),
-                    "artist" => c.arg("--ta").arg(v),
-                    "album" => c.arg("--tl").arg(v),
-                    "date" => c.arg("--ty").arg(v),
-                    "tracknumber" => c.arg("--tn").arg(tn(&v)),
-                    "genre" => c.arg("--tg").arg(v),
-                    "comment" => c.arg("--tc").arg(v),
-                    "album artist" => c.arg("--tv").arg(format!("TPE2={v}")),
-                    "composer" => c.arg("--tv").arg(format!("TCOM={v}")),
-                    "discnumber" => c.arg("--tv").arg(format!("TPOS={}", fields.get("totaldiscs").map(|t| format!("{v}/{t}")).unwrap_or(v))),
-                    _ => &mut c,
-                };
-            }
-            match out {
-                Some(out) => c.arg("-").arg(out),
-                None => c.args(["-", "-"]),
-            };
-        }
-        Codec::Aac => {
-            let kbps = [320, 256, 192, 160, 128][quality.min(4)] * channels.div_ceil(2);
-            c = crate::config::tool("ffmpeg");
-            c.args(["-nostdin", "-v", "error", "-y", "-f", "wav", "-ignore_length", "1", "-i", "-", "-c:a", "aac"]);
-            c.arg("-b:a").arg(format!("{kbps}k"));
-            for (k, v) in tags::ffmpeg_pairs(fields) {
-                if !v.is_empty() {
-                    c.arg("-metadata").arg(format!("{k}={v}"));
-                }
-            }
-            match out {
-                Some(out) => c.args(["-f", "ipod"]).arg(out),
-                // MP4 can't be written to a pipe; ADTS can.
-                None => c.args(["-f", "adts", "-"]),
-            };
-        }
+        // foobar2000's LAME slider: CBR 320, then -V 0 to 9.
+        Codec::Mp3 => Some(match quality {
+            0 => lossy::Spec::Mp3Cbr(320),
+            q => lossy::Spec::Mp3Vbr((q as u32 - 1).min(9)),
+        }),
+        Codec::Aac => Some(lossy::Spec::Aac([320, 256, 192, 160, 128][quality.min(4)] * channels.div_ceil(2) as u32)),
+        Codec::Flac | Codec::WavPack => None,
     }
+}
+
+/// The `wavpack` command, reading WAV on stdin and writing `out`.
+fn wavpack(quality: usize, fields: &Fields, out: &Path) -> Command {
+    let mut c = crate::config::tool("wavpack");
+    // foobar2000's line is "-i -q [mode] -m"; -y lets the temporary file be replaced.
+    c.args(["-i", "-q", "-y", "-m"]);
+    c.args(match quality {
+        0 => &["-f"][..],
+        1 => &[][..],
+        2 => &["-h"][..],
+        3 => &["-hh"][..],
+        4 => &["-hx"][..],
+        _ => &["-hhx4"][..],
+    });
+    for (k, v) in tags::writable_fields(fields) {
+        let v = match k.as_str() {
+            "tracknumber" => fields.get("totaltracks").map(|t| format!("{v}/{t}")).unwrap_or(v.clone()),
+            "discnumber" => fields.get("totaldiscs").map(|t| format!("{v}/{t}")).unwrap_or(v.clone()),
+            "totaltracks" | "totaldiscs" => continue,
+            _ => v.clone(),
+        };
+        c.arg("-w").arg(format!("{}={v}", tags::ape_key(k)));
+    }
+    c.arg("-").arg("-o").arg(out);
     c
 }
 
@@ -728,7 +695,7 @@ impl Pump {
         Ok(())
     }
 
-    /// `run` into `pipe` as one WAV stream, for the encoders that are programs.
+    /// `run` into `pipe` as one WAV stream, for the encoder that is a program.
     fn run_wav(&mut self, dec: &mut Decoder, pipe: impl Write, cancel: &AtomicBool, progress: &dyn Fn(u64)) -> Result<()> {
         let mut pipe = std::io::BufWriter::with_capacity(1 << 20, pipe);
         pipe.write_all(&wav_header(self.out_ch as u16, self.rate, self.bits, channel_mask(&self.layout)))?;
@@ -745,6 +712,12 @@ impl Pump {
         self.run(dec, &mut put, cancel, progress)?;
         pipe.flush()?;
         Ok(())
+    }
+
+    /// `run` into LAME or FFmpeg's AAC encoder, to its end.
+    fn run_lossy(&mut self, dec: &mut Decoder, mut enc: lossy::Encoder, cancel: &AtomicBool, progress: &dyn Fn(u64)) -> Result<()> {
+        self.run(dec, &mut |samples| enc.write(samples), cancel, progress)?;
+        enc.finish()
     }
 
     /// `run` into barfoo's FLAC encoder, to its end.
@@ -830,35 +803,11 @@ pub fn stream(t: &Track, start: f64, kind: StreamKind, out: &mut dyn Write) -> R
         let enc = FlacEncoder::new(out, flac_config(&pump, 5, &Fields::new()))?;
         return pump.run_flac(&mut dec, enc, &AtomicBool::new(false), &|_| {});
     }
-    let codec = Codec::Mp3;
-    // Always stereo (layout 1).
-    let mut child = encoder(codec, 5, 2, &Fields::new(), None)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .with_context(|| format!("start the {codec:?} encoder"))?;
-    let pipe = child.stdin.take().unwrap();
-    let mut encoded = child.stdout.take().unwrap();
-    // The decoder (made on its own thread: FFmpeg's state stays there) feeds the encoder,
-    // while this thread passes the encoded stream on.
-    let cancel = Arc::new(AtomicBool::new(false));
-    let stop = cancel.clone();
-    let t = t.clone();
-    let feeder = std::thread::Builder::new().name("stream-feed".into()).spawn(move || -> Result<()> {
-        let (mut dec, mut pump) = stream_source(&t, start, kind)?;
-        pump.run_wav(&mut dec, pipe, &stop, &|_| {})
-    })?;
-    let copied = std::io::copy(&mut encoded, out);
-    if copied.is_err() {
-        // The listener went away: stop decoding and the encoder.
-        cancel.store(true, Ordering::Relaxed);
-        let _ = child.kill();
-    }
-    let fed = feeder.join().map_err(|_| anyhow!("the stream's decoder stopped"))?;
-    let _ = child.wait();
-    copied?;
-    fed
+    // LAME, in this process too: each frame is sent as it is made.
+    let (mut dec, mut pump) = stream_source(t, start, kind)?;
+    let spec = lossy_spec(Codec::Mp3, 5, pump.out_ch).unwrap();
+    let enc = lossy::Encoder::to_stream(spec, pump.out_ch, channel_mask(&pump.layout), pump.rate, out)?;
+    pump.run_lossy(&mut dec, enc, &AtomicBool::new(false), &|_| {})
 }
 
 /// Write the pump's audio to the file `tmp` as FLAC.
@@ -871,9 +820,15 @@ fn encode_flac(dec: &mut Decoder, pump: &mut Pump, quality: usize, fields: &Fiel
     pump.run_flac(dec, enc, cancel, progress)
 }
 
-/// Write the pump's audio to the file `tmp` through an encoder that is a program of its own.
+/// Write the pump's audio to the file `tmp` as MP3 or AAC, with the tags.
+fn encode_lossy(dec: &mut Decoder, pump: &mut Pump, spec: lossy::Spec, fields: &Fields, tmp: &Path, cancel: &AtomicBool, progress: &dyn Fn(u64)) -> Result<()> {
+    let enc = lossy::Encoder::to_file(spec, pump.out_ch, channel_mask(&pump.layout), pump.rate, &tags::ffmpeg_pairs(fields), tmp)?;
+    pump.run_lossy(dec, enc, cancel, progress)
+}
+
+/// Write the pump's audio to the file `tmp` through the `wavpack` program.
 fn encode_with_program(dec: &mut Decoder, pump: &mut Pump, s: &Settings, fields: &Fields, tmp: &Path, cancel: &AtomicBool, progress: &dyn Fn(u64)) -> Result<()> {
-    let mut child = encoder(s.codec, s.quality, pump.out_ch, fields, Some(tmp))
+    let mut child = wavpack(s.quality, fields, tmp)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -964,10 +919,10 @@ fn convert(t: &Track, s: &Settings, taken: &std::sync::Mutex<HashSet<PathBuf>>, 
             last.set(at);
         }
     };
-    let made = if s.codec == Codec::Flac {
-        encode_flac(&mut dec, &mut pump, s.quality, &fields, &tmp, cancel, &report)
-    } else {
-        encode_with_program(&mut dec, &mut pump, s, &fields, &tmp, cancel, &report)
+    let made = match (s.codec, lossy_spec(s.codec, s.quality, pump.out_ch)) {
+        (Codec::Flac, _) => encode_flac(&mut dec, &mut pump, s.quality, &fields, &tmp, cancel, &report),
+        (_, Some(spec)) => encode_lossy(&mut dec, &mut pump, spec, &fields, &tmp, cancel, &report),
+        _ => encode_with_program(&mut dec, &mut pump, s, &fields, &tmp, cancel, &report),
     };
     if let Err(e) = made {
         let _ = std::fs::remove_file(&tmp);
@@ -1065,6 +1020,63 @@ mod tests {
                 assert!(got == samples[22_050 * 2..], "streamed");
             }
         }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// MP3 (LAME) and AAC through the FFmpeg libraries: files that hold the tags and the
+    /// source's length, and the phone's MP3 stream from a position.
+    #[test]
+    fn mp3_and_aac_through_ffmpeg() {
+        crate::decode::init();
+        let dir = std::env::temp_dir().join(format!("barfoo-lossy-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("a.flac");
+        let frames = 110_250usize;
+        let samples: Vec<i32> = (0..frames)
+            .flat_map(|i| {
+                let t = i as f64 / 44_100.0;
+                let v = |f: f64| (((t * f * std::f64::consts::TAU).sin() * 0.4 * 32768.0) as i32) << 16;
+                [v(440.0), v(1000.0)]
+            })
+            .collect();
+        let mut e = FlacEncoder::new_seekable(std::fs::File::create(&source).unwrap(), FlacConfig::new(44_100, 2, 16)).unwrap();
+        e.write_interleaved_left_justified(&samples).unwrap();
+        e.finish().unwrap();
+        let t = Track { path: source.to_string_lossy().into_owned(), title: "b".into(), artist: "c".into(), duration: 2.5, ..Default::default() };
+        let decoded = |p: &Path| {
+            let mut d = Decoder::open(&p.to_string_lossy(), 0).unwrap();
+            let mut got = Vec::new();
+            while let Some(c) = d.next().unwrap() {
+                got.extend(c.data);
+            }
+            (d.fmt.rate, d.fmt.channels as usize, got)
+        };
+        // The level of the left channel's 440 Hz tone, to tell the audio from silence or noise.
+        let level = |data: &[i32]| (data.iter().step_by(2).map(|&v| (v as f64 / 2147483648.0).powi(2)).sum::<f64>() / (data.len() / 2) as f64).sqrt();
+        for (codec, quality) in [(Codec::Mp3, 0), (Codec::Mp3, 5), (Codec::Aac, 1)] {
+            let s = Settings {
+                codec, quality, bits: None, rate: None, layout: None, foobar_downmix: false, folder: Some(dir.join("out")),
+                pattern: "%title%".into(), overwrite: true, input_gain: InputGain::Off, prevent_clipping: true, scan_output: OutputScan::Off,
+            };
+            let (out, notes) = convert(&t, &s, &Default::default(), &AtomicBool::new(false), &|_| {}).unwrap();
+            assert_eq!(notes, "");
+            let (rate, channels, got) = decoded(&out);
+            assert_eq!((rate, channels), (44_100, 2), "{codec:?}");
+            // MP3 records its padding, so the length is exact; AAC's last frame may show.
+            let extra = got.len() / 2 - frames;
+            assert!(if codec == Codec::Mp3 { extra == 0 } else { extra < 2048 }, "{codec:?}: {extra} frames too many");
+            assert!((level(&got) - 0.4 / 2f64.sqrt()).abs() < 0.01, "{codec:?}: level {}", level(&got));
+            let read = tags::read(&out.to_string_lossy()).unwrap();
+            assert_eq!((read.get("title").map(String::as_str), read.get("artist").map(String::as_str)), (Some("b"), Some("c")), "{codec:?}");
+        }
+        let streamed = dir.join("s.mp3");
+        stream(&t, 0.5, StreamKind::Mp3V4, &mut std::fs::File::create(&streamed).unwrap()).unwrap();
+        let (rate, channels, got) = decoded(&streamed);
+        assert_eq!((rate, channels), (44_100, 2));
+        // No header says where the audio ends: the encoder's delay and padding stay in.
+        let extra = got.len() as i64 / 2 - (frames as i64 - 22_050);
+        assert!((0..4 * 1152).contains(&extra), "streamed: {extra} frames too many");
+        assert!((level(&got) - 0.4 / 2f64.sqrt()).abs() < 0.02, "streamed: level {}", level(&got));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

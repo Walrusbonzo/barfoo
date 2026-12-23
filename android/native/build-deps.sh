@@ -1,5 +1,5 @@
 #!/bin/sh
-# Builds the C libraries Player mode needs (libbluray, libsoxr, FFmpeg, libsmb2, libnfs) for
+# Builds the C libraries Player mode needs (libbluray, libsoxr, LAME, FFmpeg, libsmb2, libnfs) for
 # one Android ABI.
 #
 #   android/native/build-deps.sh arm64-v8a     (phones and tablets)
@@ -20,8 +20,9 @@ NFS=libnfs-libnfs-8.1.0
 BLURAY=libbluray-1.5.0
 UDFREAD=libudfread-1.2.0
 SOXR=soxr-0.1.3-Source
+LAME=lame-3.100
 # What FFmpeg is built with: a change rebuilds it.
-FFMPEG_WITH="libbluray libsoxr"
+FFMPEG_WITH="libbluray libsoxr libmp3lame aac"
 MESON=${MESON:-$DEPS/venv/bin/meson}
 
 case $ABI in
@@ -85,9 +86,23 @@ make -j"$JOBS"
 make install >/dev/null
 fi
 
-# FFmpeg: shared libraries, decoders and demuxers only (barfoo encodes through subprocesses,
-# and its spdif muxer is the one muxer it needs), with libbluray for Blu-ray discs and libsoxr
-# for resampling. libsoxr is found by paths relative to the build folder: FFmpeg keeps its
+# LAME, the MP3 encoder: static, into libavcodec, where barfoo reaches it as FFmpeg's
+# libmp3lame encoder. The library only: no program, and no MP3 decoder of its own.
+if [ ! -e "$OUT/lib/libmp3lame.a" ]; then
+rm -rf "$BUILD/lame"
+mkdir -p "$BUILD/lame"
+cd "$BUILD/lame"
+CC=$TRIPLE$API-clang AR=llvm-ar RANLIB=llvm-ranlib "$DEPS/src/$LAME/configure" \
+    --host=$TRIPLE --prefix="$OUT" --disable-shared --enable-static --with-pic \
+    --disable-frontend --disable-decoder --disable-gtktest >/dev/null
+make -j"$JOBS" >/dev/null
+make install >/dev/null
+rm -f "$OUT/lib/.ffmpeg-with"
+fi
+
+# FFmpeg: shared libraries, decoders and demuxers, and the little barfoo writes with: the
+# spdif muxer, and MP3 (LAME) and AAC encoding with their mp3 and ipod (M4A) muxers. With
+# libbluray for Blu-ray discs and libsoxr for resampling. libsoxr is found by paths relative to the build folder: FFmpeg keeps its
 # configure options in the library, and an absolute path would put this folder's in it.
 if [ "$(cat "$OUT/lib/.ffmpeg-with" 2>/dev/null)" != "$FFMPEG_WITH" ]; then
 rm -rf "$BUILD/ffmpeg"
@@ -101,6 +116,8 @@ PKG_CONFIG_LIBDIR="$OUT/lib/pkgconfig" PKG_CONFIG_PATH= \
     --enable-shared --disable-static --enable-pic $ASM \
     --disable-programs --disable-doc --disable-network \
     --disable-encoders --disable-muxers --enable-muxer=spdif \
+    --enable-libmp3lame --enable-encoder=libmp3lame --enable-encoder=aac \
+    --enable-muxer=mp3 --enable-muxer=ipod --enable-protocol=file \
     --disable-hwaccels --disable-indevs --disable-outdevs --disable-filters \
     --enable-filter=aresample --enable-filter=anull --enable-filter=abuffer --enable-filter=abuffersink \
     --enable-libbluray --pkg-config=pkg-config --pkg-config-flags=--static --enable-libsoxr --extra-libs=-lm \

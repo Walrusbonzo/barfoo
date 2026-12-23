@@ -48,8 +48,8 @@ if("xml2" IN_LIST FEATURES)
 '@
 
 $triplet = 'x64-windows-release'
-# --recurse below lets a changed feature list rebuild what is installed. soxr is the resampler barfoo asks FFmpeg for.
-$packages = @('ffmpeg[core,avcodec,avdevice,avfilter,avformat,swresample,swscale,ffmpeg,zlib,bluray,soxr]')
+# --recurse below lets a changed feature list rebuild what is installed. soxr is the resampler barfoo asks FFmpeg for, mp3lame its MP3 encoder.
+$packages = @('ffmpeg[core,avcodec,avdevice,avfilter,avformat,swresample,swscale,ffmpeg,zlib,bluray,soxr,mp3lame]')
 # pkgconf is how the GTK crates find the libraries.
 if (-not $DaemonOnly) { $packages += 'gtk', 'pkgconf' }
 & "$vcpkg\vcpkg.exe" install @packages `

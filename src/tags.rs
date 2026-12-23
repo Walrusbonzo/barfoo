@@ -422,7 +422,7 @@ fn keep_mp3_audio(path: &str, tmp: &Path) -> Result<()> {
 
 /// The ID3v2 version barfoo writes MP3 tags as (FFmpeg's `-id3v2_version`): 2.4, as
 /// foobar2000 does, with multiple values and UTF-8 text.
-const MP3_ID3V2: &str = "4";
+pub const MP3_ID3V2: &str = "4";
 
 fn write_ffmpeg(path: &str, current: &Fields, changes: &Fields) -> Result<()> {
     let merged = with_partners(current, changes);

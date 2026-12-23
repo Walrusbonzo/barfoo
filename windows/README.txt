@@ -13,8 +13,7 @@ somewhere and start barfoo.exe. Keep the other files beside it.
   device meanwhile.
 - For network amps and TVs: Settings > Outputs > Search network.
 
-Converting to MP3 or WavPack, and playing on the phone in Low quality, also need the lame and
-wavpack programs on the PATH. They are not included.
+Converting to WavPack also needs the wavpack program on the PATH. It is not included.
 
 Phone app
 ---------
