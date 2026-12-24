@@ -4,7 +4,19 @@
 //! A block holds bytes of eight samples, the first in the highest bit, one from each channel in
 //! turn. They are stored as they are (mode 0), byte by byte with probabilities that go by the
 //! channel's last byte (mode 1, "fast"), or bit by bit with an adaptive filter (mode 3, "high").
+#[cfg(target_arch = "x86_64")]
+mod fast;
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+mod lanes;
 mod vector;
+#[cfg(target_arch = "aarch64")]
+mod arm;
+#[cfg(target_arch = "aarch64")]
+use arm as assembly;
+#[cfg(target_arch = "x86_64")]
+mod x86;
+#[cfg(target_arch = "x86_64")]
+use x86 as assembly;
 
 use super::encode::{field, header, seal};
 use super::{DSD, FALSE_STEREO, FIRST, LAST, MONO};
@@ -19,6 +31,7 @@ pub(super) const MD5: usize = 41;
 
 /// Bits of the last byte that choose a table in the fast mode, at most.
 const MOST_HISTORY: u32 = 5;
+const MOST_TABLES: usize = 1 << MOST_HISTORY;
 /// The most that the probabilities of a table may add up to, on average.
 const MOST_PER_BIN: usize = 1280;
 /// Codes above this one stand for runs of zeros in the stored probabilities.
@@ -36,6 +49,9 @@ const FEWEST: usize = 280;
 
 /// Room beyond what is written.
 const SPARE: usize = 16;
+/// The most that the high mode writes for a byte of two channels: four bytes a bit, the last with
+/// what is behind it.
+const MOST_AFTER: usize = 16 * 4 + 4;
 
 fn crc_step(crc: u32, byte: u8) -> u32 {
     crc.wrapping_mul(3).wrapping_add(byte as u32)
@@ -114,24 +130,29 @@ impl Coder {
 
 /// A table of the fast mode: how likely each byte is after a certain one.
 #[derive(Clone, Copy)]
+#[repr(C, align(64))]
 struct Bin {
-    /// What the bytes before this one add up to, and the byte's own share.
-    share: [(u16, u16); 256],
+    /// What the bytes before this one add up to, and in the low half the byte's own share.
+    share: [u32; 256],
     total: u32,
-    /// Its reciprocal, as `part` wants it.
-    inverse: u64,
     /// Where the bin's part of the lookup table starts.
     lookup: u32,
+    /// The reciprocal of `total`, as `part` wants it.
+    inverse: u64,
 }
 impl Bin {
     fn new(probabilities: &[u8; 256]) -> Self {
         let mut sum = 0;
         let share = probabilities.map(|p| {
             let before = sum;
-            sum += p as u16;
-            (before, p as u16)
+            sum += p as u32;
+            before << 16 | p as u32
         });
-        Self { share, total: sum as u32, inverse: u64::MAX / (sum as u64).max(1), lookup: 0 }
+        Self { share, total: sum, inverse: u64::MAX / (sum as u64).max(1), lookup: 0 }
+    }
+    #[inline(always)]
+    fn of(&self, byte: usize) -> (u32, u32) {
+        (self.share[byte] >> 16, self.share[byte] & 0xffff)
     }
     /// `range / total`, by multiplication: exact, whatever the range.
     #[inline(always)]
@@ -160,6 +181,10 @@ fn read_probabilities(src: &mut &[u8], bins: usize) -> Result<Vec<[u8; 256]>> {
     Ok(flat.as_chunks::<256>().0.to_vec())
 }
 
+/// The memory of a block's tables.
+#[derive(Default)]
+struct Tables(Vec<Bin>, Vec<u8>);
+
 /// The fast mode's decoder, on its way through a block.
 struct FastReader<'a> {
     bins: Vec<Bin>,
@@ -170,18 +195,24 @@ struct FastReader<'a> {
     crc: u32,
 }
 impl<'a> FastReader<'a> {
-    fn new(mut src: &'a [u8]) -> Result<Self> {
+    fn new(src: &'a [u8]) -> Result<Self> {
+        Self::within(src, Tables::default())
+    }
+    /// With the memory of tables that aren't needed any more.
+    fn within(mut src: &'a [u8], Tables(mut bins, mut lookup): Tables) -> Result<Self> {
         let history = super::take(&mut src, 1)?[0] as u32;
         ensure!(history <= MOST_HISTORY, "invalid DSD history");
         let count = 1 << history;
-        let mut bins: Vec<Bin> = read_probabilities(&mut src, count)?.iter().map(Bin::new).collect();
+        bins.clear();
+        bins.extend(read_probabilities(&mut src, count)?.iter().map(Bin::new));
         let sum: usize = bins.iter().map(|b| b.total as usize).sum();
         ensure!(sum <= count * MOST_PER_BIN, "oversized DSD probabilities");
-        let mut lookup = Vec::with_capacity(sum);
+        lookup.clear();
+        lookup.reserve(sum);
         for bin in &mut bins {
             bin.lookup = lookup.len() as u32;
-            for (byte, &(_, p)) in bin.share.iter().enumerate() {
-                lookup.resize(lookup.len() + p as usize, byte as u8);
+            for (byte, share) in bin.share.iter().enumerate() {
+                lookup.resize(lookup.len() + (share & 0xffff) as usize, byte as u8);
             }
         }
         Ok(Self { bins, lookup, r: Reader::new(src)?, last: [0; 2], crc: u32::MAX })
@@ -199,7 +230,41 @@ fn read_fast<const N: usize, const W: usize>(blocks: &mut [FastReader; W], outs:
         (low[w], range[w], value[w], at[w], crc[w]) = (b.r.low, b.r.range, b.r.value, b.r.at, b.crc);
         last[w].copy_from_slice(&b.last[..N]);
     }
-    for i in 0..len {
+    #[cfg(not(target_arch = "aarch64"))]
+    let done = 0;
+    #[cfg(target_arch = "aarch64")]
+    let mut done = 0;
+    #[cfg(target_arch = "aarch64")]
+    while W == 2 && blocks.iter().all(|b| b.bins.len() == MOST_TABLES) {
+        // So many frames can't go past the end of what there is to read.
+        let n = (0..W).map(|w| blocks[w].r.src.len().saturating_sub(at[w]) / (8 * N)).min().unwrap_or(0).min(len - done + 1);
+        if n < 32 {
+            break;
+        }
+        let n = n - 1;
+        // SAFETY: there is room for them.
+        unsafe {
+            let mut two: [arm::Reader; 2] = std::array::from_fn(|w| arm::Reader {
+                bins: blocks[w].bins.as_ptr(),
+                text: blocks[w].lookup.as_ptr(),
+                at: blocks[w].r.src.as_ptr().add(at[w]),
+                out: outs[w][done * N..][..n * N].as_mut_ptr(),
+                low: low[w] as u64,
+                size: range[w] as u64 + 1,
+                value: value[w] as u64,
+                last: [last[w][0], last[w][N - 1]],
+            });
+            ensure!(arm::read_fast::<N>(&mut two, n), "invalid DSD byte");
+            for (w, r) in two.iter().enumerate() {
+                at[w] = r.at.offset_from(blocks[w].r.src.as_ptr()) as usize;
+                (low[w], range[w], value[w]) = (r.low as u32, (r.size - 1) as u32, r.value as u32);
+                last[w].copy_from_slice(&r.last[..N]);
+                crc[w] = checksum(crc[w], &outs[w][done * N..][..n * N]);
+            }
+        }
+        done += n;
+    }
+    for i in done..len {
         for c in 0..N {
             for w in 0..W {
                 let b = &blocks[w];
@@ -221,11 +286,11 @@ fn read_fast<const N: usize, const W: usize>(blocks: &mut [FastReader; W], outs:
                 let index = r.value / unit;
                 ensure!(index < bin.total, "invalid DSD byte");
                 let byte = b.lookup[(bin.lookup + index) as usize];
-                let (before, share) = bin.share[byte as usize];
-                let before = before as u32 * unit;
+                let (before, share) = bin.of(byte as usize);
+                let before = before * unit;
                 r.low = r.low.wrapping_add(before);
                 r.value -= before;
-                r.range = share as u32 * unit - 1;
+                r.range = share * unit - 1;
                 r.settle();
                 (at[w], low[w], range[w], value[w]) = (r.at, r.low, r.range, r.value);
                 crc[w] = crc_step(crc[w], byte);
@@ -428,7 +493,7 @@ pub(super) fn read(mut field: &[u8], out: &mut [u8], n: usize) -> Result<u32> {
         0 => {
             ensure!(field.len() == out.len(), "invalid DSD block length");
             out.copy_from_slice(field);
-            Ok(checksum(out))
+            Ok(checksum(u32::MAX, out))
         }
         1 if n == 1 => read_fast_alone::<1>(field, out),
         1 => read_fast_alone::<2>(field, out),
@@ -441,7 +506,9 @@ pub(super) fn read(mut field: &[u8], out: &mut [u8], n: usize) -> Result<u32> {
 /// How many blocks are decoded together that have their audio as `field` does, from `n` channels.
 pub(super) fn together(field: &[u8], n: usize) -> usize {
     match field {
-        [_, 1, ..] if (1..=2).contains(&n) && !in_order() => 2,
+        #[cfg(target_arch = "x86_64")]
+        [_, 1, ..] if (1..=2).contains(&n) && vector::can() => vector::L,
+        [_, 1, ..] if (1..=2).contains(&n) => 2,
         [_, 3, ..] if (1..=2).contains(&n) && vector::can() => vector::L,
         _ => 1,
     }
@@ -449,7 +516,7 @@ pub(super) fn together(field: &[u8], n: usize) -> usize {
 
 /// Blocks' memory, kept for the next ones: new memory costs page faults, on Android above all.
 #[derive(Default)]
-pub(super) struct Pool(Vec<Vec<u8>>);
+pub(super) struct Pool(Vec<Vec<u8>>, Vec<Tables>, #[cfg(target_arch = "x86_64")] fast::Fast);
 impl Pool {
     /// `len` bytes, of anything.
     fn take(&mut self, len: usize) -> Vec<u8> {
@@ -464,15 +531,6 @@ impl Pool {
     }
 }
 
-/// Small ARM cores, which run instructions in the order given, have nothing to gain from a second
-/// block to go on with.
-fn in_order() -> bool {
-    #[cfg(target_arch = "aarch64")]
-    return crate::flac::in_order();
-    #[cfg(not(target_arch = "aarch64"))]
-    false
-}
-
 /// Decodes blocks that `together` puts together, up to as many as it says, given by their audio
 /// fields and lengths in bytes. Returns their audio and its checksums, or nothing when one is
 /// damaged or it wouldn't be faster than one after the other.
@@ -484,7 +542,8 @@ fn read_some<const N: usize>(blocks: &[(&[u8], usize)], pool: &mut Pool) -> Opti
     let shortest = blocks.iter().map(|b| b.1).min()? / N;
     let sums: Vec<u32> = match blocks {
         [(&[_, 1, ref a @ ..], _), (&[_, 1, ref b @ ..], _)] => {
-            let mut two = [FastReader::new(a).ok()?, FastReader::new(b).ok()?];
+            let [x, y] = [0; 2].map(|_| pool.1.pop().unwrap_or_default());
+            let mut two = [FastReader::within(a, x).ok()?, FastReader::within(b, y).ok()?];
             let [a, b] = &mut outs[..] else { return None };
             read_fast::<N, 2>(&mut two, &mut [&mut a[..], &mut b[..]], shortest).ok()?;
             for (r, out) in two.iter_mut().zip([a, b]) {
@@ -492,7 +551,49 @@ fn read_some<const N: usize>(blocks: &[(&[u8], usize)], pool: &mut Pool) -> Opti
                 let len = rest.len() / N;
                 read_fast::<N, 1>(std::array::from_mut(r), &mut [rest], len).ok()?;
             }
-            two.map(|r| r.crc).into()
+            let sums = two.iter().map(|r| r.crc).collect();
+            pool.1.extend(two.map(|r| Tables(r.bins, r.lookup)));
+            sums
+        }
+        #[cfg(target_arch = "x86_64")]
+        _ if (3..=vector::L).contains(&blocks.len()) && blocks.iter().all(|b| matches!(b.0, [_, 1, ..])) => {
+            if blocks.len() < fast::LEAST {
+                // Two at a time.
+                outs.into_iter().for_each(|v| pool.put(v));
+                let mut all = Vec::with_capacity(blocks.len());
+                for two in blocks.chunks(2) {
+                    match two {
+                        [(field, len)] => {
+                            let mut out = pool.take(*len);
+                            let crc = read(field, &mut out, N).ok()?;
+                            all.push((out, crc));
+                        }
+                        _ => all.extend(read_some::<N>(two, pool)?),
+                    }
+                }
+                return Some(all);
+            }
+            // Lanes that are left do the first block again, for nothing.
+            let mut spare: Vec<Vec<u8>> = (blocks.len()..vector::L).map(|_| pool.take(shortest * N)).collect();
+            let mut readers = Vec::with_capacity(vector::L);
+            for l in 0..vector::L {
+                let field = blocks.get(l).unwrap_or(&blocks[0]).0;
+                readers.push(FastReader::within(&field[2..], pool.1.pop().unwrap_or_default()).ok()?);
+            }
+            let mut readers: [FastReader; vector::L] = readers.try_into().ok()?;
+            let mut slices: Vec<&mut [u8]> = outs.iter_mut().chain(&mut spare).map(|o| &mut o[..]).collect();
+            if !fast::read_fast::<N>(&mut readers, slices.as_mut_slice().try_into().ok()?, shortest, &mut pool.2) {
+                return None;
+            }
+            for (r, out) in readers.iter_mut().zip(&mut outs) {
+                let rest = &mut out[shortest * N..];
+                let len = rest.len() / N;
+                read_fast::<N, 1>(std::array::from_mut(r), &mut [rest], len).ok()?;
+            }
+            let sums = readers.iter().take(blocks.len()).map(|r| r.crc).collect();
+            spare.into_iter().for_each(|v| pool.put(v));
+            pool.1.extend(readers.map(|r| Tables(r.bins, r.lookup)));
+            sums
         }
         _ if blocks.len() >= vector::WORTH && blocks.len() <= vector::L && blocks.iter().all(|b| matches!(b.0, [_, 3, ..])) => {
             // Lanes that are left do the first block again, for nothing.
@@ -553,9 +654,58 @@ fn write_probabilities(tables: &[[u8; 256]], out: &mut Vec<u8>) {
     out.push(0);
 }
 
+/// How often each byte comes after each other one of its channel, of which only the bits in `mask`
+/// count: they times 256, and the byte, are the place.
+fn count_pairs<const N: usize>(data: &[u8], mask: u8) -> Box<[u32; MOST_TABLES * 256]> {
+    let mut counts = Box::new([0; MOST_TABLES * 256]);
+    let mut add = |place: usize| counts[place & (MOST_TABLES * 256 - 1)] += 1;
+    let start = data.len().min(N);
+    data[..start].iter().for_each(|&b| add(b as usize));
+    let (last, bytes) = (&data[..data.len() - start], &data[start..]);
+    let ((last, last_rest), (bytes, rest)) = (last.as_chunks::<8>(), bytes.as_chunks::<8>());
+    // Eight places at a time, those of every second byte in the four quarters of a number.
+    let (low, high) = (0x00ff_00ff_00ff_00ff_u64, u64::from_le_bytes([0, mask, 0, mask, 0, mask, 0, mask]));
+    for (last, bytes) in last.iter().zip(bytes) {
+        let (last, bytes) = (u64::from_le_bytes(*last), u64::from_le_bytes(*bytes));
+        for places in [last << 8 & high | bytes & low, last & high | bytes >> 8 & low] {
+            add(places as u16 as usize);
+            add((places >> 16) as u16 as usize);
+            add((places >> 32) as u16 as usize);
+            add((places >> 48) as usize);
+        }
+    }
+    for (last, byte) in last_rest.iter().zip(rest) {
+        add(((last & mask) as usize) << 8 | *byte as usize);
+    }
+    counts
+}
+
+/// The fast mode's tables as the encoder wants them.
+#[repr(C)]
+struct Shares {
+    /// The reciprocals of what the tables add up to, as in `Bin`.
+    inverses: [u64; MOST_TABLES],
+    /// By table and byte: in the high half what the bytes before this one add up to, in the low half
+    /// the byte's own share.
+    shares: [[u64; 256]; MOST_TABLES],
+}
+
+/// The fast mode's encoder in assembly, on its way through a block.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+struct Writer {
+    tables: *const Shares,
+    data: *const u8,
+    out: *mut u8,
+    /// As in `write_fast`.
+    low: u64,
+    size: u64,
+}
+
 /// What the fast mode needs to know of a block's data before it writes it.
 struct FastPlan {
-    bins: Vec<Bin>,
+    tables: Box<Shares>,
+    /// Which bits of the byte before choose the table.
+    mask: usize,
     /// How many of the encoded bytes are the tables.
     head: usize,
     /// Fewer bytes than this are fewer than those of the best that can come after the tables.
@@ -563,7 +713,7 @@ struct FastPlan {
 }
 impl FastPlan {
     /// Appends the tables to `out`. None when there is too little data to be worth it.
-    fn new<const N: usize>(data: &[u8], out: &mut Vec<u8>) -> Option<Self> {
+    fn new<const N: usize>(data: &[u8], out: &mut Vec<u8>, memory: &mut Vec<Box<Shares>>) -> Option<Self> {
         let history = match data.len() {
             ..FEWEST => return None,
             ..560 => 0,
@@ -575,14 +725,8 @@ impl FastPlan {
         };
         let count = 1usize << history;
         let mask = count - 1;
-        let mut counts = vec![[0u32; 256]; count];
-        let mut last = [0usize; N];
-        for bytes in data.as_chunks::<N>().0 {
-            for c in 0..N {
-                counts[last[c] & mask][bytes[c] as usize] += 1;
-                last[c] = bytes[c] as usize;
-            }
-        }
+        let counts = count_pairs::<N>(data, mask as u8);
+        let counts = &counts.as_chunks::<256>().0[..count];
         let mut tables: Vec<[u8; 256]> = counts.iter().map(probabilities).collect();
         let mut sums: Vec<usize> = tables.iter().map(|t| t.iter().map(|&p| p as usize).sum()).collect();
         // The decoder's tables have a fixed size: the largest are halved until they fit.
@@ -603,7 +747,16 @@ impl FastPlan {
             }
         }
         let head = out.len() - start;
-        Some(Self { bins: tables.iter().map(Bin::new).collect(), head, least: ((bits / 8.0) as usize).saturating_sub(SPARE) })
+        let mut to = memory.pop().unwrap_or_else(|| Box::new(Shares { inverses: [0; MOST_TABLES], shares: [[0; 256]; MOST_TABLES] }));
+        for (i, table) in tables.iter().enumerate() {
+            let mut sum = 0u64;
+            for (share, &p) in to.shares[i].iter_mut().zip(table) {
+                *share = sum << 32 | p as u64;
+                sum += p as u64;
+            }
+            to.inverses[i] = u64::MAX / sum.max(1);
+        }
+        Some(Self { tables: to, mask, head, least: ((bits / 8.0) as usize).saturating_sub(SPARE) })
     }
 }
 
@@ -613,45 +766,94 @@ impl FastPlan {
 #[inline(always)]
 fn write_fast<const N: usize, const W: usize>(data: [&[u8]; W], plans: [&FastPlan; W], outs: [&mut Vec<u8>; W]) -> bool {
     let len = data[0].len();
-    let bins = plans.map(|p| &p.bins[..]);
     let limits: [usize; W] = std::array::from_fn(|w| outs[w].len() - plans[w].head + len - 10);
     let mut at: [usize; W] = std::array::from_fn(|w| outs[w].len());
     let outs = outs.map(|out| {
         out.resize(out.len() + len + SPARE, 0);
         out
     });
-    let mut low = [0; W];
-    let mut range = [u32::MAX; W];
+    // The range's start is in the high half, so that what is shifted out of it is gone, and its
+    // size, which is one more than `Coder::range`, may be 1 << 32.
+    let mut low = [0u64; W];
+    let mut size = [1u64 << 32; W];
     let mut last = [[0usize; N]; W];
     let data = data.map(|d| d.as_chunks::<N>().0);
-    'all: for i in 0..data[0].len() {
-        for c in 0..N {
-            for w in 0..W {
-                if at[w] >= limits[w] {
-                    break 'all;
+    let frames = data[0].len();
+    // Frames, or fewer when one isn't smaller.
+    macro_rules! frames {
+        ($frames:expr) => {
+            'all: for i in $frames {
+                for c in 0..N {
+                    for w in 0..W {
+                        if at[w] >= limits[w] {
+                            break 'all;
+                        }
+                        let plan = plans[w];
+                        let byte = data[w][i][c];
+                        let table = last[w][c] & plan.mask & (MOST_TABLES - 1);
+                        let part = |size: u64| ((size as u128 * plan.tables.inverses[table] as u128) >> 64) as u64;
+                        let mut unit = part(size[w]);
+                        if unit == 0 {
+                            outs[w][at[w]..at[w] + 4].copy_from_slice(&((low[w] >> 32) as u32).to_be_bytes());
+                            at[w] += 4;
+                            (low[w], size[w]) = (0, 1 << 32);
+                            unit = part(size[w]);
+                        }
+                        // Both halves of the entry at once: the byte's own share of the range fits the low one.
+                        let both = plan.tables.shares[table][byte as usize].wrapping_mul(unit);
+                        let own = both as u32 as u64;
+                        let start = low[w].wrapping_add(both - own);
+                        let bits = (start ^ start.wrapping_add((own << 32).wrapping_sub(1))).leading_zeros() & !7;
+                        outs[w][at[w]..at[w] + 8].copy_from_slice(&start.to_be_bytes());
+                        (low[w], size[w]) = (start << bits, own << bits);
+                        at[w] += bits as usize / 8;
+                        last[w][c] = byte as usize;
+                    }
                 }
-                let byte = data[w][i][c] as usize;
-                let bin = &bins[w][last[w][c] & (bins[w].len() - 1)];
-                let mut r = Coder { low: low[w], range: range[w] };
-                let mut unit = bin.part(r.range);
-                if unit == 0 {
-                    at[w] = r.flush(outs[w], at[w]);
-                    unit = bin.part(r.range);
+            }
+        };
+    }
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    let first = if W == 2 && plans.iter().all(|p| p.mask == MOST_TABLES - 1) && assembly::fast_encoding() {
+        frames!(0..1.min(frames));
+        let mut i = 1.min(frames);
+        while (0..W).all(|w| at[w] < limits[w]) {
+            // For so many there is room, whatever they are.
+            let n = (0..2).map(|w| (outs[w].len() - at[w]) / (8 * N)).min().unwrap_or(0).min(frames - i + 1);
+            if n < 32 {
+                break;
+            }
+            let n = n - 1;
+            // SAFETY: all of them have as much data, and there is some before `i`.
+            unsafe {
+                let mut b: [Writer; 2] = std::array::from_fn(|w| Writer {
+                    tables: &raw const *plans[w].tables,
+                    data: data[w].as_ptr().add(i).cast(),
+                    out: outs[w].as_mut_ptr().add(at[w]),
+                    low: low[w],
+                    size: size[w],
+                });
+                assembly::write_fast::<N>(&mut b, n);
+                i += n;
+                for w in 0..2 {
+                    at[w] = b[w].out.offset_from(outs[w].as_ptr()) as usize;
+                    (low[w], size[w]) = (b[w].low, b[w].size);
+                    last[w] = data[w][i - 1].map(usize::from);
                 }
-                let (before, share) = bin.share[byte];
-                r.low = r.low.wrapping_add(before as u32 * unit);
-                r.range = share as u32 * unit - 1;
-                at[w] = r.settle(outs[w], at[w]);
-                (low[w], range[w]) = (r.low, r.range);
-                last[w][c] = byte;
             }
         }
-    }
+        i
+    } else {
+        0
+    };
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    let first = 0;
+    frames!(first..frames);
     let mut smaller = true;
     for w in 0..W {
-        let end = Coder { low: low[w], range: range[w] }.flush(outs[w], at[w]);
-        outs[w].truncate(end);
-        smaller &= end < limits[w];
+        outs[w][at[w]..at[w] + 4].copy_from_slice(&((low[w] >> 32) as u32).to_be_bytes());
+        outs[w].truncate(at[w] + 4);
+        smaller &= at[w] + 4 < limits[w];
     }
     smaller
 }
@@ -679,10 +881,9 @@ fn write_high<const N: usize>(data: &[u8], state: &mut Option<High>, out: &mut V
         *f = Filter::read(&bytes);
     }
     let start = out.len();
-    out.resize(start.max(limit) + 64 * N + SPARE, 0);
+    out.resize(start.max(limit) + MOST_AFTER + SPARE, 0);
     let mut c = Coder::new();
-    // One channel by itself leaves half of ARM's vectors empty.
-    let at = if vector::can() && (N == 2 || cfg!(target_arch = "x86_64")) {
+    let at = if vector::can() {
         vector::write_high::<N>(data, state, &mut c, out, start, limit)
     } else {
         write_plain::<N>(data, state, &mut c, out, start, limit)
@@ -731,6 +932,8 @@ fn write_plain<const N: usize>(data: &[u8], state: &mut High, c: &mut Coder, out
 pub(super) struct Packer {
     high: Option<High>,
     other: Vec<u8>,
+    /// Memory for the fast mode's tables.
+    tables: Vec<Box<Shares>>,
 }
 impl Packer {
     /// Puts a block's audio field for `data` into `out`, and returns the checksum. `power` is the
@@ -745,40 +948,46 @@ impl Packer {
             1 => write_high::<1>(data, &mut self.high, &mut self.other),
             _ => write_high::<2>(data, &mut self.high, &mut self.other),
         };
-        let plan = if n == 1 { FastPlan::new::<1>(data, out) } else { FastPlan::new::<2>(data, out) };
-        // At the same size it is the high mode's.
-        let smaller = plan.filter(|p| !better || out.len() + p.least < self.other.len()).is_some_and(|p| match n {
-            1 => write_fast::<1, 1>([data], [&p], [out]),
-            _ => write_fast::<2, 1>([data], [&p], [out]),
-        });
+        let plan = if n == 1 { FastPlan::new::<1>(data, out, &mut self.tables) } else { FastPlan::new::<2>(data, out, &mut self.tables) };
+        let mut smaller = false;
+        if let Some(p) = plan {
+            // At the same size it is the high mode's.
+            if !better || out.len() + p.least < self.other.len() {
+                smaller = match n {
+                    1 => write_fast::<1, 1>([data], [&p], [out]),
+                    _ => write_fast::<2, 1>([data], [&p], [out]),
+                };
+            }
+            self.tables.push(p.tables);
+        }
         if better && (!smaller || self.other.len() <= out.len()) {
             std::mem::swap(out, &mut self.other);
         } else if !smaller {
             store(data, power, out);
         }
-        checksum(data)
+        checksum(u32::MAX, data)
     }
-}
-
-/// The fast mode for two blocks of the same length: as `Packer::pack` for each, in less time where
-/// the CPU can go on with one while it waits for the other.
-fn pack_two(data: [&[u8]; 2], n: usize, power: u8, outs: [&mut Vec<u8>; 2]) -> [u32; 2] {
-    let [a, b] = outs;
-    let plan = |i: usize, out: &mut Vec<u8>| {
-        out.clear();
-        out.push(power);
-        if n == 1 { FastPlan::new::<1>(data[i], out) } else { FastPlan::new::<2>(data[i], out) }
-    };
-    let done = match (plan(0, a), plan(1, b)) {
-        (Some(p), Some(q)) if n == 1 => write_fast::<1, 2>(data, [&p, &q], [a, b]),
-        (Some(p), Some(q)) => write_fast::<2, 2>(data, [&p, &q], [a, b]),
-        _ => false,
-    };
-    if !done {
-        let mut alone = Packer::default();
-        return [alone.pack(data[0], n, power, false, a), alone.pack(data[1], n, power, false, b)];
+    /// The fast mode for two blocks of the same length: as `pack` for each, in less time, as the CPU
+    /// can go on with one while it waits for the other.
+    fn pack_two(&mut self, data: [&[u8]; 2], n: usize, power: u8, outs: [&mut Vec<u8>; 2]) -> [u32; 2] {
+        let [a, b] = outs;
+        let mut plan = |data: &[u8], out: &mut Vec<u8>| {
+            out.clear();
+            out.push(power);
+            if n == 1 { FastPlan::new::<1>(data, out, &mut self.tables) } else { FastPlan::new::<2>(data, out, &mut self.tables) }
+        };
+        let plans = (plan(data[0], a), plan(data[1], b));
+        let done = match &plans {
+            (Some(p), Some(q)) if n == 1 => write_fast::<1, 2>(data, [p, q], [a, b]),
+            (Some(p), Some(q)) => write_fast::<2, 2>(data, [p, q], [a, b]),
+            _ => false,
+        };
+        self.tables.extend([plans.0, plans.1].into_iter().flatten().map(|p| p.tables));
+        if !done {
+            return [self.pack(data[0], n, power, false, a), self.pack(data[1], n, power, false, b)];
+        }
+        data.map(|d| checksum(u32::MAX, d))
     }
-    data.map(checksum)
 }
 
 fn store(data: &[u8], power: u8, out: &mut Vec<u8>) {
@@ -787,16 +996,16 @@ fn store(data: &[u8], power: u8, out: &mut Vec<u8>) {
     out.extend(data);
 }
 
-fn checksum(data: &[u8]) -> u32 {
-    // Eight at a time, so that no step waits for the last.
+/// `crc_step` for all of `data`.
+fn checksum(mut sum: u32, data: &[u8]) -> u32 {
+    // Eight at a time, so that no step waits for the last: bytes by twos, then by fours, each
+    // in a part of the same number.
     let (groups, rest) = data.as_chunks::<8>();
-    let mut sum = u32::MAX;
     for g in groups {
-        let mut part = 0u32;
-        for (&b, power) in g.iter().zip([2187u32, 729, 243, 81, 27, 9, 3, 1]) {
-            part += b as u32 * power;
-        }
-        sum = sum.wrapping_mul(6561).wrapping_add(part);
+        let g = u64::from_le_bytes(*g);
+        let twos = (g & 0x00ff_00ff_00ff_00ff) * 3 + (g >> 8 & 0x00ff_00ff_00ff_00ff);
+        let fours = (twos & 0x0000_ffff_0000_ffff) * 9 + (twos >> 16 & 0x0000_ffff_0000_ffff);
+        sum = sum.wrapping_mul(6561).wrapping_add(fours as u32 * 81 + (fours >> 32) as u32);
     }
     super::sum3(sum, rest.iter().map(|&b| b as u32))
 }
@@ -930,8 +1139,8 @@ impl Encoder {
         self.hash.update(dsd);
         self.buffer.extend_from_slice(dsd);
         let mut done = 0;
-        // As many blocks as `pack_two` takes, but the last are up to one and a half long.
-        let two = !self.high && !in_order();
+        // As many blocks as `Packer::pack_two` takes, but the last are up to one and a half long.
+        let two = !self.high;
         while self.buffer.len() / channels - done >= self.block * (1 + two as usize) + self.block / 2 {
             let next = done + self.block;
             if two {
@@ -954,7 +1163,7 @@ impl Encoder {
             offset += stream.channels;
             let mut audio: Vec<Vec<u8>> = parts.iter().map(|_| self.pool.take(0)).collect();
             let sums: Vec<u32> = match (&parts[..], &mut audio[..]) {
-                ([a, b], [x, y]) if a.n == b.n && !self.high => pack_two([&a.data, &b.data], a.n, self.power, [x, y]).into(),
+                ([a, b], [x, y]) if a.n == b.n && !self.high => stream.packer.pack_two([&a.data, &b.data], a.n, self.power, [x, y]).into(),
                 _ => parts.iter().zip(&mut audio).map(|(p, out)| stream.packer.pack(&p.data, p.n, self.power, self.high, out)).collect(),
             };
             let mut blocks = Vec::new();
@@ -1068,4 +1277,10 @@ pub(super) fn tests_agree(data: &[u8]) {
         check::<1>(data, limit);
         check::<2>(data, limit);
     }
+}
+
+/// Has this thread's tests do without AVX-512, or not any more.
+#[cfg(all(test, target_arch = "x86_64"))]
+pub(super) fn tests_narrow(on: bool) {
+    x86::lanes::NARROW.set(on);
 }

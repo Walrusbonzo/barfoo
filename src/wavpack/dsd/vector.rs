@@ -1,25 +1,23 @@
-//! The high mode with vectors: several blocks at once when decoding, a lane each, and the two
-//! channels' filters side by side when encoding.
+//! The high mode's decoder with vectors: several blocks at once, a lane each. Each bit of a block
+//! waits for the one before it, but blocks don't depend on each other. The arithmetic is that of
+//! `read_bit` and `Filter`.
 //!
-//! Each bit of a block waits for the one before it, but blocks don't depend on each other when
-//! they are decoded. When they are encoded each starts from the one before, but the filters know
-//! all bits beforehand: they keep the CPU's vector units busy while the range coder has the others.
-//! The arithmetic is that of `read_bit`, `write_bit` and `Filter`.
+//! `read` is the loop in Rust. The assembly beside it takes its place where that is faster.
 
-use super::{write_bit, Coder, Filter, High, HighReader, DECAY, DOWN, ONE, UP};
+use super::{Coder, High, HighReader, DECAY, DOWN, ONE, UP};
 
 /// How many blocks. With AVX-512 it could be sixteen, for a tenth less time.
 pub(super) const L: usize = 8;
 /// From how many it is faster than one after the other.
 pub(super) const WORTH: usize = if cfg!(target_arch = "x86_64") { 3 } else { 6 };
 
-/// Vectors of `K` 32-bit numbers.
+/// Vectors of `L` 32-bit numbers.
 ///
 /// # Safety
 /// The CPU must have the instructions that the type stands for, for all of it.
-trait Lanes<const K: usize>: Copy {
-    unsafe fn load(v: &[i32; K]) -> Self;
-    unsafe fn store(self) -> [i32; K];
+pub(super) trait Lanes: Copy {
+    unsafe fn load(v: &[i32; L]) -> Self;
+    unsafe fn store(self) -> [i32; L];
     unsafe fn all(v: i32) -> Self;
     unsafe fn add(self, b: Self) -> Self;
     unsafe fn sub(self, b: Self) -> Self;
@@ -46,7 +44,7 @@ trait Lanes<const K: usize>: Copy {
 }
 
 /// Those with a table for each lane. An entry of a slot under 256 is meant.
-trait Tables: Lanes<L> {
+pub(super) trait Tables: Lanes {
     /// Each lane's entry of its own table.
     unsafe fn look_up(tables: &[[i32; 256]; L], slots: &[i32; L]) -> Self;
     unsafe fn put(self, tables: &mut [[i32; 256]; L], slots: &[i32; L]);
@@ -63,13 +61,10 @@ struct Filters<V> {
     factor: V,
     value: V,
 }
-impl<V: Copy> Filters<V> {
+impl<V: Lanes> Filters<V> {
     /// As `Filter::update`, and `Filter::fade` after every byte.
     #[inline(always)]
-    unsafe fn update<const K: usize>(self, bit: V, fade: bool) -> Self
-    where
-        V: Lanes<K>,
-    {
+    unsafe fn update(self, bit: V, fade: bool) -> Self {
         let steep = self.slope.left::<3>();
         let (above, below) = (self.value.add(steep), self.value.sub(steep));
         let sign = above.xor(bit).right::<31>().or(V::all(1));
@@ -87,48 +82,6 @@ impl<V: Copy> Filters<V> {
         let slope = self.slope.add_right::<3>(rise.sub(self.slope));
         Filters { f1, f2, f3, f4, f5, slope, factor, value: f1.sub(f5).add_right::<2>(slope.mul(factor)) }
     }
-}
-
-/// Encodes blocks of `N` channels until the end of `data` or `limit`, and returns where in `out` it
-/// ended.
-///
-/// # Safety
-/// As for `Lanes`.
-#[inline(always)]
-unsafe fn write<V: Lanes<2>, const N: usize>(data: &[u8], state: &mut High, c: &mut Coder, out: &mut [u8], mut at: usize, limit: usize) -> usize {
-    let [a, b] = state.filters;
-    let mut f = Filters {
-        f1: V::load(&[a.f1, b.f1]),
-        f2: V::load(&[a.f2, b.f2]),
-        f3: V::load(&[a.f3, b.f3]),
-        f4: V::load(&[a.f4, b.f4]),
-        f5: V::load(&[a.f5, b.f5]),
-        slope: V::load(&[a.slope, b.slope]),
-        factor: V::load(&[a.factor, b.factor]),
-        value: V::load(&[a.value, b.value]),
-    };
-    let mut r = Coder { low: c.low, range: c.range };
-    for bytes in data.as_chunks::<N>().0 {
-        if at >= limit {
-            break;
-        }
-        // The next bit of each is the sign.
-        let mut bits = V::load(&[(bytes[0] as i32) << 24, (bytes[N - 1] as i32) << 24]);
-        for k in 0..8 {
-            let slots = f.value.right_unsigned::<8>().and(V::all(255)).store();
-            f = f.update(bits.right::<31>(), k == 7);
-            bits = bits.left::<1>();
-            for i in 0..N {
-                at = write_bit(&mut r, &mut state.table, slots[i] as u8, -((bytes[i] >> (7 - k) & 1) as i32), out, at);
-            }
-        }
-    }
-    *c = r;
-    let [f1, f2, f3, f4, f5, slope, factor, value] = [f.f1, f.f2, f.f3, f.f4, f.f5, f.slope, f.factor, f.value].map(|v| v.store());
-    for (i, g) in state.filters.iter_mut().enumerate() {
-        *g = Filter { f1: f1[i], f2: f2[i], f3: f3[i], f4: f4[i], f5: f5[i], slope: slope[i], factor: factor[i], value: value[i] };
-    }
-    at
 }
 
 /// Decodes the first `len` bytes of each of `N` channels.
@@ -261,7 +214,7 @@ unsafe fn read<V: Tables, const N: usize>(blocks: &mut [HighReader; L], outs: &m
 
 #[cfg(target_arch = "x86_64")]
 mod x86 {
-    use super::{Coder, High, HighReader, Lanes, Tables, L};
+    use super::{HighReader, Lanes, Tables, L};
     use std::arch::x86_64::*;
 
     /// An entry's address. `slot` is under 256.
@@ -272,26 +225,7 @@ mod x86 {
     }
 
     #[rustfmt::skip]
-    impl Lanes<2> for __m128i {
-        #[inline(always)] unsafe fn load(v: &[i32; 2]) -> Self { _mm_loadl_epi64(v.as_ptr().cast()) }
-        #[inline(always)] unsafe fn store(self) -> [i32; 2] { std::mem::transmute(_mm_cvtsi128_si64(self)) }
-        #[inline(always)] unsafe fn all(v: i32) -> Self { _mm_set1_epi32(v) }
-        #[inline(always)] unsafe fn add(self, b: Self) -> Self { _mm_add_epi32(self, b) }
-        #[inline(always)] unsafe fn sub(self, b: Self) -> Self { _mm_sub_epi32(self, b) }
-        #[inline(always)] unsafe fn mul(self, b: Self) -> Self { _mm_mullo_epi32(self, b) }
-        #[inline(always)] unsafe fn and(self, b: Self) -> Self { _mm_and_si128(self, b) }
-        #[inline(always)] unsafe fn or(self, b: Self) -> Self { _mm_or_si128(self, b) }
-        #[inline(always)] unsafe fn xor(self, b: Self) -> Self { _mm_xor_si128(self, b) }
-        #[inline(always)] unsafe fn left<const N: i32>(self) -> Self { _mm_slli_epi32::<N>(self) }
-        #[inline(always)] unsafe fn right<const N: i32>(self) -> Self { _mm_srai_epi32::<N>(self) }
-        #[inline(always)] unsafe fn right_unsigned<const N: i32>(self) -> Self { _mm_srli_epi32::<N>(self) }
-        #[inline(always)] unsafe fn at_most(self, b: Self) -> Self { _mm_cmpeq_epi32(_mm_min_epu32(self, b), self) }
-        #[inline(always)] unsafe fn choose(self, a: Self, b: Self) -> Self { _mm_blendv_epi8(b, a, self) }
-        #[inline(always)] unsafe fn any(self) -> bool { _mm_testz_si128(self, self) == 0 }
-    }
-
-    #[rustfmt::skip]
-    impl Lanes<8> for __m256i {
+    impl Lanes for __m256i {
         #[inline(always)] unsafe fn load(v: &[i32; L]) -> Self { _mm256_loadu_si256(v.as_ptr().cast()) }
         #[inline(always)] unsafe fn store(self) -> [i32; L] { std::mem::transmute(self) }
         #[inline(always)] unsafe fn all(v: i32) -> Self { _mm256_set1_epi32(v) }
@@ -334,10 +268,6 @@ mod x86 {
     pub(super) unsafe fn avx2<const N: usize>(blocks: &mut [HighReader; L], outs: &mut [&mut [u8]; L], len: usize) {
         super::read::<__m256i, N>(blocks, outs, len)
     }
-    #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
-    pub(super) unsafe fn write<const N: usize>(data: &[u8], state: &mut High, c: &mut Coder, out: &mut [u8], at: usize, limit: usize) -> usize {
-        super::write::<__m128i, N>(data, state, c, out, at, limit)
-    }
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -349,27 +279,7 @@ mod arm {
     pub(super) struct Two(int32x4_t, int32x4_t);
 
     #[rustfmt::skip]
-    impl Lanes<2> for int32x2_t {
-        #[inline(always)] unsafe fn load(v: &[i32; 2]) -> Self { vld1_s32(v.as_ptr()) }
-        #[inline(always)] unsafe fn store(self) -> [i32; 2] { std::mem::transmute(vget_lane_u64::<0>(vreinterpret_u64_s32(self))) }
-        #[inline(always)] unsafe fn all(v: i32) -> Self { vdup_n_s32(v) }
-        #[inline(always)] unsafe fn add(self, b: Self) -> Self { vadd_s32(self, b) }
-        #[inline(always)] unsafe fn sub(self, b: Self) -> Self { vsub_s32(self, b) }
-        #[inline(always)] unsafe fn mul(self, b: Self) -> Self { vmul_s32(self, b) }
-        #[inline(always)] unsafe fn and(self, b: Self) -> Self { vand_s32(self, b) }
-        #[inline(always)] unsafe fn or(self, b: Self) -> Self { vorr_s32(self, b) }
-        #[inline(always)] unsafe fn xor(self, b: Self) -> Self { veor_s32(self, b) }
-        #[inline(always)] unsafe fn left<const N: i32>(self) -> Self { vshl_n_s32::<N>(self) }
-        #[inline(always)] unsafe fn right<const N: i32>(self) -> Self { vshr_n_s32::<N>(self) }
-        #[inline(always)] unsafe fn right_unsigned<const N: i32>(self) -> Self { vreinterpret_s32_u32(vshr_n_u32::<N>(vreinterpret_u32_s32(self))) }
-        #[inline(always)] unsafe fn add_right<const N: i32>(self, b: Self) -> Self { vsra_n_s32::<N>(self, b) }
-        #[inline(always)] unsafe fn at_most(self, b: Self) -> Self { vreinterpret_s32_u32(vcle_u32(vreinterpret_u32_s32(self), vreinterpret_u32_s32(b))) }
-        #[inline(always)] unsafe fn choose(self, a: Self, b: Self) -> Self { vbsl_s32(vreinterpret_u32_s32(self), a, b) }
-        #[inline(always)] unsafe fn any(self) -> bool { vget_lane_u64::<0>(vreinterpret_u64_s32(self)) != 0 }
-    }
-
-    #[rustfmt::skip]
-    impl Lanes<8> for Two {
+    impl Lanes for Two {
         #[inline(always)] unsafe fn load(v: &[i32; L]) -> Self { Two(vld1q_s32(v.as_ptr()), vld1q_s32(v.as_ptr().add(4))) }
         #[inline(always)] unsafe fn store(self) -> [i32; L] { std::mem::transmute(self) }
         #[inline(always)] unsafe fn all(v: i32) -> Self { Two(vdupq_n_s32(v), vdupq_n_s32(v)) }
@@ -438,12 +348,22 @@ pub(super) fn read_high<const N: usize>(blocks: &mut [HighReader; L], outs: &mut
     // SAFETY: the CPU can.
     #[cfg(target_arch = "x86_64")]
     unsafe {
-        x86::avx2::<N>(blocks, outs, len)
+        if N == 2 || super::assembly::lanes::wide() {
+            super::lanes::read::<N>(blocks, outs, len)
+        } else {
+            // One channel's filter is waited for: from memory, as there, it comes later.
+            x86::avx2::<N>(blocks, outs, len)
+        }
     }
     // SAFETY: all of them have NEON.
     #[cfg(target_arch = "aarch64")]
     unsafe {
-        read::<arm::Two, N>(blocks, outs, len)
+        if N == 2 {
+            super::lanes::read::<N>(blocks, outs, len)
+        } else {
+            // There is no other channel's filter to go on with meanwhile.
+            read::<arm::Two, N>(blocks, outs, len)
+        }
     }
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     let _ = (blocks, outs, len);
@@ -453,11 +373,8 @@ pub(super) fn read_high<const N: usize>(blocks: &mut [HighReader; L], outs: &mut
 pub(super) fn write_high<const N: usize>(data: &[u8], state: &mut High, c: &mut Coder, out: &mut [u8], at: usize, limit: usize) -> usize {
     assert!(can());
     // SAFETY: the CPU can.
-    #[cfg(target_arch = "x86_64")]
-    return unsafe { x86::write::<N>(data, state, c, out, at, limit) };
-    // SAFETY: all of them have NEON.
-    #[cfg(target_arch = "aarch64")]
-    return unsafe { write::<std::arch::aarch64::int32x2_t, N>(data, state, c, out, at, limit) };
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    return unsafe { super::assembly::write::<N>(data, state, c, out, at, limit) };
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     super::write_plain::<N>(data, state, c, out, at, limit)
 }

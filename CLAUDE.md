@@ -182,26 +182,41 @@ a narrower set than FFmpeg can decode.
 - Over DLNA, DSD64 with 2 to 6 channels goes out as DSF (`Frames::WavPack` in dsdpad.rs), not from cue sheets.
 - A damaged block is silence (0x69) for its whole length, as `wvunpack` has it, so more is reported than by FFmpeg.
 - Blocks don't depend on each other when decoding, so `Decoder::unpack_ahead` reads some ahead and decodes them
-  together (`dsd::together`): eight in the high mode, a lane each ([src/wavpack/dsd/vector.rs](src/wavpack/dsd/vector.rs), AVX2
-  and NEON from one loop over the `Lanes` trait), two by turns in the fast mode, except on ARM's small in-order cores, which
-  lose by that. A damaged block is decoded again by itself, when it is its turn. `read_bit` and `FastReader` alone are the
-  reference and the portable way.
-- Encoding: the fast mode does two blocks by turns (`pack_two`). In the high mode each block starts from the one before, but
-  the filters know the bits beforehand, so both channels' run in a small vector beside the scalar range coder. There the
-  fast form is only made when `FastPlan::least` says it could win. All ways are compared by `dsd_together_as_one_by_one`
-  and `dsd_encoders_agree`.
+  together (`dsd::together`). A damaged block is decoded again by itself, when it is its turn. `read_bit`, `FastReader` alone,
+  `write_plain` and `write_fast`'s Rust loop are the reference and the portable way.
+- High mode, decoding: eight blocks, a lane each. Assembly ([src/wavpack/dsd/x86/lanes.rs](src/wavpack/dsd/x86/lanes.rs), AVX-512 with
+  masks and 32 registers, or AVX2; [src/wavpack/dsd/arm/lanes.rs](src/wavpack/dsd/arm/lanes.rs)) behind one shell,
+  [src/wavpack/dsd/lanes.rs](src/wavpack/dsd/lanes.rs). One channel without AVX-512, and on ARM, takes the Rust loop of
+  [src/wavpack/dsd/vector.rs](src/wavpack/dsd/vector.rs), which is faster there.
+- The order of the ARM step's instructions came from a search by a program, with the A55's costs as measured on it, not
+  as published: it pairs a 128-bit operation with little else, and a 128-bit load or store issues alone. A step's filters go
+  with the other channel's next step, and what they store must be well before it is loaded again. Changing a line by
+  hand easily costs 10%: time both cores.
+- Fast mode, decoding: on x86-64 eight blocks, a lane each, with divisions in 64-bit floating point
+  ([src/wavpack/dsd/fast.rs](src/wavpack/dsd/fast.rs), from six blocks on); on ARM two by turns in assembly (`arm::read_fast`), which the small cores gain
+  from too.
+- Encoding: the fast mode does two blocks by turns, in assembly on x86-64 and on ARM's small cores (large ones run
+  the compiled loop as fast). A table's entry holds a byte's start and share in one 64-bit number, so one multiplication
+  gives both. In the high mode each block starts from the one before, but the filters know the bits beforehand, so both
+  channels' run in a small vector beside the scalar range coder, woven in assembly. There the fast form is only made when
+  `FastPlan::least` says it could win.
+- All ways are compared by `dsd_together_as_one_by_one`, `dsd_damaged_together_as_one_by_one`, `dsd_encoders_agree` and
+  `reference_dsd`; `dsd_together_without_avx512` does so for the AVX2 decoder on a CPU that has more. The ARM code depends on
+  the core it runs on: run them on a large and a small one.
 - Tried without gain: gathers, sixteen lanes with AVX-512 (a tenth less time, but twice the reading ahead), working out both of
   the next predictions before the bit is known (only mono gains), shifting two bytes at once out of the lanes, three or four
-  blocks in the fast mode. Loops left to the compiler to turn into vectors were as fast with AVX2 and far slower with the rest.
-- Blocks' memory is kept (`Pool`): on the tablet's A76 the fast mode takes 13% less time for it decoding and 31% encoding.
-- One thread, DSD64 stereo made up by a modulator, through files with the MD5, multiples of real time before and after
-  (2026-12-24; still no assembly):
+  blocks in the scalar fast mode. In assembly: table slots through registers instead of memory with AVX-512 (2 to 6% slower), eight
+  lanes for ARM's fast mode (its dividers are slow), ARM's fast encoder on the A76, a NEON filter for one channel, AVX2 for one channel.
+- Blocks' and tables' memory is kept (`Pool`, `Packer::tables`): Android's allocator maps anything over 64 KB afresh.
+- One thread, DSD64 stereo made up by a modulator, through files in memory with the MD5, multiples of real time
+  (2026-12-24): first port → Rust optimised → assembly. The first ones weren't measured again with the rest, and on the
+  tablet's disc encoding is slower (A76, fast: 116):
 
 | | fast decode | fast encode | high decode | high encode |
 |---|---|---|---|---|
-| Zen 4 | 152 → 238 | 243 → 308 | 36 → 123 | 34 → 53 |
-| A76 | 109 → 132 | 88 → 128 | 20 → 29 | 17 → 21 |
-| A55 | 42 → 42 | 33 → 34 | 7.2 → 9.4 | 6.1 → 7.1 |
+| Zen 4 | 152 → 238 → 313 | 243 → 308 → 376 | 36 → 123 → 145 | 34 → 53 → 68 |
+| A76 | 109 → 132 → 164 | 88 → 128 → 156 | 20 → 29 → 42 | 17 → 21 → 30 |
+| A55 | 42 → 42 → 52 | 33 → 39 → 55 | 7.2 → 9.4 → 11.5 | 6.1 → 7.3 → 10.0 |
 
 - The official programs on the Zen 4, without MD5: decoding 117 / 30, encoding 215 / 31 (fast / high).
 - Not tried on a real SACD, a real renderer, a Zen 2 or Windows.

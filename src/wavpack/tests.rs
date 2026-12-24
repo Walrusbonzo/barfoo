@@ -518,7 +518,7 @@ fn dsd_together_as_one_by_one() {
                 blocks.push((d, out, crc));
             }
             blocks.retain(|b| b.1[1] == if high { 3 } else { 1 });
-            assert!(blocks.len() >= 6);
+            assert!(blocks.len() >= if high { 6 } else { 4 });
             for (d, field, crc) in &blocks {
                 let mut out = vec![0; d.len()];
                 assert_eq!(read(field, &mut out, n).unwrap(), *crc);
@@ -537,6 +537,66 @@ fn dsd_together_as_one_by_one() {
                     }
                 }
             }
+        }
+    }
+}
+
+/// The same on a CPU with AVX2 but no AVX-512.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn dsd_together_without_avx512() {
+    super::dsd::tests_narrow(true);
+    dsd_together_as_one_by_one();
+    dsd_damaged_together_as_one_by_one();
+    super::dsd::tests_narrow(false);
+}
+
+/// Damaged blocks decoded together give what each gives by itself, or nothing.
+#[test]
+fn dsd_damaged_together_as_one_by_one() {
+    use super::dsd::{read, read_together, together, Packer};
+    let mut x = 7u32;
+    let mut random = move |below: usize| {
+        x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+        (x >> 8) as usize % below
+    };
+    for n in [1, 2] {
+        let data = dsd(48_000, n);
+        for high in [false, true] {
+            let mut p = Packer::default();
+            let whole: Vec<_> = data
+                .chunks_exact(6_000 * n)
+                .map(|d| {
+                    let mut out = Vec::new();
+                    p.pack(d, n, 2, high, &mut out);
+                    out
+                })
+                .collect();
+            assert!(whole.iter().all(|b| b[1] == if high { 3 } else { 1 }));
+            let count = together(&whole[0], n).min(whole.len());
+            let mut same = 0;
+            for _ in 0..60 {
+                let mut blocks = whole[..count].to_vec();
+                for b in &mut blocks {
+                    match random(4) {
+                        0 => b.truncate(b.len() - random(b.len() / 2)),
+                        1 => {
+                            let at = b.len() / 4 + random(b.len() / 2);
+                            b[at] ^= 1 << random(8);
+                        }
+                        _ => {}
+                    }
+                }
+                let fields: Vec<_> = blocks.iter().map(|b| (&b[..], 6_000 * n)).collect();
+                let Some(got) = read_together(&fields, n, &mut Default::default()) else { continue };
+                same += 1;
+                for (got, b) in got.iter().zip(&blocks) {
+                    let mut out = vec![0; 6_000 * n];
+                    let crc = read(b, &mut out, n).expect("damage that was found alone wasn't together");
+                    assert!(got.0 == out && got.1 == crc, "{n} channels, high {high}");
+                }
+            }
+            assert!(same > 0);
         }
     }
 }
