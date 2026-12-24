@@ -40,6 +40,7 @@ Get-ChildItem "$deps\share\*\copyright" | ForEach-Object { Copy-Item $_ "$out\li
 Copy-Item "$repo\COPYING.Xiph" "$out\licenses\flac.txt"
 Copy-Item "$repo\COPYING.WavPack" "$out\licenses\wavpack.txt"
 Copy-Item "$repo\COPYING.truehd" "$out\licenses\truehd.txt"
+Copy-Item "$repo\COPYING.DTS" "$out\licenses\dts.txt"
 if ($Apk) { Copy-Item $Apk "$out\barfoo-remote.apk" }
 
 # Nothing personal goes out: look for home folders in every file, as plain and as 16-bit text,

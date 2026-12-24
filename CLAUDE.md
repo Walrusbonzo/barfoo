@@ -18,8 +18,8 @@ FFmpeg shared libraries (`libavcodec`, `libavformat`, `libavutil`, `libswresampl
 
 ## What FFmpeg decodes vs what barfoo does itself
 
-FFmpeg does all ordinary codec decoding and demuxing except FLAC, MLP, TrueHD, and WavPack with lossless integer PCM or DSD: ALAC, APE, TTA, TAK, WMA
-Lossless, PCM; MP3, AAC, Vorbis, Opus, Musepack, WMA; AC-3, E-AC-3, DTS/DTS-HD (`dca`),
+FFmpeg does all ordinary codec decoding and demuxing except FLAC, MLP, TrueHD, DTS-HD Master Audio, and WavPack with lossless integer PCM or DSD: ALAC, APE, TTA, TAK, WMA
+Lossless, PCM; MP3, AAC, Vorbis, Opus, Musepack, WMA; AC-3, E-AC-3, lossy DTS (`dca`),
 DSD, DST; containers such as Matroska, MP4, Ogg, DSF/DFF. Its spdif muxer builds
 the IEC 61937 bursts for HDMI passthrough ([src/spdif.rs](src/spdif.rs)).
 
@@ -33,6 +33,7 @@ barfoo's own code covers what FFmpeg doesn't:
 | DST | Own decoder ported from libdstdec, the default ([src/dst.rs](src/dst.rs)) | Its `dst` decoder exists but isn't used by default |
 | DVD-Audio ISO | ISO 9660, ATS title tables, AOB demux ([src/dvda.rs](src/dvda.rs)) | PCM decoding |
 | MLP, TrueHD | Decoder ([src/mlp](src/mlp/mod.rs), [src/mlpsrc.rs](src/mlpsrc.rs)) | Cuts files and Blu-ray streams into access units |
+| DTS-HD Master Audio | Decoder ([src/dts](src/dts/mod.rs), [src/dtssrc.rs](src/dtssrc.rs)) | Takes the packets out; decodes DTS without the lossless part, and kinds barfoo doesn't have |
 | Blu-ray | Playlists, chapters, streams via libbluray ([src/bluray.rs](src/bluray.rs)) | Demux through `bluray:` and decode |
 | Native DSD over DLNA | DSF packaging on the fly, 5.0 padded to 5.1 ([src/dsdpad.rs](src/dsdpad.rs)) | None |
 | Cue sheets | Parser ([src/cue.rs](src/cue.rs)) | Decodes the underlying file |
@@ -333,6 +334,32 @@ a narrower set than FFmpeg can decode.
 - Against MLP alone before TrueHD (cycles): within 2% but for stereo without noise, which takes 2 to 5% more.
 - `zip(array)` moves the whole array first: `zip(&array)` in anything that runs for every block.
 - Not tried on a real disc, a real TrueHD file, the phone or Windows.
+
+## DTS-HD Master Audio ([src/dts](src/dts/mod.rs))
+
+- A port of the decoder in the Rust crates `karbon-audio` and `karbon-audio-lgpl` 0.3.6, which follows FFmpeg's by foo86.
+  **These files are LGPL 2.1 or later**, unlike the rest of barfoo: keep the file headers, and `COPYING.DTS` in the packages.
+  Here FFmpeg's own source may be followed too.
+- First version (2026-12-24), portable Rust only. On the 7.1 clip about 80 times real time on the Zen 4, one thread, where
+  FFmpeg's makes about 93. No optimisation or assembly yet.
+- Only for streams with the lossless part (FFmpeg's profiles MA, MA + X and IMAX): `dtssrc::is_lossless`. The core is decoded in
+  fixed point, with XCH and XXCH, as the lossless part is the difference to it; X96 is only used where a packet's lossless part is
+  missing. Lossy DTS, DTS-HD High Resolution and Express stay with FFmpeg, and so does a stream found to be of another kind (XBR
+  beside the lossless part, say): `Dts::new` gives None and the file is opened again. DTS:X objects aren't decoded, and passthrough
+  has no part in this.
+- With more channels than the core's, and those as differences to it, the first packet after a start or a seek has only the
+  core's sound, as FFmpeg has it. So seeks begin `PREROLL` earlier.
+- A lossless frame may reach into the next packet (`Xll::kept`). A damaged packet has the core's sound or silence for its length
+  and is counted. After a header that couldn't be read, `Xll::known` keeps the half-read layout from being used.
+- Two numbers of the crate's tables were wrong in their last digits (`MOD64_A` and `MOD64_C` in tables.rs, the last of each).
+  FFmpeg's are right.
+- Tests ([src/dts/tests.rs](src/dts/tests.rs)) make up streams with every feature and compare with FFmpeg in its exact mode
+  (`AV_CODEC_FLAG_BITEXACT`): `random_cores_as_ffmpeg`, `random_lossless_as_ffmpeg`. `BARFOO_DTS_ROUND` runs a single one.
+  `files_as_ffmpeg` (ignored) takes real files from `BARFOO_DTS_FILES`; FFmpeg's four sample clips came out the same.
+  Not compared, as FFmpeg can't: more than two XXCH channels, and an LFE in core frames of 256 samples, whose past it copies
+  over itself (with that mistake copied, barfoo gave the same).
+- Seeks were to the sample in `.dts`, `.mka`, `.m2ts` and a made-up Blu-ray folder of two clips. Not tried on a real disc, on
+  ARM (the Android engine builds) or on Windows.
 
 ## MP3 and AAC encoding ([src/lossy.rs](src/lossy.rs))
 

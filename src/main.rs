@@ -10,6 +10,8 @@ mod dlna;
 mod dsdpad;
 mod dsdsrc;
 mod dst;
+mod dts;
+mod dtssrc;
 mod dvda;
 mod engine;
 mod errlog;

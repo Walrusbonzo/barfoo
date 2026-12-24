@@ -14,6 +14,8 @@ somewhere and start barfoo.exe. Keep the other files beside it.
 - For network amps and TVs: Settings > Outputs > Search network.
 
 The built-in WavPack codec handles lossless integer PCM. Its licence is in licenses/wavpack.txt.
+The DTS-HD Master Audio decoder follows FFmpeg's and is under the GNU LGPL 2.1 or later:
+licenses/dts.txt says where its source is.
 
 Phone app
 ---------

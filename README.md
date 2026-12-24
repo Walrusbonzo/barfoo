@@ -235,6 +235,11 @@ The MLP and TrueHD decoder ([`src/mlp`](src/mlp/mod.rs)) is a port of the Rust c
 [truehd](https://github.com/truehdd/truehdd) by Rainbaby, under the Apache License 2.0
 ([`COPYING.truehd`](COPYING.truehd)).
 
+The DTS-HD Master Audio decoder ([`src/dts`](src/dts/mod.rs)) is a port of the one in the Rust
+crates [karbon-audio](https://crates.io/crates/karbon-audio) and karbon-audio-lgpl by LaRevueGeeK,
+which follows FFmpeg's by foo86. Unlike the rest of barfoo it is under the GNU LGPL 2.1 or later
+([`COPYING.DTS`](COPYING.DTS)).
+
 Thanks also to [FFmpeg](https://ffmpeg.org), which does the rest of the decoding,
 [libbluray](https://www.videolan.org/developers/libbluray.html),
 [MusicBrainz](https://musicbrainz.org) and the [Cover Art Archive](https://coverartarchive.org),

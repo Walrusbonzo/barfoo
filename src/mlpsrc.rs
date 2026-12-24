@@ -68,7 +68,7 @@ const AHEAD: usize = 64;
 /// first sync point there, which may be several units later. From the next packet on the times are
 /// right. Matroska's are rounded to a millisecond, more than a unit may last. So the middle one of
 /// the later half's answers it is.
-fn first_time(times: &[Option<f64>], unit: f64) -> Option<f64> {
+pub(crate) fn first_time(times: &[Option<f64>], unit: f64) -> Option<f64> {
     let mut starts: Vec<f64> = times.iter().enumerate().skip(times.len() / 2).filter_map(|(i, t)| t.map(|t| t - i as f64 * unit)).collect();
     starts.sort_by(f64::total_cmp);
     starts.get(starts.len() / 2).copied()

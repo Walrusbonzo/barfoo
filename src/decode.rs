@@ -162,6 +162,8 @@ enum Source {
     Dvda { reader: dvda::Reader, first_pts: u32, duration: f64 },
     /// MLP or TrueHD from a disc or a file, decoded by barfoo itself.
     Mlp(Box<crate::mlpsrc::Mlp>),
+    /// DTS-HD Master Audio, the same way.
+    Dts(Box<crate::dtssrc::Dts>),
     /// FLAC, decoded by barfoo itself: FFmpeg is never asked to.
     Flac(Flac),
     WavPack(Box<crate::wavpack::Decoder>),
@@ -515,12 +517,22 @@ impl Decoder {
             (src, dec, if area.dst { "dst" } else { "dsd" }.to_string())
         } else if crate::bluray::is_bluray(path) {
             let (playlist, si, chapter) = crate::bluray::locate(subtrack);
-            let seeker = crate::bluray::Seeker::new(path, playlist)?;
+            let mut seeker = crate::bluray::Seeker::new(path, playlist)?;
             let audio = seeker.title.audio.get(si).ok_or_else(|| anyhow!("audio stream {si} missing"))?.clone();
             let (from, len) = *seeker.title.songs().get(chapter.wrapping_sub(1)).ok_or_else(|| anyhow!("chapter {chapter} missing"))?;
             range = Some((from, from + len));
             let start = seeker.title.offset_at(0.0);
-            let (ictx, stream) = crate::bluray::open_input(path, playlist, audio.pid)?;
+            let (mut ictx, mut stream) = crate::bluray::open_input(path, playlist, audio.pid)?;
+            if crate::dtssrc::is_lossless(&ictx, stream) {
+                if let Some(dts) = crate::dtssrc::Dts::bluray(ictx, stream, Box::new(seeker))? {
+                    let mut d = Self::open_native(path, subtrack, max_rate, Source::Dts(Box::new(dts)))?;
+                    d.set_range(from, from + len)?;
+                    return Ok(d);
+                }
+                // Of a kind that is left to FFmpeg, from the beginning.
+                seeker = crate::bluray::Seeker::new(path, playlist)?;
+                (ictx, stream) = crate::bluray::open_input(path, playlist, audio.pid)?;
+            }
             let st = ictx.stream(stream).unwrap();
             let tb = f64::from(st.time_base());
             let ctx = ff::codec::context::Context::from_parameters(st.parameters())?;
@@ -555,7 +567,7 @@ impl Decoder {
             expected = Some(info.pts_len as f64 / 90000.0);
             (src, dec, "pcm".to_string())
         } else {
-            let (ictx, stream) = match input {
+            let (mut ictx, mut stream) = match input {
                 Some(i) => i,
                 None => open_input(path)?,
             };
@@ -573,6 +585,12 @@ impl Decoder {
             };
             if matches!(ictx.stream(stream).unwrap().parameters().id(), ff::codec::Id::MLP | ff::codec::Id::TRUEHD) {
                 return Self::open_native(path, subtrack, max_rate, Source::Mlp(Box::new(crate::mlpsrc::Mlp::contained(ictx, stream, expected)?)));
+            }
+            if crate::dtssrc::is_lossless(&ictx, stream) {
+                if let Some(dts) = crate::dtssrc::Dts::contained(ictx, stream, expected)? {
+                    return Self::open_native(path, subtrack, max_rate, Source::Dts(Box::new(dts)));
+                }
+                (ictx, stream) = open_input(path)?;
             }
             let st = ictx.stream(stream).unwrap();
             let tb = f64::from(st.time_base());
@@ -658,6 +676,7 @@ impl Decoder {
             Source::WavPack(w) => ("wavpack", w.fmt.clone()),
             // Known after the first unit.
             Source::Mlp(m) => ("", m.fmt.clone()),
+            Source::Dts(s) => ("dts", s.fmt.clone()),
             _ => unreachable!(),
         };
         let mut d = Decoder {
@@ -687,6 +706,7 @@ impl Decoder {
             Source::Flac(f) => (f.fmt.clone(), f.duration()),
             Source::WavPack(w) => (w.fmt.clone(), w.duration()),
             Source::Mlp(m) => (m.fmt.clone(), m.duration()),
+            Source::Dts(s) => (s.fmt.clone(), s.duration()),
             _ => unreachable!(),
         };
         d.diag.expected = duration;
@@ -770,6 +790,14 @@ impl Decoder {
             self.diag.settling = false;
             return got;
         }
+        if let Source::Dts(s) = &mut self.src {
+            let got = s.read();
+            for at in s.damage() {
+                self.diag.damaged(at);
+            }
+            self.diag.settling = false;
+            return got;
+        }
         let Some(dec) = self.dec.as_mut() else { return self.pull_flac() };
         let mut pkt = ff::Packet::empty();
         // Times the decoder failed to give a frame since the last good one (a good frame
@@ -815,7 +843,7 @@ impl Decoder {
                     Err(e) => return Err(e.into()),
                 },
                 // Native sources were handled above.
-                Source::Flac(_) | Source::WavPack(_) | Source::Mlp(_) => return Ok(false),
+                Source::Flac(_) | Source::WavPack(_) | Source::Mlp(_) | Source::Dts(_) => return Ok(false),
                 Source::WavPackDsd(w) => {
                     let got = w.read();
                     for at in w.damage() {
@@ -908,6 +936,7 @@ impl Decoder {
             Source::Flac(f) => Some((f.at(), &f.fmt, &mut f.data)),
             Source::WavPack(w) => Some((w.at(), &w.fmt, &mut w.data)),
             Source::Mlp(m) => Some((m.at(), &m.fmt, &mut m.data)),
+            Source::Dts(s) => Some((s.at(), &s.fmt, &mut s.data)),
             _ => None,
         };
         if let Some((at, fmt, samples)) = native {
@@ -1124,6 +1153,13 @@ impl Decoder {
                 m.seek(secs)?;
                 self.pos = secs;
                 // It begins at a sync point, usually before the target.
+                self.trim_to = Some(secs);
+                self.resync = true;
+            }
+            Source::Dts(s) => {
+                s.seek(secs)?;
+                self.pos = secs;
+                // It begins earlier, so that nothing of the start is heard.
                 self.trim_to = Some(secs);
                 self.resync = true;
             }
@@ -1874,10 +1910,10 @@ mod tests {
         assert!(both == samples);
     }
 
-    /// The first stream of a file, in a transport stream as Blu-rays have it.
-    fn in_transport_stream(from: &std::path::Path, to: &std::path::Path) {
+    /// The first stream of a file, in a transport stream as Blu-rays have it or another container.
+    fn in_container(from: &std::path::Path, to: &std::path::Path, container: &str) {
         let mut ictx = ff::format::input(from).unwrap();
-        let mut octx = ff::format::output_as(to, "mpegts").unwrap();
+        let mut octx = ff::format::output_as(to, container).unwrap();
         let mut ost = octx.add_stream(ff::encoder::find(ff::codec::Id::None)).unwrap();
         ost.set_parameters(ictx.stream(0).unwrap().parameters());
         unsafe { (*ost.parameters().as_mut_ptr()).codec_tag = 0 };
@@ -1923,7 +1959,7 @@ mod tests {
             }
             if kind.truehd {
                 let ts = p.with_extension("m2ts");
-                in_transport_stream(&p, &ts);
+                in_container(&p, &ts, "mpegts");
                 let mut d = Decoder::open(&ts.to_string_lossy(), 0).unwrap();
                 assert!(rest(&mut d) == samples);
                 for at in (1..12).map(|n| n * frames / 13 + n).chain([0]) {
@@ -1944,6 +1980,69 @@ mod tests {
             let unit = samples.len() / 4000;
             assert!(got[..1000 * unit] == samples[..1000 * unit] && got[1020 * unit..] == samples[1020 * unit..]);
         }
+    }
+
+    /// DTS-HD Master Audio by itself, in Matroska and in a transport stream: whole, from anywhere
+    /// in it, and with a damaged packet.
+    #[test]
+    fn dts_is_decoded_by_barfoo_and_sought_exactly() {
+        ff::init().unwrap();
+        const PACKETS: usize = 400;
+        std::thread::scope(|s| {
+            for seed in 1..=4 {
+                s.spawn(move || {
+                    let mut packets = crate::dts::tests::for_a_file(seed, PACKETS);
+                    let mut decoder = crate::dts::Decoder::new();
+                    let mut samples = Vec::new();
+                    for p in &packets {
+                        decoder.decode(p, &mut samples).unwrap();
+                    }
+                    let format = decoder.format().unwrap().clone();
+                    let (rate, channels) = (format.rate as f64, format.channels());
+                    let frames = samples.len() / channels;
+                    let p = std::env::temp_dir().join(format!("barfoo-dts-{seed}-{}.dts", std::process::id()));
+                    std::fs::write(&p, packets.concat()).unwrap();
+                    for (extension, container) in [("dts", ""), ("mka", "matroska"), ("m2ts", "mpegts")] {
+                        let file = p.with_extension(extension);
+                        if !container.is_empty() {
+                            in_container(&p, &file, container);
+                        }
+                        let mut d = Decoder::open(&file.to_string_lossy(), 0).unwrap();
+                        assert!(d.dec.is_none(), "FFmpeg has no part in it");
+                        assert_eq!((d.codec.as_str(), d.fmt.rate, &d.fmt.chmap), ("dts", format.rate, &format.chmap()));
+                        assert!(rest(&mut d) == samples, "{seed}, {extension}");
+                        for at in [frames / 2 + 1, 3, frames - 5, 0].into_iter().chain((1..8).map(|n| n * frames / 9 + n)) {
+                            d.seek(at as f64 / rate).unwrap();
+                            assert!(rest(&mut d) == samples[at * channels..], "{seed}, {extension} from {at}");
+                        }
+                        if !container.is_empty() {
+                            let _ = std::fs::remove_file(&file);
+                        }
+                    }
+                    let hit = packets[200].len() / 2;
+                    packets[200][hit] ^= 0x55;
+                    std::fs::write(&p, packets.concat()).unwrap();
+                    let got = rest(&mut Decoder::open(&p.to_string_lossy(), 0).unwrap());
+                    let _ = std::fs::remove_file(&p);
+                    assert_eq!(got.len(), samples.len());
+                    let unit = samples.len() / PACKETS;
+                    assert!(got[..199 * unit] == samples[..199 * unit] && got[210 * unit..] == samples[210 * unit..], "{seed}, damaged");
+                });
+            }
+        });
+    }
+
+    /// A lossless stream with something barfoo doesn't decode is FFmpeg's, from its beginning.
+    #[test]
+    fn dts_of_other_kinds_is_left_to_ffmpeg() {
+        ff::init().unwrap();
+        let packets = crate::dts::tests::for_a_file(5, 50);
+        let p = std::env::temp_dir().join(format!("barfoo-dts-other-{}.dts", std::process::id()));
+        std::fs::write(&p, packets.concat()).unwrap();
+        let mut d = Decoder::open(&p.to_string_lossy(), 0).unwrap();
+        let _ = std::fs::remove_file(&p);
+        assert!(d.dec.is_some());
+        assert_eq!(rest(&mut d).len(), 50 * 512 * d.fmt.channels as usize);
     }
 
     /// A stream cut from a longer one keeps that one's frame numbers. It starts at 0 all the
