@@ -13,6 +13,7 @@
 //! all channels side by side, of a row read `BEHIND` rows earlier. The samples then go into
 //! columns, one for each channel, where matrices and output take eight rows at a time.
 
+use super::fast::{group, power, Fast, COLUMN};
 use super::*;
 use std::arch::x86_64::*;
 
@@ -20,15 +21,6 @@ use std::arch::x86_64::*;
 /// of them one by one are done; more than this many rows gain nothing, and the block's first and
 /// last ones cost more.
 const BEHIND: usize = 3;
-/// Most bytes of an access unit, and what a block can read past its end before that is noticed.
-const UNIT_BYTES: usize = 8192;
-const SLACK: usize = ((MAX_UNIT + 2) * (16 + MAX_CHANNELS * 33) / 8 + 64).next_multiple_of(64);
-/// Rows of a column, with room to work past the end.
-const COLUMN: usize = MAX_UNIT + 16;
-
-/// Samples that `block` may write past its own.
-pub const SPARE: usize = 8 * MAX_CHANNELS;
-
 /// Whether to use what is here. `BARFOO_MLP=plain` forces the portable code, for testing.
 pub fn usable() -> bool {
     static USE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -78,7 +70,7 @@ struct Reading {
 /// What a substream's headers say, as the loop wants it. `[_; 8]` is a number for each channel,
 /// the substream's first one first.
 #[repr(C, align(64))]
-struct Plan {
+pub struct Plan {
     /// To move the low bits down from the top of the window, and the code's number above them.
     down: [i64; 8],
     low: [i64; 8],
@@ -97,10 +89,18 @@ struct Plan {
     run: Option<Run>,
 }
 
+/// The last eight rows of `Work::outputs` and `Work::errors` of a substream's last block.
+pub type Past = [[i64; 8]; 16];
+
+/// Whether to use AVX-512: for its 32 registers, and one vector for more than four channels.
+pub fn wide() -> bool {
+    std::is_x86_feature_detected!("avx512f") && std::is_x86_feature_detected!("avx512vl")
+}
+
 /// What the loop reads and predicts. A row takes four numbers of 64 bits everywhere, or eight when
 /// the substream has more than four channels, so that one register is the place in all of them.
 #[repr(C, align(64))]
-struct Work {
+pub struct Work {
     /// Eight rows of the block before, then this one's. Until a row is predicted it holds the
     /// window at each residual's low bits.
     outputs: [[i64; 8]; MAX_UNIT + 16],
@@ -108,36 +108,6 @@ struct Work {
     errors: [[i64; 8]; MAX_UNIT + 16],
     /// The window with the row's bypassed bits on top.
     aside: [[u64; 8]; MAX_UNIT + 2],
-}
-
-#[repr(C, align(64))]
-pub struct Fast {
-    plans: [Plan; 2],
-    work: Work,
-    /// The last eight rows of `Work::outputs` and `Work::errors` of each substream's last block.
-    past: [[[i64; 8]; 16]; 2],
-    /// A substream's bytes, with room after them.
-    data: [u8; UNIT_BYTES + SLACK],
-    /// The unit's samples, a column for each channel and then the noise.
-    columns: [[i32; COLUMN]; ROW],
-    /// The block's bypassed bits, the last matrix's lowest.
-    bypassed: [i32; COLUMN],
-    /// AVX-512: 32 registers, and one vector for more than four channels.
-    pub(super) wide: bool,
-}
-
-impl Fast {
-    pub fn new() -> Option<Box<Fast>> {
-        // SAFETY: numbers and pointers that aren't followed before they are set: all may be zero.
-        let mut fast = usable().then(|| unsafe { Box::<Fast>::new_zeroed().assume_init() })?;
-        fast.wide = std::is_x86_feature_detected!("avx512f") && std::is_x86_feature_detected!("avx512vl");
-        Some(fast)
-    }
-
-    /// Take a substream's bytes, for `block`.
-    pub fn load(&mut self, data: &[u8]) {
-        self.data[..data.len()].copy_from_slice(data);
-    }
 }
 
 /// Read, predict, or read a row and predict the one `BEHIND` before it.
@@ -502,9 +472,6 @@ fn chosen(n: usize, group: usize, wide: bool) -> Run {
     }
 }
 
-/// How many residuals can go from refill to refill, most first, by the number of channels.
-const GROUPS: [&[usize]; MAX_CHANNELS] = [&[1], &[2, 1], &[3, 1], &[2, 1], &[2, 1], &[3, 2, 1]];
-
 impl Plan {
     fn make(&mut self, s: &Substream, wide: bool) {
         let n = s.max + 1 - s.min;
@@ -539,16 +506,7 @@ impl Plan {
             }
         }
         self.orders = orders.map(|o| o as u64);
-        // A refill leaves 56 bits at least. They must last until the next one, and hold the nine
-        // that are looked at before it.
-        let bypass = s.bypass as usize;
-        let fits = |group: usize| {
-            most[..n].chunks(group).enumerate().all(|(i, some)| {
-                let (first, last) = (i == 0, (i + 1) * group >= n);
-                some.iter().sum::<usize>() + if first { bypass } else { 0 } + if last { bypass } else { 0 } + 9 <= 56
-            })
-        };
-        let group = GROUPS[n - 1].iter().copied().find(|g| fits(*g)).unwrap_or(0);
+        let group = group(&most[..n], s.bypass as usize);
         self.lows = [0; MAX_CHANNELS];
         self.lows[0] = self.bypass;
         for (k, r) in self.readings[..n].iter().enumerate() {
@@ -558,13 +516,12 @@ impl Plan {
     }
 }
 
-/// `block` below with rows of `lanes` numbers. `which` substream it is only matters for where its
-/// past is kept.
+/// `read_and_predict` with rows of eight numbers or four.
 ///
 /// # Safety
 /// `usable()`, and `bits` over what `Fast::load` was given.
 #[target_feature(enable = "avx2,bmi1,bmi2,movbe")]
-unsafe fn read_and_predict<const WIDE: bool>(s: &mut Substream, which: usize, fast: &mut Fast, bits: &mut Bits, done: usize, rows: usize) {
+unsafe fn go<const WIDE: bool>(s: &mut Substream, which: usize, fast: &mut Fast, bits: &mut Bits, done: usize, rows: usize) {
     let lanes = if WIDE { 8 } else { 4 };
     let (plan, work, past) = (&mut fast.plans[which], &mut fast.work, &mut fast.past[which]);
     if std::mem::take(&mut s.changed) {
@@ -615,6 +572,18 @@ unsafe fn read_and_predict<const WIDE: bool>(s: &mut Substream, which: usize, fa
 unsafe fn copy(from: *const i64, to: *mut i64, vectors: usize) {
     for i in 0..vectors {
         _mm256_store_si256(to.add(4 * i).cast(), _mm256_load_si256(from.add(4 * i).cast()));
+    }
+}
+
+/// Read and predict a block, and put its samples into the columns.
+///
+/// # Safety
+/// `usable()`, `bits` over what `Fast::load` was given, and `rows` from `done` on within a unit.
+pub unsafe fn read_and_predict(s: &mut Substream, which: usize, fast: &mut Fast, bits: &mut Bits, done: usize, rows: usize) {
+    if s.max - s.min < 4 {
+        go::<false>(s, which, fast, bits, done, rows)
+    } else {
+        go::<true>(s, which, fast, bits, done, rows)
     }
 }
 
@@ -673,11 +642,11 @@ macro_rules! term {
     };
 }
 
-/// A matrix with `N` terms on `rows` rows: `from` are the terms' columns, `to` its own, and `bits`
-/// the bypassed bits, of which it takes the one `bit` says when `one` is 1. In assembly, as the
-/// compiler makes something else of the multiplications. Up to seven rows more are written.
+/// `matrix` with `N` terms. In assembly, as the compiler makes something else of the
+/// multiplications.
 #[target_feature(enable = "avx2")]
-unsafe fn matrix<const N: usize>(from: &[*const i32; ROW], coeffs: &[i64; ROW], to: *mut i32, rows: usize, mask: i32, bits: *const i32, bit: u32, one: i32) {
+unsafe fn matrix_of<const N: usize>(m: &Matrix, from: &[*const i32; ROW], to: *mut i32, rows: usize, mask: i32, bits: *const i32) {
+    let (coeffs, one) = (m.coeffs.map(|c| c as i64), (m.bit != NO_BIT) as i32);
     std::arch::asm!(
         "2:
         vpxor xmm0, xmm0, xmm0
@@ -715,7 +684,7 @@ unsafe fn matrix<const N: usize>(from: &[*const i32; ROW], coeffs: &[i64; ROW], 
         to = in(reg) to,
         bits = in(reg) bits,
         in("ymm4") _mm256_set1_epi32(mask),
-        in("xmm5") _mm_cvtsi32_si128(bit as i32),
+        in("xmm5") _mm_cvtsi32_si128(m.bit as i32),
         in("ymm6") _mm256_set1_epi32(one),
         in("ymm8") _mm256_set1_epi64x(coeffs[0]),
         in("ymm9") _mm256_set1_epi64x(coeffs[1]),
@@ -735,79 +704,60 @@ unsafe fn matrix<const N: usize>(from: &[*const i32; ROW], coeffs: &[i64; ROW], 
     )
 }
 
-/// The matrices, one after the other, each on all rows from `done` on.
+/// Work out a matrix on `rows` rows: `from` are the terms' columns, `to` its own, and `bits` the
+/// bypassed bits. Up to seven rows more are written.
+///
+/// # Safety
+/// `usable()`, and room for whole vectors in all columns.
 #[target_feature(enable = "avx2")]
-unsafe fn rematrix(s: &mut Substream, fast: &mut Fast, done: usize, rows: usize) {
-    if s.noisy {
-        let mut noise = [0; MAX_UNIT + 16];
-        s.make_noise(rows, &mut noise);
-        let shift = _mm_cvtsi32_si128(s.noise_shift as i32);
-        let mut row = 0;
-        while row < rows {
-            let v = _mm_loadu_si128(noise[row..row + 8].as_ptr().cast());
-            for (to, v) in [(s.last + 1, _mm_srai_epi16::<8>(v)), (s.last + 2, _mm_srai_epi16::<8>(_mm_slli_epi16::<8>(v)))] {
-                let to = fast.columns[to][done + row..done + row + 8].as_mut_ptr();
-                _mm256_storeu_si256(to.cast(), _mm256_sll_epi32(_mm256_cvtepi16_epi32(v), shift));
-            }
-            row += 8;
-        }
+pub unsafe fn matrix(m: &Matrix, from: &[*const i32; ROW], to: *mut i32, rows: usize, mask: i32, bits: *const i32) {
+    let ways = [matrix_of::<0>, matrix_of::<1>, matrix_of::<2>, matrix_of::<3>, matrix_of::<4>, matrix_of::<5>, matrix_of::<6>, matrix_of::<7>, matrix_of::<8>];
+    ways[m.terms](m, from, to, rows, mask, bits)
+}
+
+/// Shift the samples of `N` columns to where they belong, by the number beside each, and put them
+/// side by side. Gives each channel's samples folded together, and says whether all are in range.
+///
+/// # Safety
+/// `usable()`, whole vectors in the columns, and room for `SPARE` more in `out`.
+pub unsafe fn output<const N: usize>(from: &[(*const i32, i32); MAX_CHANNELS], rows: usize, out: *mut i32, folds: &mut [u32; MAX_CHANNELS]) -> bool {
+    if from[..N].iter().any(|f| f.1 != 0) {
+        shifted::<N, true>(from, rows, out, folds)
     } else {
-        s.quiet += rows;
-    }
-    for m in &s.matrices[..s.matrix_count] {
-        let column = |c: usize| fast.columns[c][done..done + rows + 7].as_ptr();
-        let from: [*const i32; ROW] = std::array::from_fn(|i| column(m.from[i] as usize));
-        let coeffs = m.coeffs.map(|c| c as i64);
-        let mask = -1 << s.quantiser[m.dest];
-        let bits = fast.bypassed.as_ptr();
-        let one = (m.bit != NO_BIT) as i32;
-        let to = &mut fast.columns[m.dest][done..];
-        // What lies past the block may be samples of the next one already.
-        let past: [i32; 8] = *to[rows..].first_chunk().unwrap();
-        let ways = [matrix::<0>, matrix::<1>, matrix::<2>, matrix::<3>, matrix::<4>, matrix::<5>, matrix::<6>, matrix::<7>, matrix::<8>];
-        ways[m.terms](&from, &coeffs, to.as_mut_ptr(), rows, mask, bits, m.bit, one);
-        to[rows..rows + 8].copy_from_slice(&past);
+        shifted::<N, false>(from, rows, out, folds)
     }
 }
 
-/// Shift a channel's samples to where they belong, in place. Gives them folded together, and
-/// whether any is out of range. The rows past the block become zeros.
+/// `output`, where some channels are to be `SHIFTED` or none.
 #[target_feature(enable = "avx2")]
-unsafe fn finish(v: *mut i32, rows: usize, shift: i32) -> (u32, bool) {
-    let (left, right) = (_mm_cvtsi32_si128(shift.max(0)), _mm_cvtsi32_si128((-shift).max(0)));
-    let half = _mm256_set1_epi32(1 << 23);
-    let (mut fold, mut range) = (_mm256_setzero_si256(), _mm256_setzero_si256());
-    let mut row = 0;
-    while row < rows {
-        let at = v.add(row).cast();
-        let mut x = _mm256_loadu_si256(at);
-        if rows - row < 8 {
-            x = _mm256_and_si256(x, _mm256_cmpgt_epi32(_mm256_set1_epi32((rows - row) as i32), _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7)));
-        }
-        if shift != 0 {
-            x = _mm256_sra_epi32(_mm256_sll_epi32(x, left), right);
-        }
-        fold = _mm256_xor_si256(fold, x);
-        range = _mm256_or_si256(range, _mm256_add_epi32(x, half));
-        _mm256_storeu_si256(at, _mm256_slli_epi32::<8>(x));
-        row += 8;
-    }
-    let fold = _mm_xor_si128(_mm256_castsi256_si128(fold), _mm256_extracti128_si256::<1>(fold));
-    let fold = _mm_xor_si128(fold, _mm_unpackhi_epi64(fold, fold));
-    let fold = _mm_cvtsi128_si64(fold) as u64;
-    ((fold ^ fold >> 32) as u32, _mm256_testz_si256(range, _mm256_set1_epi32(-1 << 24)) == 0)
-}
-
-/// Put `N` columns side by side, eight rows at a time. `out` has room for `SPARE` more.
-#[target_feature(enable = "avx2")]
-unsafe fn interleave<const N: usize>(from: &[*const i32; MAX_CHANNELS], rows: usize, out: *mut i32) {
+unsafe fn shifted<const N: usize, const SHIFTED: bool>(from: &[(*const i32, i32); MAX_CHANNELS], rows: usize, out: *mut i32, folds: &mut [u32; MAX_CHANNELS]) -> bool {
     let zero = _mm256_setzero_si256();
+    let half = _mm256_set1_epi32(1 << 23);
+    let (mut fold, mut range) = ([zero; N], zero);
+    let (mut left, mut right) = ([zero; N], [zero; N]);
+    for i in 0..N {
+        left[i] = _mm256_set1_epi32(from[i].1.max(0));
+        right[i] = _mm256_set1_epi32((-from[i].1).max(0));
+    }
     let mut row = 0;
     while row < rows {
         let out = out.add(row * N);
         macro_rules! load {
             ($i:literal) => {
-                if $i < N { _mm256_loadu_si256(from[$i].add(row).cast()) } else { zero }
+                if $i < N {
+                    let mut x = _mm256_loadu_si256(from[$i].0.add(row).cast());
+                    if rows - row < 8 {
+                        x = _mm256_and_si256(x, _mm256_cmpgt_epi32(_mm256_set1_epi32((rows - row) as i32), _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7)));
+                    }
+                    if SHIFTED {
+                        x = _mm256_srav_epi32(_mm256_sllv_epi32(x, left[$i]), right[$i]);
+                    }
+                    fold[$i] = _mm256_xor_si256(fold[$i], x);
+                    range = _mm256_or_si256(range, _mm256_add_epi32(x, half));
+                    _mm256_slli_epi32::<8>(x)
+                } else {
+                    zero
+                }
             };
         }
         // From the first row to the last: each overwrites what the one before had too much.
@@ -862,90 +812,12 @@ unsafe fn interleave<const N: usize>(from: &[*const i32; MAX_CHANNELS], rows: us
         }
         row += 8;
     }
-}
-
-/// `Substream::deliver`, from columns, for `channels` channels. Says whether all is in range.
-unsafe fn deliver(s: &mut Substream, fast: &mut Fast, done: usize, rows: usize, out: *mut i32, channels: usize, slots: &[usize; MAX_CHANNELS]) -> bool {
-    // A channel that no substream has is silent.
-    static SILENCE: [i32; COLUMN] = [0; COLUMN];
-    let mut from = [SILENCE.as_ptr(); MAX_CHANNELS];
-    let mut good = true;
-    for c in 0..=s.last {
-        let column = &mut fast.columns[c][done..];
-        // The rows past the block may be the next one's already.
-        let past: [i32; 8] = *column[rows..].first_chunk().unwrap();
-        let (fold, bad) = finish(column.as_mut_ptr(), rows, s.output_shift[c]);
-        column[rows..rows + 8].copy_from_slice(&past);
-        s.check ^= (fold & 0xff_ffff) << c;
-        good &= !bad;
-        from[slots[s.places[c]]] = column.as_ptr();
+    for i in 0..N {
+        let v = _mm_xor_si128(_mm256_castsi256_si128(fold[i]), _mm256_extracti128_si256::<1>(fold[i]));
+        let v = _mm_cvtsi128_si64(_mm_xor_si128(v, _mm_unpackhi_epi64(v, v))) as u64;
+        folds[i] = (v ^ v >> 32) as u32;
     }
-    match channels {
-        1 => interleave::<1>(&from, rows, out),
-        2 => interleave::<2>(&from, rows, out),
-        3 => interleave::<3>(&from, rows, out),
-        4 => interleave::<4>(&from, rows, out),
-        5 => interleave::<5>(&from, rows, out),
-        _ => interleave::<6>(&from, rows, out),
-    }
-    good
-}
-
-/// Decode a block of `rows` rows, the ones from `done` on of its unit, and give the last
-/// substream's to `output`, which has room for the unit and eight samples more.
-pub fn block(
-    s: &mut Substream,
-    which: usize,
-    fast: &mut Fast,
-    bits: &mut Bits,
-    done: usize,
-    rows: usize,
-    output: Option<(&mut [i32], usize)>,
-    slots: &[usize; MAX_CHANNELS],
-) -> Result<()> {
-    assert!(usable() && rows >= 8 && done + rows <= MAX_UNIT && bits.at() / 8 <= UNIT_BYTES);
-    if s.quantiser[s.min..=s.max].iter().zip(&s.channels[s.min..=s.max]).any(|(q, c)| *q > c.lsbs) {
-        return Err(Error::Damaged("a residual's size"));
-    }
-    // SAFETY: `usable` was asked, a block reads less than `SLACK` past where it begins, and rows
-    // and channels are within what the arrays hold.
-    unsafe {
-        if s.max - s.min < 4 {
-            read_and_predict::<false>(s, which, fast, bits, done, rows);
-        } else {
-            read_and_predict::<true>(s, which, fast, bits, done, rows);
-        }
-    }
-    if s.protected {
-        bits.skip(8);
-    }
-    if bits.overran() {
-        return Err(Error::Damaged("a substream ends too early"));
-    }
-    let Some((out, channels)) = output else { return Ok(()) };
-    assert!(out.len() >= (done + rows) * channels + SPARE && s.last < channels && channels <= MAX_CHANNELS);
-    // SAFETY: as above; `deliver` writes whole vectors, eight rows at a time, which `SPARE` is for.
-    let good = unsafe {
-        rematrix(s, fast, done, rows);
-        deliver(s, fast, done, rows, out[done * channels..].as_mut_ptr(), channels, slots)
-    };
-    if !good {
-        return Err(Error::Damaged("samples out of range"));
-    }
-    Ok(())
-}
-
-/// x to the power `n` modulo MLP's polynomial.
-const fn power(n: u32) -> i64 {
-    let (mut v, mut i) = (1u32, 0);
-    while i < n {
-        v <<= 1;
-        if v & 0x100 != 0 {
-            v ^= 0x163;
-        }
-        i += 1;
-    }
-    v as i64
+    _mm256_testz_si256(range, _mm256_set1_epi32(-1 << 24)) != 0
 }
 
 /// `bits::sums`: the data is folded onto its last 16 bytes, which the tables finish.

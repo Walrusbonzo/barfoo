@@ -1,0 +1,185 @@
+// The arithmetic is that of the Rust crate truehd 0.9.0 (https://github.com/truehdd/truehdd), as
+// in mod.rs; this way of doing it is barfoo's own.
+//
+// Copyright 2025-2026 Rainbaby
+//
+// Licensed under the Apache License, Version 2.0: see COPYING.truehd at the root of this
+// repository for the full text.
+
+//! What the fast ways of `x86` and `arm` share: a block's samples go into columns, one for each
+//! channel, where the matrices and the output take several rows at a time.
+
+use super::*;
+
+#[cfg(target_arch = "aarch64")]
+use super::arm as here;
+#[cfg(target_arch = "x86_64")]
+use super::x86 as here;
+
+/// Most bytes of an access unit, and what a block can read past its end before that is noticed.
+const UNIT_BYTES: usize = 8192;
+const SLACK: usize = ((MAX_UNIT + 2) * (16 + MAX_CHANNELS * 33) / 8 + 64).next_multiple_of(64);
+/// Rows of a column, with room to work past the end: up to seven rows to the next eight, and on
+/// ARM eight more that are loaded ahead.
+pub const COLUMN: usize = MAX_UNIT + 16;
+
+/// Samples that `block` may write past its own.
+pub const SPARE: usize = 8 * MAX_CHANNELS;
+
+#[repr(C, align(64))]
+pub struct Fast {
+    pub plans: [here::Plan; 2],
+    pub work: here::Work,
+    pub past: [here::Past; 2],
+    /// A substream's bytes, with room after them.
+    pub data: [u8; UNIT_BYTES + SLACK],
+    /// The unit's samples, a column for each channel and then the noise.
+    pub columns: [[i32; COLUMN]; ROW],
+    /// The block's bypassed bits, the last matrix's lowest.
+    pub bypassed: [i32; COLUMN],
+    /// What `here::wide` says, and how many substreams' parts may come before it is asked again:
+    /// threads move between ARM's large and small cores.
+    pub wide: bool,
+    pub asked: u32,
+}
+
+impl Fast {
+    pub fn new() -> Option<Box<Fast>> {
+        // SAFETY: numbers and pointers that aren't followed before they are set: all may be zero.
+        let mut fast = here::usable().then(|| unsafe { Box::<Fast>::new_zeroed().assume_init() })?;
+        (fast.wide, fast.asked) = (here::wide(), 512);
+        Some(fast)
+    }
+
+    /// Take a substream's bytes, for `block`.
+    pub fn load(&mut self, data: &[u8]) {
+        self.asked -= 1;
+        if self.asked == 0 {
+            (self.wide, self.asked) = (here::wide(), 512);
+        }
+        self.data[..data.len()].copy_from_slice(data);
+    }
+}
+
+/// How many residuals can go from one refill to the next, by the most bits each may take. A
+/// refill leaves 56 at least, which must last until the next one and hold the nine that are looked
+/// at before it. 0 when that isn't so even for one: those are looked at after it.
+pub fn group(most: &[usize], bypass: usize) -> usize {
+    // What there are versions of the loops for, by the number of channels.
+    const GROUPS: [&[usize]; MAX_CHANNELS] = [&[1], &[2, 1], &[3, 1], &[2, 1], &[2, 1], &[3, 2, 1]];
+    let fits = |group: usize| {
+        most.chunks(group).enumerate().all(|(i, some)| {
+            let (first, last) = (i == 0, (i + 1) * group >= most.len());
+            some.iter().sum::<usize>() + if first { bypass } else { 0 } + if last { bypass } else { 0 } + 9 <= 56
+        })
+    };
+    GROUPS[most.len() - 1].iter().copied().find(|g| fits(*g)).unwrap_or(0)
+}
+
+/// The matrices, one after the other, each on all rows from `done` on.
+///
+/// # Safety
+/// `here::usable()`, and the rows within a unit.
+#[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2"))]
+unsafe fn rematrix(s: &mut Substream, fast: &mut Fast, done: usize, rows: usize) {
+    if s.noisy {
+        let mut noise = [0; MAX_UNIT + 16];
+        s.make_noise(rows, &mut noise);
+        let [one, two] = &mut fast.columns[s.last + 1..s.last + 3] else { return };
+        for ((one, two), v) in one[done..done + rows].iter_mut().zip(&mut two[done..done + rows]).zip(noise) {
+            *one = (v as i32 >> 8) << s.noise_shift;
+            *two = (v as i8 as i32) << s.noise_shift;
+        }
+    } else {
+        s.quiet += rows;
+    }
+    for m in &s.matrices[..s.matrix_count] {
+        let column = |c: usize| fast.columns[c][done..].as_ptr();
+        let from: [*const i32; ROW] = std::array::from_fn(|i| column(m.from[i] as usize));
+        let bits = fast.bypassed.as_ptr();
+        let to = &mut fast.columns[m.dest][done..];
+        // What lies past the block may be samples of the next one already.
+        let past: [i32; 8] = *to[rows..].first_chunk().unwrap();
+        here::matrix(m, &from, to.as_mut_ptr(), rows, -1 << s.quantiser[m.dest], bits);
+        to[rows..rows + 8].copy_from_slice(&past);
+    }
+}
+
+/// `Substream::deliver`, from columns, for `channels` channels. Says whether all is in range.
+///
+/// # Safety
+/// As for `rematrix`, and room for `SPARE` samples past the block in `out`.
+unsafe fn deliver(s: &mut Substream, fast: &Fast, done: usize, rows: usize, out: *mut i32, channels: usize, slots: &[usize; MAX_CHANNELS]) -> bool {
+    // A channel that no substream has is silent.
+    static SILENCE: [i32; COLUMN] = [0; COLUMN];
+    let mut from = [(SILENCE.as_ptr(), 0); MAX_CHANNELS];
+    for c in 0..=s.last {
+        from[slots[s.places[c]]] = (fast.columns[c][done..].as_ptr(), s.output_shift[c]);
+    }
+    let mut folds = [0; MAX_CHANNELS];
+    let good = match channels {
+        1 => here::output::<1>(&from, rows, out, &mut folds),
+        2 => here::output::<2>(&from, rows, out, &mut folds),
+        3 => here::output::<3>(&from, rows, out, &mut folds),
+        4 => here::output::<4>(&from, rows, out, &mut folds),
+        5 => here::output::<5>(&from, rows, out, &mut folds),
+        _ => here::output::<6>(&from, rows, out, &mut folds),
+    };
+    for c in 0..=s.last {
+        s.check ^= (folds[slots[s.places[c]]] & 0xff_ffff) << c;
+    }
+    good
+}
+
+/// Decode a block of `rows` rows, the ones from `done` on of its unit, and give the last
+/// substream's to `output`, which has room for the unit and `SPARE` samples more. `which`
+/// substream it is only matters for where its past is kept.
+#[allow(clippy::too_many_arguments)]
+pub fn block(
+    s: &mut Substream,
+    which: usize,
+    fast: &mut Fast,
+    bits: &mut Bits,
+    done: usize,
+    rows: usize,
+    output: Option<(&mut [i32], usize)>,
+    slots: &[usize; MAX_CHANNELS],
+) -> Result<()> {
+    assert!(here::usable() && rows >= 8 && done + rows <= MAX_UNIT && bits.at() / 8 <= UNIT_BYTES);
+    if s.quantiser[s.min..=s.max].iter().zip(&s.channels[s.min..=s.max]).any(|(q, c)| *q > c.lsbs) {
+        return Err(Error::Damaged("a residual's size"));
+    }
+    // SAFETY: `usable` was asked, a block reads less than `SLACK` past where it begins, and rows
+    // and channels are within what the arrays hold.
+    unsafe { here::read_and_predict(s, which, fast, bits, done, rows) };
+    if s.protected {
+        bits.skip(8);
+    }
+    if bits.overran() {
+        return Err(Error::Damaged("a substream ends too early"));
+    }
+    let Some((out, channels)) = output else { return Ok(()) };
+    assert!(out.len() >= (done + rows) * channels + SPARE && s.last < channels && channels <= MAX_CHANNELS);
+    // SAFETY: as above; `deliver` writes whole vectors, eight rows at a time, which `SPARE` is for.
+    let good = unsafe {
+        rematrix(s, fast, done, rows);
+        deliver(s, fast, done, rows, out[done * channels..].as_mut_ptr(), channels, slots)
+    };
+    if !good {
+        return Err(Error::Damaged("samples out of range"));
+    }
+    Ok(())
+}
+
+/// x to the power `n` modulo the polynomial of MLP's checksum.
+pub const fn power(n: u32) -> i64 {
+    let (mut v, mut i) = (1u32, 0);
+    while i < n {
+        v <<= 1;
+        if v & 0x100 != 0 {
+            v ^= 0x163;
+        }
+        i += 1;
+    }
+    v as i64
+}

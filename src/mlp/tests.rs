@@ -55,6 +55,7 @@ struct State {
     quantiser: [u32; 6],
     kinds: [(usize, u32); 6],
     protected: bool,
+    loud: bool,
 }
 
 /// How to make a stream up.
@@ -65,6 +66,9 @@ pub struct Plan {
     pub units: usize,
     /// Samples too many in the last unit.
     pub spare: usize,
+    /// Residuals of up to 24 bits and more, which an output shift to the right makes up for.
+    /// Without filters.
+    pub loud: bool,
 }
 
 /// A stream made up at random, as access units. Its restart headers' checks aren't right.
@@ -76,7 +80,7 @@ pub fn random_stream(rng: &mut Rng, plan: Plan) -> Vec<Vec<u8>> {
     let ranges = if two { vec![(0, 1), (2, channels - 1)] } else { vec![(0, channels - 1)] };
     let mut states: Vec<State> = ranges
         .iter()
-        .map(|r| State { min: r.0, max: r.1, guards: 255, block: 8, matrices: vec![], quantiser: [0; 6], kinds: [(0, 24); 6], protected: false })
+        .map(|r| State { min: r.0, max: r.1, guards: 255, block: 8, matrices: vec![], quantiser: [0; 6], kinds: [(0, 24); 6], protected: false, loud: plan.loud })
         .collect();
     let mut until_sync = 0;
     let mut units = Vec::new();
@@ -201,7 +205,7 @@ fn small(rng: &mut Rng, most: i64, shift: u32) -> (i32, u32) {
 
 fn write_header(w: &mut Writer, rng: &mut Rng, s: &mut State, restart: bool, first: bool, size: usize, filters: &mut [bool; 6]) {
     if s.guards & guard::GUARDS != 0 {
-        let new = rng.one_in(6);
+        let new = !s.loud && rng.one_in(6);
         w.put(1, new as u32);
         if new {
             // Never against what has to change at a restart, or the size of a block.
@@ -242,10 +246,10 @@ fn write_header(w: &mut Writer, rng: &mut Rng, s: &mut State, restart: bool, fir
         }
     }
     if s.guards & guard::SHIFT != 0 {
-        let new = first && rng.one_in(3);
+        let new = first && (rng.one_in(3) || s.loud && restart);
         w.put(1, new as u32);
         for _ in 0..if new { s.max + 1 } else { 0 } {
-            w.put(4, rng.from(0, 3) as u32);
+            w.put(4, if s.loud { -rng.from(5, 8) } else { rng.from(0, 3) } as u32);
         }
     }
     let mut all = restart;
@@ -268,7 +272,7 @@ fn write_header(w: &mut Writer, rng: &mut Rng, s: &mut State, restart: bool, fir
         }
         // Both filters or none, as they share a shift. None right after a restart, where FFmpeg still
         // has the past from before it, and barfoo begins with zeros.
-        let filter = !restart && filters[c] && s.guards & (guard::FILTER_A | guard::FILTER_B) == guard::FILTER_A | guard::FILTER_B && rng.one_in(2);
+        let filter = !restart && !s.loud && filters[c] && s.guards & (guard::FILTER_A | guard::FILTER_B) == guard::FILTER_A | guard::FILTER_B && rng.one_in(2);
         let b = rng.from(0, 4) as usize;
         let a = rng.from(0, 8 - b as i64) as usize;
         let precision = rng.from(8, 15) as u32;
@@ -312,7 +316,8 @@ fn write_header(w: &mut Writer, rng: &mut Rng, s: &mut State, restart: bool, fir
             }
         }
         let kind = rng.from(0, 3) as usize;
-        let lsbs = q + rng.from(0, (if kind == 0 { 14 } else { 11 }) - q as i64) as u32;
+        let most = if s.loud { 24 } else if kind == 0 { 14 } else { 11 };
+        let lsbs = q + rng.from(0, most - q as i64) as u32;
         w.put(2, kind as u32);
         w.put(5, lsbs);
         s.kinds[c] = (kind, lsbs);
@@ -388,6 +393,7 @@ fn random_streams_as_ffmpeg() {
             units: 40,
             // FFmpeg takes no others.
             spare: 0,
+            loud: false,
         };
         let units = random_stream(&mut rng, plan);
         let (ours, theirs) = (by_barfoo(&units), by_ffmpeg(&units));
@@ -401,18 +407,18 @@ fn random_streams_as_ffmpeg() {
 
 /// The assembly gives what the plain loops do: samples, errors and the encoder's check, on sound
 /// streams of every kind and on damaged ones.
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[test]
 fn assembly_as_the_plain_loops() {
-    if x86::Fast::new().is_none() {
+    if fast::Fast::new().is_none() {
         return;
     }
     let mut rng = Rng(0xfa57_0001);
-    let mut errors = 0;
+    let (mut errors, mut loud) = (0, 0);
     for round in 0..1200u32 {
         let assignment = (round % 21) as u8;
         let rate_code = [0, 8, 1, 9, 2, 10][rng.from(0, 5) as usize];
-        let mut units = random_stream(&mut rng, Plan { rate_code, assignment, units: 12, spare: 0 });
+        let mut units = random_stream(&mut rng, Plan { rate_code, assignment, units: 12, spare: 0, loud: round % 3 == 0 });
         if round % 2 == 1 {
             // Without a checksum's say the damage gets as far as the samples.
             for unit in &mut units[1..] {
@@ -422,20 +428,30 @@ fn assembly_as_the_plain_loops() {
                 }
             }
         }
-        // As made for processors with AVX-512, for those without, and plain.
-        let mut ways = [Decoder::new(), Decoder::new(), Decoder::new()];
+        // As made for processors with AVX-512 or large ARM cores, for the others, and plain. The
+        // last one moves between large and small ARM cores as it goes.
+        let mut ways = [Decoder::new(), Decoder::new(), Decoder::new(), Decoder::new()];
         ways.iter_mut().for_each(|d| d.unchecked = round % 4 == 3);
-        ways[1].fast.as_mut().unwrap().wide = false;
-        ways[2].fast = None;
-        let mut out = [vec![], vec![], vec![]];
-        for (n, unit) in units.iter().enumerate() {
-            let got: Vec<_> = ways.iter_mut().zip(&mut out).map(|(d, out)| (d.decode(unit, out), d.mismatched())).collect();
-            assert!(got[0] == got[2] && got[1] == got[2], "round {round}, unit {n}: {got:?}");
-            errors += got[0].0.is_err() as u32;
+        for (i, way) in ways.iter_mut().enumerate() {
+            let fast = way.fast.as_mut().unwrap();
+            fast.asked = u32::MAX;
+            fast.wide = i != 1 && (fast.wide || cfg!(target_arch = "aarch64"));
         }
-        assert!(out[0] == out[2] && out[1] == out[2], "round {round}");
+        ways[2].fast = None;
+        let mut out = [vec![], vec![], vec![], vec![]];
+        for (n, unit) in units.iter().enumerate() {
+            if cfg!(target_arch = "aarch64") && rng.one_in(2) {
+                let wide = &mut ways[3].fast.as_mut().unwrap().wide;
+                *wide = !*wide;
+            }
+            let got: Vec<_> = ways.iter_mut().zip(&mut out).map(|(d, out)| (d.decode(unit, out), d.mismatched())).collect();
+            assert!(got.iter().all(|g| *g == got[2]), "round {round}, unit {n}: {got:?}");
+            errors += got[0].0.is_err() as u32;
+            loud += (round % 6 == 0 && got[0].0.is_ok()) as u32;
+        }
+        assert!(out.iter().all(|o| *o == out[2]), "round {round}");
     }
-    assert!(errors > 100, "{errors}");
+    assert!(errors > 100 && loud > 2000, "{errors}, {loud}");
 }
 
 /// A run of residuals of every size reads what the plain reader does, up to the last bit and past
@@ -474,7 +490,7 @@ fn residuals_and_sums_as_bit_by_bit() {
 #[test]
 fn the_end_is_exact() {
     for spare in [0, 1, 39, 40] {
-        let plan = Plan { rate_code: 0, assignment: 20, units: 30, spare };
+        let plan = Plan { rate_code: 0, assignment: 20, units: 30, spare, loud: false };
         let whole = by_barfoo(&random_stream(&mut Rng(99), Plan { spare: 0, ..plan }));
         let cut = by_barfoo(&random_stream(&mut Rng(99), plan));
         assert_eq!(cut.len(), (30 * 40 - spare) * 6);
@@ -488,7 +504,7 @@ fn the_end_is_exact() {
 fn damage_is_noticed_and_passed() {
     let mut rng = Rng(0xfeed_beef_1234_5677);
     for round in 0..300 {
-        let plan = Plan { rate_code: 1, assignment: (round % 21) as u8, units: 60, spare: 0 };
+        let plan = Plan { rate_code: 1, assignment: (round % 21) as u8, units: 60, spare: 0, loud: false };
         let good = random_stream(&mut rng, plan);
         let mut whole = Decoder::new();
         let expected: Vec<Vec<i32>> = good
@@ -527,7 +543,7 @@ fn damage_is_noticed_and_passed() {
 #[test]
 fn noise_is_no_stream() {
     let mut rng = Rng(77);
-    let good = random_stream(&mut rng, Plan { rate_code: 0, assignment: 20, units: 30, spare: 0 });
+    let good = random_stream(&mut rng, Plan { rate_code: 0, assignment: 20, units: 30, spare: 0, loud: false });
     for _ in 0..3000 {
         let mut d = Decoder::new();
         let mut out = Vec::new();

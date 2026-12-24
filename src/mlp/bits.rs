@@ -57,7 +57,7 @@ impl<'a> Bits<'a> {
     }
 
     /// Go on from the bit `at`, as counted by `at()`.
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     pub fn go_to(&mut self, at: usize) {
         self.at = at;
     }
@@ -249,7 +249,7 @@ pub fn sums_from(mut parity: u8, mut crc: u8, data: &[u8]) -> (u8, u8) {
 }
 
 /// The checksum of eight more bytes.
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[inline(always)]
 pub fn remainder(crc: u8, b: [u8; 8]) -> u8 {
     let mut left = REMAINDERS[7][crc as usize] ^ b[7];

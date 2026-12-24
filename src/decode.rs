@@ -1870,7 +1870,7 @@ mod tests {
         use crate::mlp::tests::{random_stream, Plan, Rng};
         for rate_code in [8, 1] {
             let rate = if rate_code == 8 { 44_100.0 } else { 96_000.0 };
-            let units = random_stream(&mut Rng(4711), Plan { rate_code, assignment: 12, units: 4000, spare: 0 });
+            let units = random_stream(&mut Rng(4711), Plan { rate_code, assignment: 12, units: 4000, spare: 0, loud: false });
             let mut samples = Vec::new();
             let mut decoder = crate::mlp::Decoder::new();
             for u in &units {

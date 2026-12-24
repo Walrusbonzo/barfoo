@@ -22,12 +22,18 @@
 mod bits;
 #[cfg(test)]
 pub mod tests;
+#[cfg(target_arch = "aarch64")]
+mod arm;
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+mod fast;
 #[cfg(target_arch = "x86_64")]
 mod x86;
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 use bits::sums;
 use bits::{crc16, crc8_bits, Bits};
+#[cfg(target_arch = "aarch64")]
+use arm::sums;
 #[cfg(target_arch = "x86_64")]
 use x86::sums;
 
@@ -42,9 +48,9 @@ const ROW: usize = MAX_CHANNELS + 2;
 const MAX_MATRICES: usize = 16;
 
 /// Samples that decoding may write past the unit's own, for a moment.
-#[cfg(target_arch = "x86_64")]
-const SPARE: usize = x86::SPARE;
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+const SPARE: usize = fast::SPARE;
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 const SPARE: usize = 0;
 
 /// Why an access unit gives no audio.
@@ -158,7 +164,7 @@ struct Channel {
     /// Which Huffman table, 0 for none.
     huffman: usize,
     lsbs: u32,
-    /// `errors` came from a header, for `x86`.
+    /// `errors` came from a header, for `fast`.
     given: bool,
 }
 
@@ -208,9 +214,9 @@ struct Substream {
     channels: [Channel; MAX_CHANNELS],
     /// The outputs folded together, for the next restart header's check.
     check: u32,
-    /// For `x86`, which keeps the past itself: a header came, a restart header came.
+    /// For `fast`, which keeps the past itself: a header came, a restart header came.
     changed: bool,
-    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    #[cfg_attr(not(any(target_arch = "x86_64", target_arch = "aarch64")), allow(dead_code))]
     fresh: bool,
 }
 
@@ -264,8 +270,8 @@ pub struct Decoder {
     /// The samples since the restart header before didn't match the check in the last one read.
     mismatch: bool,
     /// The way for this processor, when there is one.
-    #[cfg(target_arch = "x86_64")]
-    fast: Option<Box<x86::Fast>>,
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    fast: Option<Box<fast::Fast>>,
     /// Decode substreams whose checksum is wrong, to test what damaged data does.
     #[cfg(test)]
     unchecked: bool,
@@ -287,8 +293,8 @@ impl Decoder {
             bypassed: Box::new([0; MAX_UNIT]),
             slots: [0; MAX_CHANNELS],
             mismatch: false,
-            #[cfg(target_arch = "x86_64")]
-            fast: x86::Fast::new(),
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+            fast: fast::Fast::new(),
             #[cfg(test)]
             unchecked: false,
         }
@@ -390,7 +396,7 @@ impl Decoder {
         let s = &mut self.substreams[n];
         let mut bits = Bits::new(data);
         let mut done = 0;
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         if let Some(fast) = &mut self.fast {
             fast.load(data);
         }
@@ -419,10 +425,10 @@ impl Decoder {
             if bits.overran() {
                 return Err(Error::Damaged("a substream ends too early"));
             }
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             if let Some(fast) = &mut self.fast {
                 let output = output.as_deref_mut().map(|out| (out, format.channels()));
-                x86::block(s, n, fast, &mut bits, done, to - done, output, &self.slots)?;
+                fast::block(s, n, fast, &mut bits, done, to - done, output, &self.slots)?;
                 done = to;
                 if bits.flag() {
                     break;

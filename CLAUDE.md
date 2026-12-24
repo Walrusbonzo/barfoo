@@ -255,9 +255,11 @@ a narrower set than FFmpeg can decode.
 - Tried without gain: a version of the residual loop for each number of channels (slower on the A55), matrices as
   sums over whole rows on ARM, keeping the compiler from moving the newest product in the filter's sum.
 - `Mlp::read` gives 1024 samples or a little more at a time: a unit alone is as few as 40.
+- What the assembly for both processors shares is in [src/mlp/fast.rs](src/mlp/fast.rs).
 - x86-64 ([src/mlp/x86.rs](src/mlp/x86.rs), 2026-12-24): needs AVX2, BMI and MOVBE; `BARFOO_MLP=plain` forces the
   plain loops. Change both together: `assembly_as_the_plain_loops` compares them, damaged streams that pass the
-  checksum included, with AVX-512 and without.
+  checksum included, with AVX-512 and without, and on ARM the loops for large and small cores, switching between them too.
+  A third of its streams are `loud`: only those have more than 14 low bits, or output shifts to the right.
 - Reading a residual can't take less than six cycles, as its length says where the next one begins. So one assembly
   loop (`rows`) reads a row and meanwhile predicts the one `BEHIND` (3) rows before, all channels in a vector. It has a
   version for each number of channels and of residuals between two refills. The taps are a ladder that is jumped into.
@@ -270,8 +272,29 @@ a narrower set than FFmpeg can decode.
   1694 → 3290 → 3375, 322 → 643 → 749, 1286 → 2620 → 2700, 205 → 597 → 617.
 - The noise is made 64 bits at a time (`make_noise`, for every processor): its bytes are a row of bits with a short rule.
 - Tried without gain: tables with the low bits' number added in, to save a shift (100 KB of them). Not tried: reading the
-  two substreams of a unit by turns, the same loop for ARM, matrices by columns in the plain Rust. Not run on a Zen 2 or
-  Windows.
+  two substreams of a unit by turns, matrices by columns in the plain Rust. Not run on a Zen 2 or Windows.
+- ARM ([src/mlp/arm.rs](src/mlp/arm.rs), 2026-12-24) has two sets of loops, asked for by `in_order` every 512 parts of
+  substreams. Each kind of core is about 30% slower with the other's. A large core reads a row and meanwhile predicts the one
+  before it. A small one reads a block, then predicts it two channels at a time, a version for each pair of filter orders.
+- There the tables do have the low bits added in: an entry of four bytes is all that a residual needs. With eight bytes a small
+  core lost the time again to cache misses, so only blocks with over 18 low bits under a code take those (`big`).
+- What the A55 wants, as measured: a sum's `smlal` in cycles right after each other (else four cycles each), with a load
+  beside each, never a store; an address ready a cycle before it is used; nothing that needs a load within three cycles of
+  it, as all that follows waits too. Changing a line by hand easily breaks that: count cycles again.
+- On the A76 the newest output is multiplied last (stereo 13% faster), as the next row waits for it.
+- Matrices load a term ahead, one load beside each product. The output's shift, range check, check and interleaving are one
+  pass, on x86-64 too, where that and sharing the code changed the speed by less than could be measured (3%, busy machine).
+  On ARM `sqshl` notes in FPSR that a sample was out of range.
+- Constants for the checksum must be `const`: the compiler worked them out for every unit, 1,200 cycles each time.
+- Cycles a row, user time only, plain Rust → assembly, on the same streams as above with units already in the cache, and what
+  that makes in multiples of real time at the full clock (2.96 and 1.79 GHz):
+
+| | encoded stereo | encoded 5.1 | disc-like stereo | disc-like 5.1 |
+|---|---|---|---|---|
+| A76 | 75 → 41 (1650) | 166 → 87 (355) | 85 → 49 (1260) | 240 → 118 (262) |
+| A55 | 160 → 95 (425) | 345 → 197 (94) | 190 → 113 (330) | 528 → 255 (73) |
+
+- Not run on the phone's cores.
 
 ## MP3 and AAC encoding ([src/lossy.rs](src/lossy.rs))
 
