@@ -1024,6 +1024,24 @@ unsafe fn matrix_of<const N: usize, const BIT: bool>(m: &Matrix, from: &[*const 
     );
 }
 
+/// `matrix` with `N` terms, more than `matrix_of` takes: every one of eight channels, and noise.
+unsafe fn many_terms<const N: usize>(m: &Matrix, from: &[*const i32; TERMS], to: *mut i32, rows: usize, mask: i32, bits: *const i32) {
+    let bypassed = if m.bit == NO_BIT { 0 } else { 1 };
+    for at in (0..rows).step_by(8) {
+        let mut sums = [0i64; 8];
+        for n in 0..N {
+            let from = &*from[n].add(at).cast::<[i32; 8]>();
+            for i in 0..8 {
+                sums[i] += from[i] as i64 * m.coeffs[n] as i64;
+            }
+        }
+        let bits = &*bits.add(at).cast::<[i32; 8]>();
+        for i in 0..8 {
+            *to.add(at + i) = ((sums[i] >> 14) as i32 & mask).wrapping_add(bits[i] >> m.bit & bypassed);
+        }
+    }
+}
+
 /// Work out a matrix on `rows` rows: `from` are the terms' columns, `to` its own, and `bits` the
 /// bypassed bits. Up to seven rows more are written, and eight more than those read.
 ///
@@ -1035,6 +1053,8 @@ pub unsafe fn matrix(m: &Matrix, from: &[*const i32; TERMS], to: *mut i32, rows:
             match (m.terms, m.bit != NO_BIT) {
                 $(($n, false) => matrix_of::<$n, false>(m, from, to, rows, mask, bits),
                 ($n, true) => matrix_of::<$n, true>(m, from, to, rows, mask, bits),)*
+                (9, _) => many_terms::<9>(m, from, to, rows, mask, bits),
+                (10, _) => many_terms::<10>(m, from, to, rows, mask, bits),
                 (_, bit) => {
                     for row in 0..rows {
                         *to.add(row) = if bit { *bits.add(row) >> m.bit & 1 } else { 0 };
@@ -1051,7 +1071,7 @@ pub unsafe fn matrix(m: &Matrix, from: &[*const i32; TERMS], to: *mut i32, rows:
 ///
 /// # Safety
 /// Whole vectors in the columns, and room for `SPARE` more in `out`.
-pub unsafe fn output<const N: usize>(from: &[(*const i32, i32); CHANNELS], rows: usize, out: *mut i32, folds: &mut [u32; CHANNELS]) -> bool {
+pub unsafe fn output<const N: usize>(from: &[(*const i32, i32); MAX_CHANNELS], rows: usize, out: *mut i32, folds: &mut [u32; MAX_CHANNELS]) -> bool {
     if from[..N].iter().any(|f| f.1 < 0) {
         shifted::<N, true>(from, rows, out, folds)
     } else {
@@ -1060,7 +1080,7 @@ pub unsafe fn output<const N: usize>(from: &[(*const i32, i32); CHANNELS], rows:
 }
 
 /// `output`, where some shifts are to the right (`DOWN`) or none.
-unsafe fn shifted<const N: usize, const DOWN: bool>(from: &[(*const i32, i32); CHANNELS], rows: usize, out: *mut i32, folds: &mut [u32; CHANNELS]) -> bool {
+unsafe fn shifted<const N: usize, const DOWN: bool>(from: &[(*const i32, i32); MAX_CHANNELS], rows: usize, out: *mut i32, folds: &mut [u32; MAX_CHANNELS]) -> bool {
     // The shift up to the top of 32 bits saturates where a sample is out of range, and that is
     // kept in a register: not in the compiler's sight, but it can't move loads and stores past
     // either of these.
@@ -1105,6 +1125,23 @@ unsafe fn shifted<const N: usize, const DOWN: bool>(from: &[(*const i32, i32); C
                 let (e, f) = (vtrn1q_s32(a, b), vtrn1q_s32(c, d));
                 let (g, h) = (vtrn2q_s32(a, b), vtrn2q_s32(c, d));
                 let (v, w) = (load!(4), load!(5));
+                if N > 6 {
+                    let (x, y) = (load!(6), load!(7));
+                    let (i, j) = (vtrn1q_s32(v, w), vtrn1q_s32(x, y));
+                    let (k, l) = (vtrn2q_s32(v, w), vtrn2q_s32(x, y));
+                    macro_rules! store {
+                        ($i:literal, $how:ident, $a:expr, $b:expr, $c:expr, $d:expr) => {
+                            vst1q_s32(out.add($i * N), vreinterpretq_s32_s64($how(vreinterpretq_s64_s32($a), vreinterpretq_s64_s32($b))));
+                            vst1q_s32(out.add($i * N + 4), vreinterpretq_s32_s64($how(vreinterpretq_s64_s32($c), vreinterpretq_s64_s32($d))));
+                        };
+                    }
+                    store!(0, vtrn1q_s64, e, f, i, j);
+                    store!(1, vtrn1q_s64, g, h, k, l);
+                    store!(2, vtrn2q_s64, e, f, i, j);
+                    store!(3, vtrn2q_s64, g, h, k, l);
+                    row += 4;
+                    continue;
+                }
                 let (r, s) = (vzip1q_s32(v, w), vzip2q_s32(v, w));
                 // From the first row to the last: with five channels each overwrites what the one
                 // before had too much.
@@ -1137,7 +1174,7 @@ unsafe fn shifted<const N: usize, const DOWN: bool>(from: &[(*const i32, i32); C
 
 /// `output`, sample by sample.
 #[cold]
-unsafe fn again<const N: usize>(from: &[(*const i32, i32); CHANNELS], rows: usize, out: *mut i32, folds: &mut [u32; CHANNELS]) -> bool {
+unsafe fn again<const N: usize>(from: &[(*const i32, i32); MAX_CHANNELS], rows: usize, out: *mut i32, folds: &mut [u32; MAX_CHANNELS]) -> bool {
     let mut good = true;
     for (i, (from, shift)) in from[..N].iter().enumerate() {
         folds[i] = 0;

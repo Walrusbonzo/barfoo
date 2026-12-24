@@ -496,9 +496,11 @@ impl Decoder {
         // Where each substream ends, and whether it has a checksum.
         let mut parts = [(0, false); 4];
         let mut directory = at;
+        let word = |at: usize| unit.get(at..).and_then(|d| d.first_chunk()).map(|d| u16::from_be_bytes(*d)).ok_or(SHORT);
+        let mut parity = word(0)? ^ word(2)?;
         for part in &mut parts[..substreams] {
-            let entry = unit.get(directory..directory + 2).ok_or(SHORT)?;
-            let entry = u16::from_be_bytes([entry[0], entry[1]]);
+            let entry = word(directory)?;
+            parity ^= entry;
             *part = (2 * (entry as usize & 0xfff), entry & 0x2000 != 0);
             directory += 2;
             if entry & 0x8000 != 0 {
@@ -506,10 +508,11 @@ impl Decoder {
                 if !truehd {
                     return Err(Error::Damaged("a substream's directory entry"));
                 }
+                parity ^= word(directory)?;
                 directory += 2;
             }
         }
-        let parity = head.iter().chain(unit.get(at..directory).ok_or(SHORT)?).fold(0, |p, b| p ^ b);
+        let parity = parity ^ parity >> 8;
         if (parity ^ parity >> 4) & 15 != 15 {
             return Err(Error::Damaged("an access unit's parity"));
         }
@@ -577,7 +580,7 @@ impl Decoder {
         let mut end = End::default();
         s.next_unit(format.unit());
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-        let mut fast = self.fast.as_mut().filter(|_| format.channels() <= fast::CHANNELS);
+        let mut fast = self.fast.as_mut();
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         if let Some(fast) = &mut fast {
             fast.load(data);
@@ -616,8 +619,24 @@ impl Decoder {
             }
             #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             if let Some(fast) = &mut fast {
-                let output = output.as_deref_mut().map(|out| (out, format.channels()));
-                fast::block(s, n, fast, &mut bits, done, to - done, output, &self.slots, &mut self.dither)?;
+                if s.max + 1 - s.min <= fast::CHANNELS {
+                    fast::read(s, n, fast, &mut bits, done, to - done)?;
+                } else {
+                    // More than the loops there take at once.
+                    let (rows, bypassed) = (&mut self.rows[done..to], &mut self.bypassed[..to - done]);
+                    s.residuals(&mut bits, rows, bypassed)?;
+                    s.predict(rows, &mut self.past);
+                    fast.take(rows, bypassed, s.min..=s.max, done);
+                }
+                if s.protected {
+                    bits.skip(8);
+                }
+                if bits.overran() {
+                    return Err(Error::Damaged("a substream ends too early"));
+                }
+                if let Some(out) = output.as_deref_mut() {
+                    fast::finish(s, fast, done, to - done, out, format.channels(), &self.slots, &mut self.dither)?;
+                }
                 done = to;
                 if bits.flag() {
                     break;
@@ -918,20 +937,18 @@ impl Substream {
     }
 
     /// Have the second kind of noise for an access unit of `unit` rows in `table`, if a matrix
-    /// takes any and it isn't there yet.
+    /// takes any and it isn't there yet. It is numbers looked up by the bytes of the first kind's
+    /// row of bits.
     fn draw(&mut self, unit: usize, table: &mut Dither) {
-        if !self.second || !self.noisy || std::mem::replace(&mut self.drawn, true) {
+        if !self.noisy || std::mem::replace(&mut self.drawn, true) {
             return;
         }
-        let stir = |seed: u32| {
-            let high = seed >> 15;
-            (seed << 8 ^ high ^ high << 5) & 0x7f_ffff
-        };
         let size = unit.next_power_of_two();
-        self.seed = (0..std::mem::take(&mut self.quiet) * size).fold(self.seed, |s, _| stir(s));
-        for v in &mut table[..size] {
-            *v = DITHER[(self.seed >> 15) as usize];
-            self.seed = stir(self.seed);
+        self.quiet *= size / 2;
+        let mut noise = [0; MAX_UNIT + 16];
+        self.make_noise(size / 2, &mut noise);
+        for (two, v) in table[..size].as_chunks_mut::<2>().0.iter_mut().zip(&noise) {
+            *two = v.to_be_bytes().map(|b| DITHER[b as usize]);
         }
     }
 
@@ -943,19 +960,25 @@ impl Substream {
         } else if self.noisy {
             let mut noise = [0; MAX_UNIT + 16];
             self.make_noise(rows.len(), &mut noise);
-            for (row, v) in rows.iter_mut().zip(noise) {
-                row[self.last + 1] = (v as i32 >> 8) << self.noise_shift;
-                row[self.last + 2] = (v as i8 as i32) << self.noise_shift;
+            for (row, v) in rows.iter_mut().zip(&noise) {
+                row[self.last + 1] = (*v as i32 >> 8) << self.noise_shift;
+                row[self.last + 2] = (*v as i8 as i32) << self.noise_shift;
             }
         } else {
             self.quiet += rows.len();
         }
         for (n, m) in self.matrices[..self.matrix_count].iter().enumerate() {
             let mask = -1i32 << self.quantiser[m.dest];
-            if m.dither > 0 {
-                m.apply_dithered(rows, bypassed, mask, |row| m.noise(dither, self.matrix_count - n, done + row, unit));
-                continue;
-            }
+            let with;
+            let m = if m.dither > 0 {
+                for (row, v) in rows.iter_mut().zip(dithered(dither, self.matrix_count - n, done, unit)) {
+                    row[self.last + 1] = v;
+                }
+                with = m.with_dither(self.last + 1);
+                &with
+            } else {
+                m
+            };
             match m.terms {
                 0 => m.apply::<0>(rows, bypassed, mask),
                 1 => m.apply::<1>(rows, bypassed, mask),
@@ -1013,22 +1036,21 @@ impl Substream {
     }
 }
 
-impl Matrix {
-    /// What the second kind of noise adds to the sum in `row` of a unit of `unit` rows. `step` is 1
-    /// for the last matrix, and one more for each before it.
-    #[inline(always)]
-    fn noise(&self, table: &Dither, step: usize, row: usize, unit: usize) -> i64 {
-        let at = step * (2 * row + 1) + row;
-        (table[at & (unit.next_power_of_two() - 1) & 255] as i64) << self.dither
-    }
+/// TrueHD's second kind of noise for the rows from `done` on in a unit of `unit`. `step` is 1 for
+/// the last matrix, and one more for each before it.
+#[inline(always)]
+fn dithered(table: &Dither, step: usize, done: usize, unit: usize) -> impl Iterator<Item = i32> + '_ {
+    let mask = (unit.next_power_of_two() - 1) & 255;
+    (done..).map(move |row| table[(step * (2 * row + 1) + row) & mask] as i32)
+}
 
-    /// `apply` for any number of terms, with `noise(i)` added to the sum of row `i`.
-    fn apply_dithered(&self, rows: &mut [[i32; ROW]], bypassed: &[u16], mask: i32, noise: impl Fn(usize) -> i64) {
-        for (i, (row, bypassed)) in rows.iter_mut().zip(bypassed).enumerate() {
-            let terms = self.from.iter().zip(&self.coeffs).take(self.terms);
-            let sum = terms.fold(noise(i), |sum, (from, c)| sum + row[*from as usize % ROW] as i64 * *c as i64);
-            row[self.dest] = ((sum >> 14) as i32 & mask).wrapping_add((bypassed >> self.bit & 1) as i32);
-        }
+impl Matrix {
+    /// The matrix with its noise of the second kind as one more term, taken from column `from`.
+    fn with_dither(&self, from: usize) -> Matrix {
+        let mut m = *self;
+        (m.from[m.terms], m.coeffs[m.terms]) = (from as u8, 1 << m.dither);
+        m.terms += 1;
+        m
     }
 
     /// Work out channel `dest` of every row; `N` is the number of terms.

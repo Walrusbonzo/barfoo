@@ -300,8 +300,22 @@ a narrower set than FFmpeg can decode.
 
 - The largest set of channels is decoded, up to 7.1. The fourth substream (Atmos's objects) is passed over, and the gain for
   quiet listening isn't applied. Passthrough ([src/spdif.rs](src/spdif.rs)) has no part in this and stays FFmpeg's.
-- Up to six channels go through MLP's assembly (`fast::CHANNELS`), with TrueHD's second kind of noise added by a plain loop.
-  7.1 takes the plain Rust. It hasn't had its own round of optimisation yet.
+- Every substream of up to six channels (`fast::CHANNELS`) goes through MLP's assembly, however many the stream has: 7.1 is
+  2, 4 and 2 as a rule. A larger one is read by the plain loops and put into the columns (`Fast::take`). The output takes
+  eight channels in vectors, and matrices of 9 and 10 terms have `many_terms` (intrinsics on x86-64).
+- The second kind of noise is one more term of a matrix, from a column of its own (`fill`, `with_dither`), and is made 64 bits
+  at a time from the first kind's row of bits (`draw`).
+- Cycles a row, one thread, first port → Rust optimised (2026-12-24), on made-up streams, and multiples of real time for Zen 4:
+
+| | 5.1 48 kHz, noise | 7.1 48 kHz | 7.1 48 kHz, noise | 7.1 96 kHz |
+|---|---|---|---|---|
+| Zen 4 | 230 → 113 (890) | 256 → 116 (840) | 372 → 149 (670) | 247 → 100 (495) |
+| A76 | 273 → 154 | 277 → 153 | 430 → 231 | 271 → 130 |
+| A55 | 838 → 342 | 637 → 386 | 1087 → 571 | 578 → 309 |
+
+- Without vectors (`BARFOO_MLP=plain`) only noise got faster, by 9%: the rest of the matrices' time is the multiplications.
+  7.1 without noise is about 3% slower there.
+- Assembly still to do: matrices of 9 and 10 terms, and `fill`.
 - How many channels there are is learnt from the restart header of the last substream decoded.
 - Where streams were joined, a unit can come again with the same time: it is decoded and not heard (`End::again`).
 - After a seek in a transport stream FFmpeg gives the first sync point the time of its packet's first unit, up to 11 ms off as
@@ -310,7 +324,8 @@ a narrower set than FFmpeg can decode.
 - `random_truehd_as_ffmpeg` compares with FFmpeg. It doesn't decode a set of eight that leaves out the second substream: that
   was compared with the crate itself, outside the repository, on 600 streams.
 - `Fast::columns` must begin at a whole cache line: when it didn't, the A55 took up to 19% longer.
-- Against MLP alone before (cycles, busy machine for Zen 4): Zen 4 1 to 4% more, A55 0.5 to 3%, A76 1 to 7% (stereo most).
+- Against MLP alone before TrueHD (cycles): within 2% but for stereo without noise, which takes 2 to 5% more.
+- `zip(array)` moves the whole array first: `zip(&array)` in anything that runs for every block.
 - Not tried on a real disc, a real TrueHD file, the phone or Windows.
 
 ## MP3 and AAC encoding ([src/lossy.rs](src/lossy.rs))

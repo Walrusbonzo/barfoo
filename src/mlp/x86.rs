@@ -704,6 +704,24 @@ unsafe fn matrix_of<const N: usize>(m: &Matrix, from: &[*const i32; TERMS], to: 
     )
 }
 
+/// `matrix` with `N` terms, more than `matrix_of` takes: every one of eight channels, and noise.
+#[target_feature(enable = "avx2")]
+unsafe fn many_terms<const N: usize>(m: &Matrix, from: &[*const i32; TERMS], to: *mut i32, rows: usize, mask: i32, bits: *const i32) {
+    let (mask, one) = (_mm256_set1_epi32(mask), _mm256_set1_epi32((m.bit != NO_BIT) as i32));
+    let bit = _mm_cvtsi32_si128(m.bit as i32);
+    for at in (0..rows).step_by(8) {
+        let (mut even, mut odd) = (_mm256_setzero_si256(), _mm256_setzero_si256());
+        for n in 0..N {
+            let (x, c) = (_mm256_loadu_si256(from[n].add(at).cast()), _mm256_set1_epi32(m.coeffs[n]));
+            even = _mm256_add_epi64(even, _mm256_mul_epi32(x, c));
+            odd = _mm256_add_epi64(odd, _mm256_mul_epi32(_mm256_srli_epi64::<32>(x), c));
+        }
+        let sum = _mm256_blend_epi32::<0xaa>(_mm256_srli_epi64::<14>(even), _mm256_slli_epi64::<18>(odd));
+        let bits = _mm256_and_si256(_mm256_srl_epi32(_mm256_loadu_si256(bits.add(at).cast()), bit), one);
+        _mm256_storeu_si256(to.add(at).cast(), _mm256_add_epi32(_mm256_and_si256(sum, mask), bits));
+    }
+}
+
 /// Work out a matrix on `rows` rows: `from` are the terms' columns, `to` its own, and `bits` the
 /// bypassed bits. Up to seven rows more are written.
 ///
@@ -711,8 +729,9 @@ unsafe fn matrix_of<const N: usize>(m: &Matrix, from: &[*const i32; TERMS], to: 
 /// `usable()`, and room for whole vectors in all columns.
 #[target_feature(enable = "avx2")]
 pub unsafe fn matrix(m: &Matrix, from: &[*const i32; TERMS], to: *mut i32, rows: usize, mask: i32, bits: *const i32) {
-    let ways = [matrix_of::<0>, matrix_of::<1>, matrix_of::<2>, matrix_of::<3>, matrix_of::<4>, matrix_of::<5>, matrix_of::<6>, matrix_of::<7>, matrix_of::<8>];
-    ways[m.terms](m, from, to, rows, mask, bits)
+    type Way = unsafe fn(&Matrix, &[*const i32; TERMS], *mut i32, usize, i32, *const i32);
+    static WAYS: [Way; TERMS + 1] = [matrix_of::<0>, matrix_of::<1>, matrix_of::<2>, matrix_of::<3>, matrix_of::<4>, matrix_of::<5>, matrix_of::<6>, matrix_of::<7>, matrix_of::<8>, many_terms::<9>, many_terms::<10>];
+    WAYS[m.terms](m, from, to, rows, mask, bits)
 }
 
 /// Shift the samples of `N` columns to where they belong, by the number beside each, and put them
@@ -720,7 +739,7 @@ pub unsafe fn matrix(m: &Matrix, from: &[*const i32; TERMS], to: *mut i32, rows:
 ///
 /// # Safety
 /// `usable()`, whole vectors in the columns, and room for `SPARE` more in `out`.
-pub unsafe fn output<const N: usize>(from: &[(*const i32, i32); CHANNELS], rows: usize, out: *mut i32, folds: &mut [u32; CHANNELS]) -> bool {
+pub unsafe fn output<const N: usize>(from: &[(*const i32, i32); MAX_CHANNELS], rows: usize, out: *mut i32, folds: &mut [u32; MAX_CHANNELS]) -> bool {
     if from[..N].iter().any(|f| f.1 != 0) {
         shifted::<N, true>(from, rows, out, folds)
     } else {
@@ -730,7 +749,7 @@ pub unsafe fn output<const N: usize>(from: &[(*const i32, i32); CHANNELS], rows:
 
 /// `output`, where some channels are to be `SHIFTED` or none.
 #[target_feature(enable = "avx2")]
-unsafe fn shifted<const N: usize, const SHIFTED: bool>(from: &[(*const i32, i32); CHANNELS], rows: usize, out: *mut i32, folds: &mut [u32; CHANNELS]) -> bool {
+unsafe fn shifted<const N: usize, const SHIFTED: bool>(from: &[(*const i32, i32); MAX_CHANNELS], rows: usize, out: *mut i32, folds: &mut [u32; MAX_CHANNELS]) -> bool {
     let zero = _mm256_setzero_si256();
     let half = _mm256_set1_epi32(1 << 23);
     let (mut fold, mut range) = ([zero; N], zero);
@@ -795,6 +814,20 @@ unsafe fn shifted<const N: usize, const SHIFTED: bool>(from: &[(*const i32, i32)
                 four!(5, r1, upper);
                 four!(6, r2, upper);
                 four!(7, r3, upper);
+            } else if N > 6 {
+                let (v4, v5, v6, v7) = (load!(4), load!(5), load!(6), load!(7));
+                let (e, f) = (_mm256_unpacklo_epi32(v4, v5), _mm256_unpackhi_epi32(v4, v5));
+                let (g, h) = (_mm256_unpacklo_epi32(v6, v7), _mm256_unpackhi_epi32(v6, v7));
+                let (s0, s1) = (_mm256_unpacklo_epi64(e, g), _mm256_unpackhi_epi64(e, g));
+                let (s2, s3) = (_mm256_unpacklo_epi64(f, h), _mm256_unpackhi_epi64(f, h));
+                store!(0, _mm256_permute2x128_si256::<0x20>(r0, s0));
+                store!(N, _mm256_permute2x128_si256::<0x20>(r1, s1));
+                store!(2 * N, _mm256_permute2x128_si256::<0x20>(r2, s2));
+                store!(3 * N, _mm256_permute2x128_si256::<0x20>(r3, s3));
+                store!(4 * N, _mm256_permute2x128_si256::<0x31>(r0, s0));
+                store!(5 * N, _mm256_permute2x128_si256::<0x31>(r1, s1));
+                store!(6 * N, _mm256_permute2x128_si256::<0x31>(r2, s2));
+                store!(7 * N, _mm256_permute2x128_si256::<0x31>(r3, s3));
             } else {
                 // Two channels a row, of which only the lower half of each four is used.
                 let (v4, v5) = (load!(4), load!(5));

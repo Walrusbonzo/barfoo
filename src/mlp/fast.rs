@@ -23,11 +23,11 @@ const SLACK: usize = ((MAX_UNIT + 2) * (16 + CHANNELS * 33) / 8 + 64).next_multi
 /// ARM eight more that are loaded ahead.
 pub const COLUMN: usize = MAX_UNIT + 16;
 
-/// Channels at most: MLP's. More of TrueHD's take the plain loops.
+/// Channels of a substream that the loops for residuals and predictions take at most.
 pub const CHANNELS: usize = 6;
 
 /// Samples that `block` may write past its own.
-pub const SPARE: usize = 8 * CHANNELS;
+pub const SPARE: usize = 8 * MAX_CHANNELS;
 
 #[repr(C, align(64))]
 pub struct Fast {
@@ -65,6 +65,18 @@ impl Fast {
         }
         self.data[..data.len()].copy_from_slice(data);
     }
+
+    /// Take a block's samples and bypassed bits from where the plain loops leave them.
+    pub fn take(&mut self, rows: &[[i32; ROW]], bypassed: &[u16], channels: std::ops::RangeInclusive<usize>, done: usize) {
+        for c in channels {
+            for (to, row) in self.columns[c][done..].iter_mut().zip(rows) {
+                *to = row[c];
+            }
+        }
+        for (to, v) in self.bypassed.iter_mut().zip(bypassed) {
+            *to = *v as i32;
+        }
+    }
 }
 
 /// How many residuals can go from one refill to the next, by the most bits each may take. A
@@ -82,6 +94,14 @@ pub fn group(most: &[usize], bypass: usize) -> usize {
     GROUPS[most.len() - 1].iter().copied().find(|g| fits(*g)).unwrap_or(0)
 }
 
+/// Put `dithered` in a column. By itself, so that it doesn't weigh on the matrices' loop.
+#[inline(never)]
+fn fill(column: &mut [i32], dither: &Dither, step: usize, done: usize, unit: usize) {
+    for (to, v) in column.iter_mut().zip(dithered(dither, step, done, unit)) {
+        *to = v;
+    }
+}
+
 /// The matrices, one after the other, each on all rows from `done` on. `dither` has the second kind
 /// of noise for a unit of `unit` rows.
 ///
@@ -95,30 +115,30 @@ unsafe fn rematrix(s: &mut Substream, fast: &mut Fast, done: usize, rows: usize,
         let mut noise = [0; MAX_UNIT + 16];
         s.make_noise(rows, &mut noise);
         let [one, two] = &mut fast.columns[s.last + 1..s.last + 3] else { return };
-        for ((one, two), v) in one[done..done + rows].iter_mut().zip(&mut two[done..done + rows]).zip(noise) {
-            *one = (v as i32 >> 8) << s.noise_shift;
-            *two = (v as i8 as i32) << s.noise_shift;
+        for ((one, two), v) in one[done..done + rows].iter_mut().zip(&mut two[done..done + rows]).zip(&noise) {
+            *one = (*v as i32 >> 8) << s.noise_shift;
+            *two = (*v as i8 as i32) << s.noise_shift;
         }
     } else {
         s.quiet += rows;
     }
     for (n, m) in s.matrices[..s.matrix_count].iter().enumerate() {
-        if m.dither > 0 {
-            for row in done..done + rows {
-                let terms = m.from.iter().zip(&m.coeffs).take(m.terms);
-                let noise = m.noise(dither, s.matrix_count - n, row, unit);
-                let sum = terms.fold(noise, |sum, (from, c)| sum + fast.columns[*from as usize][row] as i64 * *c as i64);
-                fast.columns[m.dest][row] = ((sum >> 14) as i32 & -1 << s.quantiser[m.dest]) + (fast.bypassed[row - done] >> m.bit & 1);
-            }
-            continue;
-        }
+        let with;
+        let m = if m.dither > 0 {
+            fill(&mut fast.columns[s.last + 1][done..done + rows], dither, s.matrix_count - n, done, unit);
+            with = m.with_dither(s.last + 1);
+            &with
+        } else {
+            m
+        };
         let column = |c: usize| fast.columns[c][done..].as_ptr();
         let from: [*const i32; TERMS] = std::array::from_fn(|i| column(m.from[i] as usize));
         let bits = fast.bypassed.as_ptr();
         let to = &mut fast.columns[m.dest][done..];
         // What lies past the block may be samples of the next one already.
         let past: [i32; 8] = *to[rows..].first_chunk().unwrap();
-        here::matrix(m, &from, to.as_mut_ptr(), rows, -1 << s.quantiser[m.dest], bits);
+        let mask = -1 << s.quantiser[m.dest];
+        here::matrix(m, &from, to.as_mut_ptr(), rows, mask, bits);
         to[rows..rows + 8].copy_from_slice(&past);
     }
 }
@@ -130,18 +150,20 @@ unsafe fn rematrix(s: &mut Substream, fast: &mut Fast, done: usize, rows: usize,
 unsafe fn deliver(s: &mut Substream, fast: &Fast, done: usize, rows: usize, out: *mut i32, channels: usize, slots: &[usize; MAX_CHANNELS]) -> bool {
     // A channel that no substream has is silent.
     static SILENCE: [i32; COLUMN] = [0; COLUMN];
-    let mut from = [(SILENCE.as_ptr(), 0); CHANNELS];
+    let mut from = [(SILENCE.as_ptr(), 0); MAX_CHANNELS];
     for c in 0..=s.last {
         from[slots[s.places[c]]] = (fast.columns[c][done..].as_ptr(), s.output_shift[c]);
     }
-    let mut folds = [0; CHANNELS];
+    let mut folds = [0; MAX_CHANNELS];
     let good = match channels {
         1 => here::output::<1>(&from, rows, out, &mut folds),
         2 => here::output::<2>(&from, rows, out, &mut folds),
         3 => here::output::<3>(&from, rows, out, &mut folds),
         4 => here::output::<4>(&from, rows, out, &mut folds),
         5 => here::output::<5>(&from, rows, out, &mut folds),
-        _ => here::output::<6>(&from, rows, out, &mut folds),
+        6 => here::output::<6>(&from, rows, out, &mut folds),
+        7 => here::output::<7>(&from, rows, out, &mut folds),
+        _ => here::output::<8>(&from, rows, out, &mut folds),
     };
     for c in 0..=s.last {
         s.check ^= (folds[slots[s.places[c]]] & 0xff_ffff) << c;
@@ -149,21 +171,9 @@ unsafe fn deliver(s: &mut Substream, fast: &Fast, done: usize, rows: usize, out:
     good
 }
 
-/// Decode a block of `rows` rows, the ones from `done` on of its unit, and give the last
-/// substream's to `output`, which has room for the unit and `SPARE` samples more. `which`
+/// Read a block of `rows` rows, the ones from `done` on of its unit, into the columns. `which`
 /// substream it is only matters for where its past is kept.
-#[allow(clippy::too_many_arguments)]
-pub fn block(
-    s: &mut Substream,
-    which: usize,
-    fast: &mut Fast,
-    bits: &mut Bits,
-    done: usize,
-    rows: usize,
-    output: Option<(&mut [i32], usize)>,
-    slots: &[usize; MAX_CHANNELS],
-    dither: &mut Dither,
-) -> Result<()> {
+pub fn read(s: &mut Substream, which: usize, fast: &mut Fast, bits: &mut Bits, done: usize, rows: usize) -> Result<()> {
     assert!(here::usable() && rows >= 8 && done + rows <= MAX_UNIT && bits.at() / 8 <= UNIT_BYTES);
     if s.quantiser[s.min..=s.max].iter().zip(&s.channels[s.min..=s.max]).any(|(q, c)| *q > c.lsbs) {
         return Err(Error::Damaged("a residual's size"));
@@ -178,15 +188,24 @@ pub fn block(
         // and channels are within what the arrays hold.
         unsafe { here::read_and_predict(s, which, fast, bits, done, rows) };
     }
-    if s.protected {
-        bits.skip(8);
-    }
-    if bits.overran() {
-        return Err(Error::Damaged("a substream ends too early"));
-    }
-    let Some((out, channels)) = output else { return Ok(()) };
+    Ok(())
+}
+
+/// Apply the matrices to a block that was read and give it to `out`, which has room for the unit
+/// and `SPARE` samples more.
+#[allow(clippy::too_many_arguments)]
+pub fn finish(
+    s: &mut Substream,
+    fast: &mut Fast,
+    done: usize,
+    rows: usize,
+    out: &mut [i32],
+    channels: usize,
+    slots: &[usize; MAX_CHANNELS],
+    dither: &mut Dither,
+) -> Result<()> {
     let unit = (out.len() - SPARE) / channels;
-    assert!(out.len() >= (done + rows) * channels + SPARE && s.last < channels && channels <= CHANNELS);
+    assert!(out.len() >= (done + rows) * channels + SPARE && s.last < channels && channels <= MAX_CHANNELS && here::usable() && rows >= 8);
     // SAFETY: as above; `deliver` writes whole vectors, eight rows at a time, which `SPARE` is for.
     let good = unsafe {
         rematrix(s, fast, done, rows, unit, dither);

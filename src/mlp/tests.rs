@@ -89,9 +89,13 @@ pub struct Kind {
     pub substreams: usize,
     /// The set of eight takes the first and third substream, and that of six the second alone.
     pub apart: bool,
+    /// The third substream has every channel, and is the set of eight by itself.
+    pub alone: bool,
+    /// Every substream has the first kind of noise.
+    pub first: bool,
 }
 
-pub const MLP: Kind = Kind { truehd: false, six: 0, eight: 0, side: false, substreams: 0, apart: false };
+pub const MLP: Kind = Kind { truehd: false, six: 0, eight: 0, side: false, substreams: 0, apart: false, alone: false, first: false };
 
 /// How many channels an assignment has.
 fn count(assignment: u16) -> usize {
@@ -112,14 +116,22 @@ impl Kind {
             let six = if substreams == 1 { rng.from(1, 2) as u16 } else { six };
             // Up to two substreams the set of eight is that of six.
             let eight = if substreams < 3 { six } else { eight };
-            return Kind { truehd: true, six, eight, side, substreams, apart: false };
+            return Kind { truehd: true, six, eight, side, substreams, apart: false, alone: false, first: false };
         }
+    }
+
+    /// Forms that FFmpeg doesn't decode, for a third of the streams each.
+    fn odd(mut self, rng: &mut Rng) -> Kind {
+        self.first = rng.one_in(3);
+        self.alone = self.substreams > 2 && rng.one_in(3);
+        self
     }
 
     /// Each substream's channels.
     fn ranges(&self) -> Vec<(usize, usize)> {
         let (six, eight) = (count(self.six), count(self.eight));
         let mut ranges = match (self.apart, self.substreams) {
+            _ if self.alone => vec![(0, 1), (0, six - 1), (0, eight - 1)],
             (true, _) => vec![(0, 1), (0, six - 1), (2, eight - 1)],
             (_, 1) => vec![(0, six - 1)],
             _ => vec![(0, 1), (2, six - 1), (six, eight - 1)],
@@ -140,6 +152,7 @@ impl Kind {
         d[15] = 0xff;
         d[16] = (self.substreams as u8) << 4;
         d[17] = match (self.apart, self.substreams) {
+            _ if self.alone => 0x48,
             (true, _) => 0x58,
             (_, 1) => 0x14,
             (_, 2) => 0x3c,
@@ -170,7 +183,7 @@ pub fn random_stream(rng: &mut Rng, plan: Plan) -> Vec<Vec<u8>> {
     let mut states: Vec<State> = ranges
         .iter()
         .enumerate()
-        .map(|(n, r)| State { second: plan.kind.truehd && n > 0, time: 0, min: r.0, max: r.1, guards: 255, block: 8, matrices: vec![], quantiser: [0; MAX_CHANNELS], kinds: [(0, 24); MAX_CHANNELS], protected: false, loud: plan.loud })
+        .map(|(n, r)| State { second: plan.kind.truehd && n > 0 && !plan.kind.first, time: 0, min: r.0, max: r.1, guards: 255, block: 8, matrices: vec![], quantiser: [0; MAX_CHANNELS], kinds: [(0, 24); MAX_CHANNELS], protected: false, loud: plan.loud })
         .collect();
     let mut until_sync = 0;
     let mut units = Vec::new();
@@ -555,7 +568,7 @@ fn assembly_as_the_plain_loops() {
         let assignment = (round % 21) as u8;
         let rate_code = [0, 8, 1, 9, 2, 10][rng.from(0, 5) as usize];
         // Every other pair of rounds is TrueHD.
-        let kind = if round / 2 % 2 == 1 { Kind::random(&mut rng) } else { MLP };
+        let kind = if round / 2 % 2 == 1 { Kind::random(&mut rng).odd(&mut rng) } else { MLP };
         let mut units = random_stream(&mut rng, Plan { rate_code, assignment, units: 12, spare: 0, loud: round % 3 == 0, kind });
         if round % 2 == 1 {
             // Without a checksum's say the damage gets as far as the samples.
