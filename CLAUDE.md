@@ -105,7 +105,11 @@ a narrower set than FFmpeg can decode.
 - The Rice writer on x86-64 is assembly (`write_rice_groups`). Each append to the stream waits for the one
   before, so it appends four symbols at a time while they fit in 56 bits (up to parameter 11), else two.
   On made-up music (2026-12-23, Zen 4), levels 0 / 5 / 8 take 8 / 7 / 3% less time at 16-bit and 1 / 2 / 1% at
-  24-bit than with the intrinsics before it. ARM's still appends two at a time.
+  24-bit than with the intrinsics before it.
+- ARM's Rice writer is assembly too (`rice_writer!`): fours up to parameter 10, else pairs, and a group is appended
+  while the next is prepared, the two lists of instructions woven by turns (`woven!`). Cycles at levels 0 / 5 / 8,
+  2026-12-24: A55 8 / 4 / 0% fewer at 16-bit and 4 / 2 / 0% at 24-bit, A76 6 / 3 / 1% and 1 / 1 / 0%. Numbers in
+  16-bit halves were no faster. Not run on the phone's cores.
 - Time the encoder with `Encoder::new_seekable`: `Encoder::new` is for streams and makes no MD5.
 - The Rice reader and the LPC restore loops are at the processor's limit: a hand-scheduled
   assembly copy of the LPC loop is no faster than the compiled one, 32 registers gain 2%, and an

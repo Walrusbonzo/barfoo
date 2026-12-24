@@ -14,6 +14,7 @@
 //! those for NEON well enough; here is what it does not find, or what needs another layout.
 
 use std::arch::aarch64::*;
+use std::arch::asm;
 
 use super::super::fixed;
 use super::super::lpc::{self, FormState, SignalForms, MAX_LPC_ORDER};
@@ -621,75 +622,315 @@ fn rice_parameters(sums: &[u64], samples: u32, first: u32, limit: u32, parameter
     }
 }
 
-/// The longest symbol [`write_rice`] writes: two of them and seven waiting bits fit in a
-/// 64-bit word.
-const RICE_MAX_SYMBOL_BITS: u32 = 28;
-/// The most bytes a group of eight symbols can advance the output: four pairs of at most 56
-/// bits, each going out with up to 7 bits that were waiting.
+/// The most bits appended to the stream in one go: with the up to 7 that were waiting they fit in
+/// a 64-bit word.
+const RICE_APPEND_MAX_BITS: u32 = 56;
+/// The most bytes a group of eight symbols can advance the output: four pairs, each going out with
+/// up to 7 bits that were waiting.
 const RICE_GROUP_MAX_BYTES: usize = 4 * 7;
+/// Up to this parameter four symbols nearly always fit in one append.
+const RICE_FOURS_MAX_PARAMETER: u32 = 10;
 
-/// A [`RiceKernel`](super::super::bitwriter::RiceKernel): writes the symbols eight at a time,
-/// as long as none of the eight is longer than [`RICE_MAX_SYMBOL_BITS`], and leaves the rest
-/// to the caller. It works as the one in `x86.rs` does.
+/// A [`RiceKernel`](super::super::bitwriter::RiceKernel): writes the symbols eight at a time, as
+/// long as no pair of them is longer than [`RICE_APPEND_MAX_BITS`], and leaves the rest to the
+/// caller.
+///
+/// It works as the one in `x86.rs` does: a symbol is a number, a one followed by the value's low
+/// bits, and a length. These are joined two and two, and those again if the result is short enough,
+/// as each append waits for the one before it.
 fn write_rice(vals: &[i32], parameter: u32, out: &mut [u8], accum: &mut u64, bits: &mut u32) -> (usize, usize) {
-    if parameter >= RICE_MAX_SYMBOL_BITS {
+    // With parameter 0 the smallest number's length is 2^32, which 32 bits don't hold.
+    if parameter + 1 >= RICE_APPEND_MAX_BITS / 2 || parameter == 0 && vals.contains(&i32::MIN) {
         return (0, 0);
     }
-    debug_assert!(*bits < 8);
+    assert!(*bits < 8);
     // Each group needs room for its bytes and for the word that is stored whole.
     let groups = (vals.len() / 8).min(out.len().saturating_sub(8) / RICE_GROUP_MAX_BYTES);
-    let (mut acc, mut waiting, mut pos) = (*accum, *bits, 0usize);
-    let mut symbols = 0;
-    // SAFETY: NEON is always there. The stores: a pair is at most 56 bits, as each symbol is
-    // checked against RICE_MAX_SYMBOL_BITS, and at most 7 were waiting, so each of a group's
-    // four pairs moves `pos` on by at most 7. `groups` was chosen so that eight bytes from
-    // there on are always inside `out`.
-    unsafe {
-        let right = vdupq_n_s32(-(parameter as i32));
-        let stop_bit = vdupq_n_u32(1 << parameter);
-        let low_mask = vdupq_n_u32((1 << parameter) - 1);
-        let low_and_stop_bits = vdupq_n_u32(parameter + 1);
-        for group in vals.as_chunks::<8>().0.iter().take(groups) {
-            // fold signed to unsigned; actual formula is: negative(v)? -2v-1 : 2v
-            let fold = |v: int32x4_t| vreinterpretq_u32_s32(veorq_s32(vaddq_s32(v, v), vshrq_n_s32::<31>(v)));
-            let folded = [fold(vld1q_s32(group.as_ptr())), fold(vld1q_s32(group.as_ptr().add(4)))];
-            let length = folded.map(|f| vaddq_u32(vshlq_u32(f, right), low_and_stop_bits));
-            if vmaxvq_u32(vmaxq_u32(length[0], length[1])) > RICE_MAX_SYMBOL_BITS {
+    let start = out.as_mut_ptr();
+    let mut at = Rice { out: start, acc: *accum, waiting: u64::from(*bits) };
+    let mut done = 0;
+    while done < groups {
+        let rest = &vals[8 * done..8 * groups];
+        // SAFETY: `rest` is whole groups, and `groups` was chosen so that there is room for
+        // RICE_GROUP_MAX_BYTES of each and the 8 bytes of the last store. The parameter is less
+        // than 27.
+        unsafe {
+            if parameter <= RICE_FOURS_MAX_PARAMETER {
+                done += rice_fours(rest, parameter, &mut at);
+                // The one that stopped it may do as pairs.
+                if done == groups || rice_pairs(&vals[8 * done..8 * done + 8], parameter, &mut at) == 0 {
+                    break;
+                }
+                done += 1;
+            } else {
+                done += rice_pairs(rest, parameter, &mut at);
                 break;
             }
-            let mut pairs = [0u64; 4];
-            let mut lengths = [0u64; 4];
-            for half in 0..2 {
-                let code = vreinterpretq_u64_u32(vbslq_u32(low_mask, folded[half], stop_bit));
-                // Two symbols to a 64-bit lane: the first (the low half) moved up by the length
-                // of the second, the second below it.
-                let second_length = vreinterpretq_s64_u64(vshrq_n_u64::<32>(vreinterpretq_u64_u32(length[half])));
-                let first = vandq_u64(code, vdupq_n_u64(0xffff_ffff));
-                let pair = vsraq_n_u64::<32>(vshlq_u64(first, second_length), code);
-                vst1q_u64(pairs.as_mut_ptr().add(2 * half), pair);
-                vst1q_u64(lengths.as_mut_ptr().add(2 * half), vpaddlq_u32(length[half]));
-            }
-            for (&pair, &length) in pairs.iter().zip(&lengths) {
-                // at most 7 bits waiting and 56 new ones
-                acc = (acc << length) | pair;
-                waiting += length as u32;
-                // the waiting bits at the top of a word, as the bytes of the stream
-                let word = (acc << (64 - waiting)).to_be_bytes();
-                debug_assert!(length <= 2 * u64::from(RICE_MAX_SYMBOL_BITS) && pos + 8 <= out.len());
-                out.as_mut_ptr().add(pos).cast::<[u8; 8]>().write_unaligned(word);
-                pos += (waiting / 8) as usize;
-                waiting &= 7;
-            }
-            symbols += 8;
         }
     }
-    *accum = acc;
-    *bits = waiting;
-    (symbols, pos)
+    *accum = at.acc;
+    *bits = at.waiting as u32;
+    (8 * done, at.out as usize - start as usize)
+}
+
+/// Where the Rice writer is: `waiting` bits of `acc`, fewer than 8, go before what comes next.
+struct Rice {
+    out: *mut u8,
+    acc: u64,
+    waiting: u64,
+}
+
+/// The lines of a list of instructions.
+macro_rules! straight {
+    ([$($line:literal)*]) => { concat!($($line, "\n"),*) };
+}
+/// The lines of two lists by turns, and then what is left of the longer one.
+macro_rules! woven {
+    ([$a:literal $($more_a:literal)*] [$b:literal $($more_b:literal)*]) => {
+        concat!($a, "\n", $b, "\n", woven!([$($more_a)*] [$($more_b)*]))
+    };
+    ([$($a:literal)*] []) => { straight!([$($a)*]) };
+    ([] [$($b:literal)*]) => { straight!([$($b)*]) };
+}
+
+/// A function that writes the groups of eight in `vals` and says how many it wrote: it stops at one
+/// with a longer append than there may be.
+///
+/// `prepare` makes the numbers and lengths of a group, `check` leaves (`b.hi 5f`) if one is too long
+/// and moves them to general registers, and `append` writes them. A group is appended while the next
+/// is prepared, with the instructions by turns: cores that run them in the order given can then
+/// do two at a time, and don't wait for results. (A Cortex-A55 takes a fifth less time so than with
+/// the one after the other, and an A76 gains as well.)
+///
+/// # Safety
+///
+/// `vals` must be whole groups, `at.out` have room for RICE_GROUP_MAX_BYTES of each and 8 bytes
+/// more, and the parameter be below 31. NEON is always there.
+macro_rules! rice_writer {
+    ($name:ident, prepare: $prepare:tt, check: $check:tt, append: $append:tt, more: [$($more:ident)*]) => {
+        unsafe fn $name(vals: &[i32], parameter: u32, at: &mut Rice) -> usize {
+            let groups = vals.len() / 8;
+            if groups == 0 {
+                return 0;
+            }
+            let mut left = groups;
+            // SAFETY: reads eight values for each group, and writes what the caller has made room
+            // for: an append is at most RICE_APPEND_MAX_BITS, which is checked, and at most 7 bits
+            // were waiting, so it moves `out` on by at most 7 bytes.
+            unsafe {
+                asm!(
+                    straight!($prepare),
+                    straight!($check),
+                    ".p2align 4",
+                    "2:",
+                    "subs {left}, {left}, #1",
+                    "b.eq 4f",
+                    woven!($prepare $append),
+                    straight!($check),
+                    "b 2b",
+                    "4:",
+                    straight!($append),
+                    "5:",
+                    x0 = out(vreg) _,
+                    x1 = out(vreg) _,
+                    l0 = out(vreg) _,
+                    l1 = out(vreg) _,
+                    t0 = out(vreg) _,
+                    t1 = out(vreg) _,
+                    u0 = out(vreg) _,
+                    u1 = out(vreg) _,
+                    right = in(vreg) vdupq_n_s32(-(parameter as i32)),
+                    not_low = in(vreg) vdupq_n_u32(!((1 << parameter) - 1)),
+                    stop_bit = in(vreg) vdupq_n_u32(1 << parameter),
+                    low_and_stop_bits = in(vreg) vdupq_n_u32(parameter + 1),
+                    first = in(vreg) vdupq_n_u64(0xffff_ffff),
+                    most = const RICE_APPEND_MAX_BITS,
+                    vals = inout(reg) vals.as_ptr() => _,
+                    out = inout(reg) at.out,
+                    acc = inout(reg) at.acc,
+                    w = inout(reg) at.waiting,
+                    left = inout(reg) left,
+                    la = out(reg) _,
+                    lb = out(reg) _,
+                    na = out(reg) _,
+                    nb = out(reg) _,
+                    c = out(reg) _,
+                    d = out(reg) _,
+                    $($more = out(reg) _,)*
+                    options(nostack),
+                );
+            }
+            groups - left
+        }
+    };
+}
+
+rice_writer! {
+    rice_fours,
+    prepare: [
+        "ldp {x0:q}, {x1:q}, [{vals}], #32"
+        // fold signed to unsigned; actual formula is: negative(v)? -2v-1 : 2v
+        "sshr {t0:v}.4s, {x0:v}.4s, #31"
+        "sshr {t1:v}.4s, {x1:v}.4s, #31"
+        "add {x0:v}.4s, {x0:v}.4s, {x0:v}.4s"
+        "add {x1:v}.4s, {x1:v}.4s, {x1:v}.4s"
+        "eor {x0:v}.16b, {x0:v}.16b, {t0:v}.16b"
+        "eor {x1:v}.16b, {x1:v}.16b, {t1:v}.16b"
+        // {l0}, {l1}: the lengths, {x0}, {x1}: the numbers
+        "ushl {l0:v}.4s, {x0:v}.4s, {right:v}.4s"
+        "ushl {l1:v}.4s, {x1:v}.4s, {right:v}.4s"
+        "bit {x0:v}.16b, {stop_bit:v}.16b, {not_low:v}.16b"
+        "bit {x1:v}.16b, {stop_bit:v}.16b, {not_low:v}.16b"
+        "add {l0:v}.4s, {l0:v}.4s, {low_and_stop_bits:v}.4s"
+        "add {l1:v}.4s, {l1:v}.4s, {low_and_stop_bits:v}.4s"
+        // Two symbols to a 64-bit lane: the first (the low half) moved up by the length of the
+        // second, the second below it.
+        "ushr {t0:v}.2d, {l0:v}.2d, #32"
+        "ushr {t1:v}.2d, {l1:v}.2d, #32"
+        "and {u0:v}.16b, {x0:v}.16b, {first:v}.16b"
+        "and {u1:v}.16b, {x1:v}.16b, {first:v}.16b"
+        "uaddlp {l0:v}.2d, {l0:v}.4s"
+        "uaddlp {l1:v}.2d, {l1:v}.4s"
+        "ushl {u0:v}.2d, {u0:v}.2d, {t0:v}.2d"
+        "ushl {u1:v}.2d, {u1:v}.2d, {t1:v}.2d"
+        "usra {u0:v}.2d, {x0:v}.2d, #32"
+        "usra {u1:v}.2d, {x1:v}.2d, #32"
+        // Likewise the two pairs of a register. If a length is right then so are those it was made of,
+        // and the numbers.
+        "addp {t0:v}.2d, {l0:v}.2d, {l1:v}.2d"
+        "trn2 {x0:v}.2d, {l0:v}.2d, {l1:v}.2d"
+        "trn1 {t1:v}.2d, {u0:v}.2d, {u1:v}.2d"
+        "trn2 {x1:v}.2d, {u0:v}.2d, {u1:v}.2d"
+        "ushl {t1:v}.2d, {t1:v}.2d, {x0:v}.2d"
+        "fmov {la}, {t0:d}"
+        "mov {lb}, {t0:v}.d[1]"
+        "orr {t1:v}.16b, {t1:v}.16b, {x1:v}.16b"
+    ],
+    check: [
+        "cmp {la}, #{most}"
+        "b.hi 5f"
+        "cmp {lb}, #{most}"
+        "b.hi 5f"
+        "fmov {na}, {t1:d}"
+        "mov {nb}, {t1:v}.d[1]"
+    ],
+    // `acc` keeps old bits above the `w` that wait: the shift that puts those at the top of a word
+    // takes the others out.
+    append: [
+        "lsl {acc}, {acc}, {la}"
+        "add {w:w}, {w:w}, {la:w}"
+        "orr {acc}, {acc}, {na}"
+        "neg {c:w}, {w:w}"
+        "lsl {c}, {acc}, {c}"
+        "rev {c}, {c}"
+        "str {c}, [{out}]"
+        "add {out}, {out}, {w}, lsr #3"
+        "and {w:w}, {w:w}, #7"
+        "lsl {acc}, {acc}, {lb}"
+        "add {w:w}, {w:w}, {lb:w}"
+        "orr {acc}, {acc}, {nb}"
+        "neg {d:w}, {w:w}"
+        "lsl {d}, {acc}, {d}"
+        "rev {d}, {d}"
+        "str {d}, [{out}]"
+        "add {out}, {out}, {w}, lsr #3"
+        "and {w:w}, {w:w}, #7"
+    ],
+    more: []
+}
+
+rice_writer! {
+    rice_pairs,
+    prepare: [
+        "ldp {x0:q}, {x1:q}, [{vals}], #32"
+        // fold signed to unsigned; actual formula is: negative(v)? -2v-1 : 2v
+        "cmlt {t0:v}.4s, {x0:v}.4s, #0"
+        "cmlt {t1:v}.4s, {x1:v}.4s, #0"
+        "add {x0:v}.4s, {x0:v}.4s, {x0:v}.4s"
+        "add {x1:v}.4s, {x1:v}.4s, {x1:v}.4s"
+        "eor {x0:v}.16b, {x0:v}.16b, {t0:v}.16b"
+        "eor {x1:v}.16b, {x1:v}.16b, {t1:v}.16b"
+        // {l0}, {l1}: the lengths, {x0}, {x1}: the numbers
+        "ushl {l0:v}.4s, {x0:v}.4s, {right:v}.4s"
+        "ushl {l1:v}.4s, {x1:v}.4s, {right:v}.4s"
+        "bit {x0:v}.16b, {stop_bit:v}.16b, {not_low:v}.16b"
+        "bit {x1:v}.16b, {stop_bit:v}.16b, {not_low:v}.16b"
+        "add {l0:v}.4s, {l0:v}.4s, {low_and_stop_bits:v}.4s"
+        "add {l1:v}.4s, {l1:v}.4s, {low_and_stop_bits:v}.4s"
+        // Two symbols to a 64-bit lane: the first (the low half) moved up by the length of the
+        // second, the second below it.
+        "rev64 {t0:v}.4s, {l0:v}.4s"
+        "rev64 {t1:v}.4s, {l1:v}.4s"
+        "and {u0:v}.16b, {x0:v}.16b, {first:v}.16b"
+        "and {u1:v}.16b, {x1:v}.16b, {first:v}.16b"
+        "uaddlp {l0:v}.2d, {l0:v}.4s"
+        "uaddlp {l1:v}.2d, {l1:v}.4s"
+        "ushl {u0:v}.2d, {u0:v}.2d, {t0:v}.2d"
+        "ushl {u1:v}.2d, {u1:v}.2d, {t1:v}.2d"
+        "usra {u0:v}.2d, {x0:v}.2d, #32"
+        "usra {u1:v}.2d, {x1:v}.2d, #32"
+        // (two lengths may add up to more than 32 bits)
+        "uqxtn {t0:v}.2s, {l0:v}.2d"
+        "uqxtn2 {t0:v}.4s, {l1:v}.2d"
+        "umaxv {t0:s}, {t0:v}.4s"
+    ],
+    check: [
+        "fmov {la:w}, {t0:s}"
+        "fmov {na}, {u0:d}"
+        "cmp {la:w}, #{most}"
+        "b.hi 5f"
+        "fmov {la}, {l0:d}"
+        "mov {lb}, {l0:v}.d[1]"
+        "mov {nb}, {u0:v}.d[1]"
+        "fmov {lc}, {l1:d}"
+        "fmov {nc}, {u1:d}"
+        "mov {ld}, {l1:v}.d[1]"
+        "mov {nd}, {u1:v}.d[1]"
+    ],
+    append: [
+        "lsl {acc}, {acc}, {la}"
+        "add {w:w}, {w:w}, {la:w}"
+        "orr {acc}, {acc}, {na}"
+        "neg {c:w}, {w:w}"
+        "lsl {c}, {acc}, {c}"
+        "rev {c}, {c}"
+        "str {c}, [{out}]"
+        "add {out}, {out}, {w}, lsr #3"
+        "and {w:w}, {w:w}, #7"
+        "lsl {acc}, {acc}, {lb}"
+        "add {w:w}, {w:w}, {lb:w}"
+        "orr {acc}, {acc}, {nb}"
+        "neg {d:w}, {w:w}"
+        "lsl {d}, {acc}, {d}"
+        "rev {d}, {d}"
+        "str {d}, [{out}]"
+        "add {out}, {out}, {w}, lsr #3"
+        "and {w:w}, {w:w}, #7"
+        "lsl {acc}, {acc}, {lc}"
+        "add {w:w}, {w:w}, {lc:w}"
+        "orr {acc}, {acc}, {nc}"
+        "neg {c:w}, {w:w}"
+        "lsl {c}, {acc}, {c}"
+        "rev {c}, {c}"
+        "str {c}, [{out}]"
+        "add {out}, {out}, {w}, lsr #3"
+        "and {w:w}, {w:w}, #7"
+        "lsl {acc}, {acc}, {ld}"
+        "add {w:w}, {w:w}, {ld:w}"
+        "orr {acc}, {acc}, {nd}"
+        "neg {d:w}, {w:w}"
+        "lsl {d}, {acc}, {d}"
+        "rev {d}, {d}"
+        "str {d}, [{out}]"
+        "add {out}, {out}, {w}, lsr #3"
+        "and {w:w}, {w:w}, #7"
+    ],
+    more: [lc ld nc nd]
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::super::bitwriter::BitWriter;
     use super::*;
 
     struct Rng(u64);
@@ -912,6 +1153,39 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn rice_kernel_at_its_limits() {
+        // two symbols and four of just the most bits there may be, and of a few more or less
+        for parameter in [0u32, 1, 5, 10, 11, 20, 25] {
+            for total in 50..=62 {
+                for (count, at) in [(2usize, 0usize), (2, 2), (2, 4), (2, 6), (4, 0), (4, 4)] {
+                    let Some(high) = u32::checked_sub(total, count as u32 * (parameter + 1)) else { continue };
+                    for group in 0..3 {
+                        let mut vals = [0i32; 24];
+                        vals[8 * group + at + count - 1] = ((high as i64) << parameter >> 1) as i32;
+                        let (mut plain, mut fast) = (BitWriter::new(), BitWriter::new());
+                        fast.set_rice_kernel(Some(write_rice));
+                        for writer in [&mut plain, &mut fast] {
+                            assert!(writer.write_raw_uint32(5, 7));
+                            writer.write_rice_signed_block(&vals, parameter);
+                            writer.zero_pad_to_byte_boundary();
+                        }
+                        assert!(plain.bytes() == fast.bytes(), "parameter {parameter}, {count} of {total} bits at {at}");
+                    }
+                }
+            }
+        }
+        // lengths, and sums of two, that 32 bits don't hold
+        for vals in [[i32::MIN; 8], [i32::MIN + 1; 8], [i32::MAX; 8]] {
+            for parameter in [0, 1] {
+                assert_eq!(write_rice(&vals, parameter, &mut [0u8; 64], &mut 0, &mut 0), (0, 0));
+            }
+        }
+        // no room, no symbols
+        assert_eq!(write_rice(&[1; 64], 3, &mut [0u8; 35], &mut 0, &mut 0), (0, 0));
+        assert_eq!(write_rice(&[1; 64], 3, &mut [0u8; 36], &mut 0, &mut 0).0, 8);
     }
 
     #[test]
