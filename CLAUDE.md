@@ -18,9 +18,9 @@ FFmpeg shared libraries (`libavcodec`, `libavformat`, `libavutil`, `libswresampl
 
 ## What FFmpeg decodes vs what barfoo does itself
 
-FFmpeg does all ordinary codec decoding and demuxing except FLAC, and WavPack with lossless integer PCM or DSD: ALAC, APE, TTA, TAK, WMA
+FFmpeg does all ordinary codec decoding and demuxing except FLAC, MLP, and WavPack with lossless integer PCM or DSD: ALAC, APE, TTA, TAK, WMA
 Lossless, PCM; MP3, AAC, Vorbis, Opus, Musepack, WMA; AC-3, E-AC-3, DTS/DTS-HD (`dca`),
-TrueHD, MLP, DSD, DST; containers such as Matroska, MP4, Ogg, DSF/DFF. Its spdif muxer builds
+TrueHD, DSD, DST; containers such as Matroska, MP4, Ogg, DSF/DFF. Its spdif muxer builds
 the IEC 61937 bursts for HDMI passthrough ([src/spdif.rs](src/spdif.rs)).
 
 barfoo's own code covers what FFmpeg doesn't:
@@ -31,7 +31,8 @@ barfoo's own code covers what FFmpeg doesn't:
 | FLAC | Decoder, encoder and tag editor ([src/flac](src/flac/mod.rs), [src/flacsrc.rs](src/flacsrc.rs)) | Takes Ogg, Matroska and MP4 apart |
 | SACD ISO | TOC, areas, disc text, DSD/DST frame extraction ([src/sacd.rs](src/sacd.rs)) | DSD to PCM |
 | DST | Own decoder ported from libdstdec, the default ([src/dst.rs](src/dst.rs)) | Its `dst` decoder exists but isn't used by default |
-| DVD-Audio ISO | ISO 9660, ATS title tables, AOB demux ([src/dvda.rs](src/dvda.rs)) | MLP / PCM decoding |
+| DVD-Audio ISO | ISO 9660, ATS title tables, AOB demux ([src/dvda.rs](src/dvda.rs)) | PCM decoding |
+| MLP | Decoder ([src/mlp](src/mlp/mod.rs), [src/mlpsrc.rs](src/mlpsrc.rs)) | Cuts `.mlp` files into access units |
 | Blu-ray | Playlists, chapters, streams via libbluray ([src/bluray.rs](src/bluray.rs)) | Demux through `bluray:` and decode |
 | Native DSD over DLNA | DSF packaging on the fly, 5.0 padded to 5.1 ([src/dsdpad.rs](src/dsdpad.rs)) | None |
 | Cue sheets | Parser ([src/cue.rs](src/cue.rs)) | Decodes the underlying file |
@@ -220,6 +221,42 @@ a narrower set than FFmpeg can decode.
 
 - The official programs on the Zen 4, without MD5: decoding 117 / 30, encoding 215 / 31 (fast / high).
 - Not tried on a real SACD, a real renderer, a Zen 2 or Windows.
+
+## MLP ([src/mlp](src/mlp/mod.rs))
+
+- A port of the Rust crate `truehd` 0.9.0 (Apache 2.0: keep the file headers, and `COPYING.truehd` in the
+  packages), MLP alone. TrueHD still goes to FFmpeg. FFmpeg's own MLP decoder is LGPL: it is a check to run,
+  never a source to copy.
+- [src/mlpsrc.rs](src/mlpsrc.rs) joins it to DVD-Audio tracks and `.mlp` files. The full set of channels is
+  always decoded, in the order of FFmpeg's channel ids.
+- Seeks go to the sample. A unit that can't be decoded is silence for its length, up to the next restart point,
+  and is counted for the log; so is a restart header whose check says the samples before it were wrong.
+- Matrices, output shifts and the matrices' quantisers count from the block that sets them, as in the crate.
+  FFmpeg applies a unit's last ones to the whole unit. A restart begins with empty filters, where FFmpeg keeps
+  the past. No sound stream should tell them apart, so the test's streams avoid both.
+- `random_streams_as_ffmpeg` compares with FFmpeg on made-up streams that use every feature (two substreams,
+  both filters, matrices with noise and bypassed bits, shifts, all 21 channel assignments, all rates);
+  `ffmpegs_files_come_back` uses FFmpeg's encoder. Not tried on a real disc (2026-12-24).
+- Rust optimised (2026-12-24), no assembly or intrinsics yet. Two channels are predicted in one loop
+  (`filter`, a version for each pair of filter orders), so one fills the other's wait for its last sample: 4 to 5%
+  on Zen 4, 7 to 12% on ARM. Residuals come out of a register (`Run`), whose refill hardly lengthens the chain from
+  one code's length to the next; that chain is what limits it. The checksum takes sixteen bytes a step, matrices skip
+  zeros, and noise is only made when a matrix uses it (`quiet` counts what was left out).
+- Decoder alone, one thread, multiples of real time, first port → optimised. FFmpeg's encoder: 16-bit stereo 44.1 kHz,
+  24-bit 5.1 96 kHz. Made up like a disc, with matrices, noise and full filters: stereo 48 kHz, 5.1 96 kHz in
+  two substreams:
+
+| | encoded stereo | encoded 5.1 | disc-like stereo | disc-like 5.1 |
+|---|---|---|---|---|
+| Zen 4 | 962 → 1689 | 196 → 315 | 809 → 1296 | 125 → 207 |
+| A76 | 480 → 863 | 77 → 125 | 409 → 692 | 60 → 93 |
+| A55 | 158 → 243 | 31 → 45 | 132 → 192 | 20 → 31 |
+
+- Tried without gain: a version of the residual loop for each number of channels (slower on the A55), matrices as
+  sums over whole rows on ARM, keeping the compiler from moving the newest product in the filter's sum.
+- `Mlp::read` gives 1024 samples or a little more at a time: a unit alone is as few as 40.
+- For the assembly: residuals take about a third of the time, prediction a third or less, full matrices a quarter in
+  5.1. Not tried: the residuals of two substreams, which don't depend on each other, by turns.
 
 ## MP3 and AAC encoding ([src/lossy.rs](src/lossy.rs))
 

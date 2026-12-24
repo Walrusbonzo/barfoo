@@ -593,6 +593,25 @@ impl Reader {
         Ok(())
     }
 
+    /// Go near `secs` of a track that is `length` seconds long and starts at `first_pts`. Says
+    /// where it landed. MLP's rate varies: go by the share of the sectors, read the packet's
+    /// time, and correct until close.
+    pub fn seek(&mut self, secs: f64, first_pts: u32, length: f64) -> Result<f64> {
+        let length = length.max(0.001);
+        let (mut fraction, mut at) = (secs / length, secs);
+        for _ in 0..5 {
+            self.jump(fraction)?;
+            self.prime()?;
+            let Some(pts) = self.start_pts else { break };
+            at = ((pts as f64 - first_pts as f64) / 90000.0).clamp(0.0, length);
+            if (secs - at).abs() < 0.3 || fraction <= 0.0 {
+                break;
+            }
+            fraction = (fraction + (secs - at) / length).clamp(0.0, 1.0);
+        }
+        Ok(at)
+    }
+
     /// Read ahead until the first packet is queued, so `start_pts` is known.
     pub fn prime(&mut self) -> Result<()> {
         while self.out.is_empty() && !self.done {
@@ -807,5 +826,72 @@ mod tests {
         s[i + 9] = 0xa0;
         let p = parse_pack(&s).expect("the packet");
         assert_eq!((p.pts, p.header.len(), p.data.len()), (None, 0, 0));
+    }
+
+    /// A pack holding a piece of an MLP stream, in which a unit begins at `first`.
+    fn mlp_pack(pts: u64, data: &[u8], first: usize) -> Vec<u8> {
+        let mut s = lpcm_pack(pts);
+        // The PES packet and its header take 28 bytes, the MLP header 4 with its length and 5 more.
+        s[28] = 0xa1;
+        s[31] = 5;
+        s[32..34].copy_from_slice(&((first + 4) as u16).to_be_bytes());
+        s[34..37].fill(0);
+        s[37..37 + data.len()].copy_from_slice(data);
+        s[18..20].copy_from_slice(&((37 + data.len() - 20) as u16).to_be_bytes());
+        s
+    }
+
+    /// Two tracks of one MLP stream, the second starting between sync points: played one after
+    /// the other they give every sample once, and seeks in both land on the sample.
+    #[test]
+    fn mlp_tracks_meet_and_seek_exactly() {
+        use crate::mlp;
+        let mut rng = mlp::tests::Rng(0x3141_5926_5358_9793);
+        let units = mlp::tests::random_stream(&mut rng, mlp::tests::Plan { rate_code: 0, assignment: 20, units: 4800, spare: 0 });
+        let mut samples = Vec::new();
+        let mut decoder = mlp::Decoder::new();
+        for u in &units {
+            decoder.decode(u, &mut samples).unwrap();
+        }
+        let mut starts = Vec::new();
+        let mut stream = Vec::new();
+        for u in &units {
+            starts.push(stream.len());
+            stream.extend_from_slice(u);
+        }
+        // Which unit is the first to begin in each pack.
+        const PIECE: usize = SECTOR - 37;
+        let firsts: Vec<usize> = (0..stream.len().div_ceil(PIECE)).map(|n| starts.partition_point(|s| *s < n * PIECE)).collect();
+        assert!(firsts.iter().zip(stream.chunks(PIECE)).enumerate().all(|(n, (f, c))| starts[*f] < n * PIECE + c.len()));
+        let aob: Vec<u8> =
+            stream.chunks(PIECE).enumerate().flat_map(|(n, c)| mlp_pack(75 * firsts[n] as u64, c, starts[firsts[n]] - n * PIECE)).collect();
+        let packs = firsts.len() as u32;
+        let split = (packs / 3..packs).find(|n| units[firsts[*n as usize]].get(4..8) != Some(&MLP_SYNC[..])).unwrap();
+        let middle = firsts[split as usize];
+        let mut ifo = ats_ifo(1, &[(256, &[(0, split - 1), (split, packs - 1)])]);
+        for (j, (from, to)) in [(0, middle), (middle, units.len())].into_iter().enumerate() {
+            let e = SECTOR + 256 + 16 + 20 * j;
+            ifo[e + 6..e + 10].copy_from_slice(&(75 * from as u32).to_be_bytes());
+            ifo[e + 10..e + 14].copy_from_slice(&(75 * (to - from) as u32).to_be_bytes());
+        }
+        let d = Temp::new("mlp", &image(&[("ATS_01_0.IFO", ifo.len() as u32, ifo), ("ATS_01_1.AOB", aob.len() as u32, aob)]));
+        let rest = |d: &mut crate::decode::Decoder| {
+            let mut out = Vec::new();
+            while let Some(c) = d.next().unwrap() {
+                out.extend(c.data);
+            }
+            out
+        };
+        let (first, second) = samples.split_at(middle * 40 * 6);
+        for (track, samples) in [(10101, first), (10102, second)] {
+            let mut d = crate::decode::Decoder::open(&d.path(), track).unwrap();
+            assert_eq!((d.codec.as_str(), d.fmt.rate, d.fmt.bits, d.fmt.chmap.as_slice()), ("mlp", 48000, 24, &[0, 1, 2, 3, 4, 5][..]));
+            assert!(rest(&mut d) == samples, "track {track}");
+            let frames = samples.len() / 6;
+            for at in [frames / 2 + 7, 0, 1, 25_000, frames - 11] {
+                d.seek(at as f64 / 48000.0).unwrap();
+                assert!(rest(&mut d) == samples[at * 6..], "track {track} from {at}");
+            }
+        }
     }
 }

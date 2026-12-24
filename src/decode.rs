@@ -158,7 +158,10 @@ enum Source {
     /// `own_dst`: unpack DST with barfoo's decoder and hand FFmpeg plain DSD. This is the
     /// default; setting BARFOO_FFMPEG_DST lets FFmpeg decode DST itself, for comparison.
     Sacd { reader: FrameReader, held: Option<Frame>, track: sacd::SacdTrack, first_lsn: u32, own_dst: Option<OwnDst> },
+    /// A DVD-Audio track in LPCM.
     Dvda { reader: dvda::Reader, first_pts: u32, duration: f64 },
+    /// MLP from a DVD-Audio disc or a file, decoded by barfoo itself.
+    Mlp(Box<crate::mlpsrc::Mlp>),
     /// FLAC, decoded by barfoo itself: FFmpeg is never asked to.
     Flac(Flac),
     WavPack(Box<crate::wavpack::Decoder>),
@@ -532,20 +535,19 @@ impl Decoder {
                 .find(|t| t.titleset == ts && t.title == tn)
                 .ok_or_else(|| anyhow!("title missing"))?;
             let info = title.tracks.get(track.wrapping_sub(1)).ok_or_else(|| anyhow!("track missing"))?;
-            let dec = if title.mlp {
-                raw_decoder(ff::codec::Id::MLP, 0, 0)?
-            } else {
-                layout = Some((dvda::channel_order(title.assignment).to_vec(), Some(title.bits.max(16).div_ceil(8) * 8)));
-                let id = if title.bits == 16 { ff::codec::Id::PCM_S16BE } else { ff::codec::Id::PCM_S24BE };
-                raw_decoder(id, title.rate, title.channels())?
-            };
+            if title.mlp {
+                return Self::open_native(path, subtrack, max_rate, Source::Mlp(Box::new(crate::mlpsrc::Mlp::disc(path, title, track - 1)?)));
+            }
+            layout = Some((dvda::channel_order(title.assignment).to_vec(), Some(title.bits.max(16).div_ceil(8) * 8)));
+            let id = if title.bits == 16 { ff::codec::Id::PCM_S16BE } else { ff::codec::Id::PCM_S24BE };
+            let dec = raw_decoder(id, title.rate, title.channels())?;
             let src = Source::Dvda {
                 reader: dvda::Reader::new(path, title, track - 1)?,
                 first_pts: info.first_pts,
                 duration: info.pts_len as f64 / 90000.0,
             };
             expected = Some(info.pts_len as f64 / 90000.0);
-            (src, dec, if title.mlp { "mlp" } else { "pcm" }.to_string())
+            (src, dec, "pcm".to_string())
         } else {
             let (ictx, stream) = match input {
                 Some(i) => i,
@@ -563,6 +565,9 @@ impl Decoder {
                 ((*p).duration > 0 && (*p).duration_estimation_method != ff::ffi::AVDurationEstimationMethod::AVFMT_DURATION_FROM_BITRATE)
                     .then(|| (*p).duration as f64 / ff::ffi::AV_TIME_BASE as f64)
             };
+            if ictx.stream(stream).unwrap().parameters().id() == ff::codec::Id::MLP {
+                return Self::open_native(path, subtrack, max_rate, Source::Mlp(Box::new(crate::mlpsrc::Mlp::contained(ictx, stream, expected)?)));
+            }
             let st = ictx.stream(stream).unwrap();
             let tb = f64::from(st.time_base());
             let start = if st.start_time() == ff::ffi::AV_NOPTS_VALUE { 0.0 } else { st.start_time() as f64 * tb };
@@ -632,10 +637,6 @@ impl Decoder {
             };
             d.fmt = PcmFormat { rate, channels: ch as u16, bits, chmap, spdif: None };
         }
-        if let Source::Dvda { reader, .. } = &d.src {
-            // Each MLP access unit decodes to one frame of constant size.
-            d.skip = reader.pre_units as u64 * d.frame.samples() as u64;
-        }
         let first = d.produce();
         d.pending.push_back(first);
         if let Some((from, to)) = range {
@@ -644,11 +645,12 @@ impl Decoder {
         Ok(d)
     }
 
-    /// Both native decoders deliver interleaved, left-justified PCM.
+    /// The native decoders deliver interleaved, left-justified PCM.
     fn open_native(path: &str, subtrack: u32, max_rate: Option<u32>, src: Source) -> Result<Self> {
         let (codec, fmt) = match &src {
             Source::Flac(f) => ("flac", f.fmt.clone()),
             Source::WavPack(w) => ("wavpack", w.fmt.clone()),
+            Source::Mlp(m) => ("mlp", m.fmt.clone()),
             _ => unreachable!(),
         };
         let mut d = Decoder {
@@ -677,6 +679,7 @@ impl Decoder {
         let (source, duration) = match &d.src {
             Source::Flac(f) => (f.fmt.clone(), f.duration()),
             Source::WavPack(w) => (w.fmt.clone(), w.duration()),
+            Source::Mlp(m) => (m.fmt.clone(), m.duration()),
             _ => unreachable!(),
         };
         d.diag.expected = duration;
@@ -749,6 +752,14 @@ impl Decoder {
             self.diag.settling = false;
             return got;
         }
+        if let Source::Mlp(m) = &mut self.src {
+            let got = m.read();
+            for at in m.damage() {
+                self.diag.damaged(at);
+            }
+            self.diag.settling = false;
+            return got;
+        }
         let Some(dec) = self.dec.as_mut() else { return self.pull_flac() };
         let mut pkt = ff::Packet::empty();
         // Times the decoder failed to give a frame since the last good one (a good frame
@@ -794,7 +805,7 @@ impl Decoder {
                     Err(e) => return Err(e.into()),
                 },
                 // Native sources were handled above.
-                Source::Flac(_) | Source::WavPack(_) => return Ok(false),
+                Source::Flac(_) | Source::WavPack(_) | Source::Mlp(_) => return Ok(false),
                 Source::WavPackDsd(w) => {
                     let got = w.read();
                     for at in w.damage() {
@@ -886,6 +897,7 @@ impl Decoder {
         let native = match &mut self.src {
             Source::Flac(f) => Some((f.at(), &f.fmt, &mut f.data)),
             Source::WavPack(w) => Some((w.at(), &w.fmt, &mut w.data)),
+            Source::Mlp(m) => Some((m.at(), &m.fmt, &mut m.data)),
             _ => None,
         };
         if let Some((at, fmt, samples)) = native {
@@ -1095,22 +1107,15 @@ impl Decoder {
                 self.resync = false;
             }
             Source::Dvda { reader, first_pts, duration } => {
-                // MLP is variable-rate: land by sector fraction, read the packet's
-                // timestamp, and correct until close.
-                let dur = duration.max(0.001);
-                let (mut frac, mut at) = (secs / dur, secs);
-                for _ in 0..5 {
-                    reader.jump(frac)?;
-                    reader.prime()?;
-                    let Some(pts) = reader.start_pts else { break };
-                    at = ((pts as f64 - *first_pts as f64) / 90000.0).clamp(0.0, dur);
-                    if (secs - at).abs() < 0.3 || frac <= 0.0 {
-                        break;
-                    }
-                    frac = (frac + (secs - at) / dur).clamp(0.0, 1.0);
-                }
-                self.pos = at;
+                self.pos = reader.seek(secs, *first_pts, *duration)?;
                 self.resync = false;
+            }
+            Source::Mlp(m) => {
+                m.seek(secs)?;
+                self.pos = secs;
+                // It begins at a sync point, usually before the target.
+                self.trim_to = Some(secs);
+                self.resync = true;
             }
         }
         if let Some(dec) = self.dec.as_mut() {
@@ -1857,6 +1862,43 @@ mod tests {
         }
         let _ = std::fs::remove_file(&p);
         assert!(both == samples);
+    }
+
+    /// A `.mlp` file, whole and from anywhere in it; with a damaged unit it keeps its length.
+    #[test]
+    fn mlp_is_decoded_by_barfoo_and_sought_exactly() {
+        use crate::mlp::tests::{random_stream, Plan, Rng};
+        for rate_code in [8, 1] {
+            let rate = if rate_code == 8 { 44_100.0 } else { 96_000.0 };
+            let units = random_stream(&mut Rng(4711), Plan { rate_code, assignment: 12, units: 4000, spare: 0 });
+            let mut samples = Vec::new();
+            let mut decoder = crate::mlp::Decoder::new();
+            for u in &units {
+                decoder.decode(u, &mut samples).unwrap();
+            }
+            let p = std::env::temp_dir().join(format!("barfoo-mlp-{rate_code}-{}.mlp", std::process::id()));
+            std::fs::write(&p, units.concat()).unwrap();
+            let mut d = Decoder::open(&p.to_string_lossy(), 0).unwrap();
+            assert!(d.dec.is_none(), "FFmpeg has no part in it");
+            assert_eq!((d.codec.as_str(), d.fmt.rate, d.fmt.channels, d.fmt.bits), ("mlp", rate as u32, 6, 24));
+            assert!(rest(&mut d) == samples);
+            let frames = samples.len() / 6;
+            for at in [frames / 2 + 1, 3, frames - 5, 0] {
+                d.seek(at as f64 / rate).unwrap();
+                assert!(rest(&mut d) == samples[at * 6..], "from {at}");
+            }
+            let mut units = units;
+            // One byte near the middle of a unit: silence until the next sync point.
+            let hit = units[1000].len() / 2;
+            units[1000][hit] ^= 0x55;
+            std::fs::write(&p, units.concat()).unwrap();
+            let mut d = Decoder::open(&p.to_string_lossy(), 0).unwrap();
+            let got = rest(&mut d);
+            let _ = std::fs::remove_file(&p);
+            assert_eq!(got.len(), samples.len());
+            let unit = samples.len() / 4000;
+            assert!(got[..1000 * unit] == samples[..1000 * unit] && got[1020 * unit..] == samples[1020 * unit..]);
+        }
     }
 
     /// A stream cut from a longer one keeps that one's frame numbers. It starts at 0 all the

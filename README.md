@@ -231,6 +231,10 @@ barfoo's SACD support stands on earlier open work:
 - **SACD metabase.** Tags for disc images are kept in the XML "SACD metabase" format of
   foo_input_sacd, so files written by either program open in the other.
 
+The MLP decoder ([`src/mlp`](src/mlp/mod.rs)) is a port of the Rust crate
+[truehd](https://github.com/truehdd/truehdd) by Rainbaby, under the Apache License 2.0
+([`COPYING.truehd`](COPYING.truehd)).
+
 Thanks also to [FFmpeg](https://ffmpeg.org), which does the rest of the decoding,
 [libbluray](https://www.videolan.org/developers/libbluray.html),
 [MusicBrainz](https://musicbrainz.org) and the [Cover Art Archive](https://coverartarchive.org),

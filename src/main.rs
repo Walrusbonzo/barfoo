@@ -20,6 +20,8 @@ mod flacsrc;
 mod isoformat;
 mod lossy;
 mod metabase;
+mod mlp;
+mod mlpsrc;
 mod mp3fix;
 #[cfg(target_os = "android")]
 mod nfs;
