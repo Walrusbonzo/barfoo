@@ -271,8 +271,8 @@ a narrower set than FFmpeg can decode.
 - Zen 4, decoder alone, handing on 1024 samples at a time as barfoo does, plain → AVX2 → AVX-512, same streams as above:
   1694 → 3290 → 3375, 322 → 643 → 749, 1286 → 2620 → 2700, 205 → 597 → 617.
 - The noise is made 64 bits at a time (`make_noise`, for every processor): its bytes are a row of bits with a short rule.
-- Tried without gain: tables with the low bits' number added in, to save a shift (100 KB of them). Not tried: reading the
-  two substreams of a unit by turns, matrices by columns in the plain Rust. Not run on a Zen 2 or Windows.
+- Tried without gain: tables with the low bits' number added in, to save a shift (100 KB of them). Two substreams read together: see
+  TrueHD. Not tried: matrices by columns in the plain Rust. Not run on a Zen 2 or Windows.
 - ARM ([src/mlp/arm.rs](src/mlp/arm.rs), 2026-12-24) has two sets of loops, asked for by `in_order` every 512 parts of
   substreams. Each kind of core is about 30% slower with the other's. A large core reads a row and meanwhile predicts the one
   before it. A small one reads a block, then predicts it two channels at a time, a version for each pair of filter orders.
@@ -303,19 +303,25 @@ a narrower set than FFmpeg can decode.
 - Every substream of up to six channels (`fast::CHANNELS`) goes through MLP's assembly, however many the stream has: 7.1 is
   2, 4 and 2 as a rule. A larger one is read by the plain loops and put into the columns (`Fast::take`). The output takes
   eight channels in vectors, and matrices of 9 and 10 terms have `many_terms` (intrinsics on x86-64).
-- The second kind of noise is one more term of a matrix, from a column of its own (`fill`, `with_dither`), and is made 64 bits
+- The second kind of noise is one more term of a matrix, from a column of its own (`fill`), and is made 64 bits
   at a time from the first kind's row of bits (`draw`).
-- Cycles a row, one thread, first port → Rust optimised (2026-12-24), on made-up streams, and multiples of real time for Zen 4:
+- Cycles a row, one thread, first port → Rust optimised → assembly (2026-12-24), on made-up streams, and multiples of real
+  time for Zen 4 before the last step:
 
 | | 5.1 48 kHz, noise | 7.1 48 kHz | 7.1 48 kHz, noise | 7.1 96 kHz |
 |---|---|---|---|---|
-| Zen 4 | 230 → 113 (890) | 256 → 116 (840) | 372 → 149 (670) | 247 → 100 (495) |
-| A76 | 273 → 154 | 277 → 153 | 430 → 231 | 271 → 130 |
-| A55 | 838 → 342 | 637 → 386 | 1087 → 571 | 578 → 309 |
+| Zen 4 | 230 → 113 (890) → 106 | 256 → 116 (840) → 116 | 372 → 149 (670) → 140 | 247 → 100 (495) → 100 |
+| A76 | 273 → 154 → 144 | 277 → 153 → 153 | 430 → 231 → 186 | 271 → 130 → 129 |
+| A55 | 838 → 342 → 331 | 637 → 386 → 385 | 1087 → 571 → 432 | 578 → 309 → 308 |
 
 - Without vectors (`BARFOO_MLP=plain`) only noise got faster, by 9%: the rest of the matrices' time is the multiplications.
   7.1 without noise is about 3% slower there.
-- Assembly still to do: matrices of 9 and 10 terms, and `fill`.
+- The last step: matrices of 9 terms (on ARM 10 too) and ARM's `fill` in assembly. On x86-64 10 terms stay intrinsics, for want
+  of registers. The noise is a matrix's last term from its header on: adding it to a copy for every block held a wide
+  load up behind a narrow store, 8% of the time with noise on Zen 4.
+- Tried on x86-64 without gain on the whole: reading the first two substreams in one loop, each with its own chain, and
+  predicting them as one. The loop took a fifth less time and 5.1 7% less, but what it needed around it cost stereo 4 to 5% and
+  7.1 2%. Not tried on ARM.
 - How many channels there are is learnt from the restart header of the last substream decoded.
 - Where streams were joined, a unit can come again with the same time: it is decoded and not heard (`End::again`).
 - After a seek in a transport stream FFmpeg gives the first sync point the time of its packet's first unit, up to 11 ms off as

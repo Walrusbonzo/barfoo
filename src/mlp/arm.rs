@@ -921,6 +921,47 @@ unsafe fn columns(from: *const i32, lanes: usize, to: &mut [[i32; COLUMN]], done
     }
 }
 
+/// Put `dithered` in a column. A small core does two instructions of these at a time.
+#[inline(never)]
+pub fn fill(column: &mut [i32], dither: &Dither, step: usize, done: usize, unit: usize) {
+    let mask = (unit.next_power_of_two() - 1) & 255;
+    let (pairs, last) = column.as_chunks_mut::<2>();
+    let by = 2 * step + 1;
+    let at = step + done * by;
+    if let [last] = last {
+        *last = dither[(at + 2 * pairs.len() * by) & mask] as i32;
+    }
+    if pairs.is_empty() {
+        return;
+    }
+    // SAFETY: the numbers looked up are masked to within the table, and `pairs` are written.
+    unsafe {
+        std::arch::asm!(
+            ".p2align 4
+            2:
+            ldrsb {a:w}, [{table}, {i}]
+            add {i}, {i}, {by}
+            ldrsb {b:w}, [{table}, {j}]
+            add {j}, {j}, {by}
+            and {i}, {i}, {mask}
+            subs {n}, {n}, #1
+            and {j}, {j}, {mask}
+            stp {a:w}, {b:w}, [{to}], #8
+            b.ne 2b",
+            table = in(reg) dither.as_ptr(),
+            i = inout(reg) at & mask => _,
+            j = inout(reg) (at + by) & mask => _,
+            by = in(reg) 2 * by,
+            mask = in(reg) mask,
+            n = inout(reg) pairs.len() => _,
+            to = inout(reg) pairs.as_mut_ptr() => _,
+            a = out(reg) _,
+            b = out(reg) _,
+            options(nostack),
+        )
+    }
+}
+
 /// Term `$i` of a matrix, whose numbers are in the vectors from `$a` to `$d`. They are loaded a
 /// term ahead, `$next` being where the next one's are, those of the first term for the next rows.
 /// A small core does a load beside each product that way, and waits for none of the four sums.
@@ -951,7 +992,9 @@ unsafe fn matrix_of<const N: usize, const BIT: bool>(m: &Matrix, from: &[*const 
     std::arch::asm!(
         concat!("
             ldp q16, q17, [x9]
-            ldp q18, q19, [x9, #32]
+            .if {N} > 8
+            ldr d18, [x9, #32]
+            .endif
             dup v4.2s, {mask:w}
             dup v5.4s, {down:w}
             movi v6.4s, #1
@@ -966,7 +1009,9 @@ unsafe fn matrix_of<const N: usize, const BIT: bool>(m: &Matrix, from: &[*const 
             term!("4", "smlal", "v17.s[0]", ["24" "25" "26" "27"], "x15", ["28" "29" "30" "31"]),
             term!("5", "smlal", "v17.s[1]", ["28" "29" "30" "31"], "x16", ["24" "25" "26" "27"]),
             term!("6", "smlal", "v17.s[2]", ["24" "25" "26" "27"], "x17", ["28" "29" "30" "31"]),
-            term!("7", "smlal", "v17.s[3]", ["28" "29" "30" "31"], "x10", ["24" "25" "26" "27"]), "
+            term!("7", "smlal", "v17.s[3]", ["28" "29" "30" "31"], "{f8}", ["24" "25" "26" "27"]),
+            term!("8", "smlal", "v18.s[0]", ["24" "25" "26" "27"], "{f9}", ["28" "29" "30" "31"]),
+            term!("9", "smlal", "v18.s[1]", ["28" "29" "30" "31"], "x10", ["24" "25" "26" "27"]), "
             subs {rows}, {rows}, #8
             .if {BIT}
             ldp q20, q21, [{bits}], #32
@@ -1017,29 +1062,13 @@ unsafe fn matrix_of<const N: usize, const BIT: bool>(m: &Matrix, from: &[*const 
         inout("x15") from[5] => _,
         inout("x16") from[6] => _,
         inout("x17") from[7] => _,
+        f8 = inout(reg) from[8] => _,
+        f9 = inout(reg) from[9] => _,
         out("v0") _, out("v1") _, out("v2") _, out("v3") _, out("v4") _, out("v5") _, out("v6") _,
-        out("v16") _, out("v17") _, out("v18") _, out("v19") _, out("v20") _, out("v21") _, out("v22") _, out("v23") _,
+        out("v16") _, out("v17") _, out("v18") _, out("v20") _, out("v21") _, out("v22") _, out("v23") _,
         out("v24") _, out("v25") _, out("v26") _, out("v27") _, out("v28") _, out("v29") _, out("v30") _, out("v31") _,
         options(nostack),
     );
-}
-
-/// `matrix` with `N` terms, more than `matrix_of` takes: every one of eight channels, and noise.
-unsafe fn many_terms<const N: usize>(m: &Matrix, from: &[*const i32; TERMS], to: *mut i32, rows: usize, mask: i32, bits: *const i32) {
-    let bypassed = if m.bit == NO_BIT { 0 } else { 1 };
-    for at in (0..rows).step_by(8) {
-        let mut sums = [0i64; 8];
-        for n in 0..N {
-            let from = &*from[n].add(at).cast::<[i32; 8]>();
-            for i in 0..8 {
-                sums[i] += from[i] as i64 * m.coeffs[n] as i64;
-            }
-        }
-        let bits = &*bits.add(at).cast::<[i32; 8]>();
-        for i in 0..8 {
-            *to.add(at + i) = ((sums[i] >> 14) as i32 & mask).wrapping_add(bits[i] >> m.bit & bypassed);
-        }
-    }
 }
 
 /// Work out a matrix on `rows` rows: `from` are the terms' columns, `to` its own, and `bits` the
@@ -1053,8 +1082,6 @@ pub unsafe fn matrix(m: &Matrix, from: &[*const i32; TERMS], to: *mut i32, rows:
             match (m.terms, m.bit != NO_BIT) {
                 $(($n, false) => matrix_of::<$n, false>(m, from, to, rows, mask, bits),
                 ($n, true) => matrix_of::<$n, true>(m, from, to, rows, mask, bits),)*
-                (9, _) => many_terms::<9>(m, from, to, rows, mask, bits),
-                (10, _) => many_terms::<10>(m, from, to, rows, mask, bits),
                 (_, bit) => {
                     for row in 0..rows {
                         *to.add(row) = if bit { *bits.add(row) >> m.bit & 1 } else { 0 };
@@ -1063,7 +1090,7 @@ pub unsafe fn matrix(m: &Matrix, from: &[*const i32; TERMS], to: *mut i32, rows:
             }
         };
     }
-    ways!(1 2 3 4 5 6 7 8)
+    ways!(1 2 3 4 5 6 7 8 9 10)
 }
 
 /// Shift the samples of `N` columns to where they belong, by the number beside each, and put them

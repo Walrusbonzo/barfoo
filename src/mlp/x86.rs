@@ -659,6 +659,7 @@ unsafe fn matrix_of<const N: usize>(m: &Matrix, from: &[*const i32; TERMS], to: 
         ".if {N} > 5", term!("{f5}", "ymm13"), ".endif",
         ".if {N} > 6", term!("{f6}", "ymm14"), ".endif",
         ".if {N} > 7", term!("{f7}", "ymm15"), ".endif",
+        ".if {N} > 8", term!("{f8}", "ymm7"), ".endif",
         // Only 32 bits of each sum are wanted, so the sign needn't be shifted in.
         "vpsrlq ymm0, ymm0, 14
         vpsllq ymm1, ymm1, 18
@@ -670,22 +671,23 @@ unsafe fn matrix_of<const N: usize>(m: &Matrix, from: &[*const i32; TERMS], to: 
         vpaddd ymm0, ymm0, ymm2
         vmovdqu [{to} + {at}], ymm0
         add {at}, 32
-        cmp {at}, {end}
-        jb 2b",
+        js 2b",
         N = const N,
-        f0 = in(reg) from[0],
-        f1 = in(reg) from[1],
-        f2 = in(reg) from[2],
-        f3 = in(reg) from[3],
-        f4 = in(reg) from[4],
-        f5 = in(reg) from[5],
-        f6 = in(reg) from[6],
-        f7 = in(reg) from[7],
-        to = in(reg) to,
-        bits = in(reg) bits,
+        f0 = in(reg) from[0].add(rows),
+        f1 = in(reg) from[1].add(rows),
+        f2 = in(reg) from[2].add(rows),
+        f3 = in(reg) from[3].add(rows),
+        f4 = in(reg) from[4].add(rows),
+        f5 = in(reg) from[5].add(rows),
+        f6 = in(reg) from[6].add(rows),
+        f7 = in(reg) from[7].add(rows),
+        f8 = in(reg) from[8].add(rows),
+        to = in(reg) to.add(rows),
+        bits = in(reg) bits.add(rows),
         in("ymm4") _mm256_set1_epi32(mask),
         in("xmm5") _mm_cvtsi32_si128(m.bit as i32),
         in("ymm6") _mm256_set1_epi32(one),
+        in("ymm7") _mm256_set1_epi64x(coeffs[8]),
         in("ymm8") _mm256_set1_epi64x(coeffs[0]),
         in("ymm9") _mm256_set1_epi64x(coeffs[1]),
         in("ymm10") _mm256_set1_epi64x(coeffs[2]),
@@ -698,13 +700,14 @@ unsafe fn matrix_of<const N: usize>(m: &Matrix, from: &[*const i32; TERMS], to: 
         out("ymm1") _,
         out("ymm2") _,
         out("ymm3") _,
-        at = inout(reg) 0usize => _,
-        end = in(reg) 4 * rows,
+        // Counted up to zero, as registers are scarce.
+        at = inout(reg) -4 * rows as isize => _,
         options(nostack),
     )
 }
 
-/// `matrix` with `N` terms, more than `matrix_of` takes: every one of eight channels, and noise.
+/// `matrix` with `N` terms, more than `matrix_of` has registers for: every one of eight channels,
+/// and both noises of the first kind.
 #[target_feature(enable = "avx2")]
 unsafe fn many_terms<const N: usize>(m: &Matrix, from: &[*const i32; TERMS], to: *mut i32, rows: usize, mask: i32, bits: *const i32) {
     let (mask, one) = (_mm256_set1_epi32(mask), _mm256_set1_epi32((m.bit != NO_BIT) as i32));
@@ -730,7 +733,7 @@ unsafe fn many_terms<const N: usize>(m: &Matrix, from: &[*const i32; TERMS], to:
 #[target_feature(enable = "avx2")]
 pub unsafe fn matrix(m: &Matrix, from: &[*const i32; TERMS], to: *mut i32, rows: usize, mask: i32, bits: *const i32) {
     type Way = unsafe fn(&Matrix, &[*const i32; TERMS], *mut i32, usize, i32, *const i32);
-    static WAYS: [Way; TERMS + 1] = [matrix_of::<0>, matrix_of::<1>, matrix_of::<2>, matrix_of::<3>, matrix_of::<4>, matrix_of::<5>, matrix_of::<6>, matrix_of::<7>, matrix_of::<8>, many_terms::<9>, many_terms::<10>];
+    static WAYS: [Way; TERMS + 1] = [matrix_of::<0>, matrix_of::<1>, matrix_of::<2>, matrix_of::<3>, matrix_of::<4>, matrix_of::<5>, matrix_of::<6>, matrix_of::<7>, matrix_of::<8>, matrix_of::<9>, many_terms::<10>];
     WAYS[m.terms](m, from, to, rows, mask, bits)
 }
 

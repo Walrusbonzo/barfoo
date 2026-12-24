@@ -95,12 +95,17 @@ pub fn group(most: &[usize], bypass: usize) -> usize {
 }
 
 /// Put `dithered` in a column. By itself, so that it doesn't weigh on the matrices' loop.
+#[cfg(not(target_arch = "aarch64"))]
 #[inline(never)]
 fn fill(column: &mut [i32], dither: &Dither, step: usize, done: usize, unit: usize) {
     for (to, v) in column.iter_mut().zip(dithered(dither, step, done, unit)) {
         *to = v;
     }
 }
+
+/// Put `dithered` in a column. By itself, so that it doesn't weigh on the matrices' loop.
+#[cfg(target_arch = "aarch64")]
+use here::fill;
 
 /// The matrices, one after the other, each on all rows from `done` on. `dither` has the second kind
 /// of noise for a unit of `unit` rows.
@@ -123,14 +128,9 @@ unsafe fn rematrix(s: &mut Substream, fast: &mut Fast, done: usize, rows: usize,
         s.quiet += rows;
     }
     for (n, m) in s.matrices[..s.matrix_count].iter().enumerate() {
-        let with;
-        let m = if m.dither > 0 {
+        if m.dithered {
             fill(&mut fast.columns[s.last + 1][done..done + rows], dither, s.matrix_count - n, done, unit);
-            with = m.with_dither(s.last + 1);
-            &with
-        } else {
-            m
-        };
+        }
         let column = |c: usize| fast.columns[c][done..].as_ptr();
         let from: [*const i32; TERMS] = std::array::from_fn(|i| column(m.from[i] as usize));
         let bits = fast.bypassed.as_ptr();

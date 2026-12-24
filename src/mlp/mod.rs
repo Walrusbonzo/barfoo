@@ -277,8 +277,8 @@ struct Matrix {
     terms: usize,
     from: [u8; TERMS],
     coeffs: [i32; TERMS],
-    /// How far TrueHD's second kind of noise is shifted before it is added, 0 for none of it.
-    dither: u32,
+    /// The last term is TrueHD's second kind of noise, which `dithered` makes for each matrix.
+    dithered: bool,
 }
 
 const NO_BIT: u32 = 15;
@@ -797,7 +797,9 @@ impl Substream {
                 if self.second {
                     let scale = bits.get(4);
                     if scale > 0 {
-                        m.dither = 7 + scale;
+                        (m.from[m.terms], m.coeffs[m.terms]) = (self.last as u8 + 1, 1 << (7 + scale));
+                        m.terms += 1;
+                        m.dithered = true;
                         self.noisy = true;
                     }
                 }
@@ -969,16 +971,11 @@ impl Substream {
         }
         for (n, m) in self.matrices[..self.matrix_count].iter().enumerate() {
             let mask = -1i32 << self.quantiser[m.dest];
-            let with;
-            let m = if m.dither > 0 {
+            if m.dithered {
                 for (row, v) in rows.iter_mut().zip(dithered(dither, self.matrix_count - n, done, unit)) {
                     row[self.last + 1] = v;
                 }
-                with = m.with_dither(self.last + 1);
-                &with
-            } else {
-                m
-            };
+            }
             match m.terms {
                 0 => m.apply::<0>(rows, bypassed, mask),
                 1 => m.apply::<1>(rows, bypassed, mask),
@@ -1045,14 +1042,6 @@ fn dithered(table: &Dither, step: usize, done: usize, unit: usize) -> impl Itera
 }
 
 impl Matrix {
-    /// The matrix with its noise of the second kind as one more term, taken from column `from`.
-    fn with_dither(&self, from: usize) -> Matrix {
-        let mut m = *self;
-        (m.from[m.terms], m.coeffs[m.terms]) = (from as u8, 1 << m.dither);
-        m.terms += 1;
-        m
-    }
-
     /// Work out channel `dest` of every row; `N` is the number of terms.
     fn apply<const N: usize>(&self, rows: &mut [[i32; ROW]], bypassed: &[u16], mask: i32) {
         let from: [usize; N] = std::array::from_fn(|i| self.from[i] as usize % ROW);
