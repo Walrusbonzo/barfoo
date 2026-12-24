@@ -22,8 +22,14 @@
 mod bits;
 #[cfg(test)]
 pub mod tests;
+#[cfg(target_arch = "x86_64")]
+mod x86;
 
-use bits::{crc16, crc8_bits, sums, Bits};
+#[cfg(not(target_arch = "x86_64"))]
+use bits::sums;
+use bits::{crc16, crc8_bits, Bits};
+#[cfg(target_arch = "x86_64")]
+use x86::sums;
 
 /// The four bytes that open a major sync, four bytes into an access unit.
 pub const SYNC: [u8; 4] = [0xf8, 0x72, 0x6f, 0xbb];
@@ -34,6 +40,12 @@ const MAX_UNIT: usize = 160;
 const MAX_CHANNELS: usize = 6;
 const ROW: usize = MAX_CHANNELS + 2;
 const MAX_MATRICES: usize = 16;
+
+/// Samples that decoding may write past the unit's own, for a moment.
+#[cfg(target_arch = "x86_64")]
+const SPARE: usize = x86::SPARE;
+#[cfg(not(target_arch = "x86_64"))]
+const SPARE: usize = 0;
 
 /// Why an access unit gives no audio.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -146,11 +158,13 @@ struct Channel {
     /// Which Huffman table, 0 for none.
     huffman: usize,
     lsbs: u32,
+    /// `errors` came from a header, for `x86`.
+    given: bool,
 }
 
 impl Default for Channel {
     fn default() -> Self {
-        Channel { a: [0; 8], b: [0; 4], orders: [0; 2], shifts: [0; 2], outputs: [0; 8], errors: [0; 4], offset: 0, huffman: 0, lsbs: 24 }
+        Channel { a: [0; 8], b: [0; 4], orders: [0; 2], shifts: [0; 2], outputs: [0; 8], errors: [0; 4], offset: 0, huffman: 0, lsbs: 24, given: false }
     }
 }
 
@@ -194,6 +208,10 @@ struct Substream {
     channels: [Channel; MAX_CHANNELS],
     /// The outputs folded together, for the next restart header's check.
     check: u32,
+    /// For `x86`, which keeps the past itself: a header came, a restart header came.
+    changed: bool,
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    fresh: bool,
 }
 
 impl Default for Substream {
@@ -218,6 +236,8 @@ impl Default for Substream {
             quantiser: [0; ROW],
             channels: [Channel::default(); MAX_CHANNELS],
             check: 0,
+            changed: true,
+            fresh: true,
         }
     }
 }
@@ -243,6 +263,12 @@ pub struct Decoder {
     slots: [usize; MAX_CHANNELS],
     /// The samples since the restart header before didn't match the check in the last one read.
     mismatch: bool,
+    /// The way for this processor, when there is one.
+    #[cfg(target_arch = "x86_64")]
+    fast: Option<Box<x86::Fast>>,
+    /// Decode substreams whose checksum is wrong, to test what damaged data does.
+    #[cfg(test)]
+    unchecked: bool,
 }
 
 impl Default for Decoder {
@@ -261,6 +287,10 @@ impl Decoder {
             bypassed: Box::new([0; MAX_UNIT]),
             slots: [0; MAX_CHANNELS],
             mismatch: false,
+            #[cfg(target_arch = "x86_64")]
+            fast: x86::Fast::new(),
+            #[cfg(test)]
+            unchecked: false,
         }
     }
 
@@ -326,7 +356,7 @@ impl Decoder {
         let channels = format.channels();
         let (mut from, mut dropped) = (0, 0);
         let start = out.len();
-        out.resize(start + format.unit() * channels, 0);
+        out.resize(start + format.unit() * channels + SPARE, 0);
         for (n, entry) in directory.chunks_exact(2).enumerate() {
             let entry = u16::from_be_bytes([entry[0], entry[1]]);
             if entry & 0x8000 != 0 {
@@ -350,6 +380,8 @@ impl Decoder {
         if checked {
             let (body, stored) = data.split_at_checked(data.len().wrapping_sub(2)).ok_or(Error::Damaged("a substream is cut short"))?;
             let (parity, crc) = sums(body);
+            #[cfg(test)]
+            let stored = if self.unchecked { &[parity ^ 0xa9, crc] } else { stored };
             if [parity ^ 0xa9, crc] != *stored {
                 return Err(Error::Damaged("a substream's checksum"));
             }
@@ -358,6 +390,10 @@ impl Decoder {
         let s = &mut self.substreams[n];
         let mut bits = Bits::new(data);
         let mut done = 0;
+        #[cfg(target_arch = "x86_64")]
+        if let Some(fast) = &mut self.fast {
+            fast.load(data);
+        }
         loop {
             if bits.flag() {
                 if bits.flag() {
@@ -379,6 +415,19 @@ impl Decoder {
             if s.protected {
                 // How many bits the block has. Reading them tells as much.
                 bits.skip(16);
+            }
+            if bits.overran() {
+                return Err(Error::Damaged("a substream ends too early"));
+            }
+            #[cfg(target_arch = "x86_64")]
+            if let Some(fast) = &mut self.fast {
+                let output = output.as_deref_mut().map(|out| (out, format.channels()));
+                x86::block(s, n, fast, &mut bits, done, to - done, output, &self.slots)?;
+                done = to;
+                if bits.flag() {
+                    break;
+                }
+                continue;
             }
             let rows = &mut self.rows[done..to];
             let bypassed = &mut self.bypassed[..to - done];
@@ -455,6 +504,7 @@ impl Substream {
 
     /// Read a block header: the parameters that change.
     fn header(&mut self, bits: &mut Bits) -> Result<()> {
+        self.changed = true;
         if self.guards & guard::GUARDS != 0 && bits.flag() {
             self.guards = bits.get(8) as u8;
         }
@@ -584,16 +634,43 @@ impl Substream {
         (high ^ high << 5 ^ seed << 16) & 0x7f_ffff
     }
 
+    /// The noise of the next `rows` rows, both channels' eight bits in one number. A few more are
+    /// written.
+    ///
+    /// The generator multiplies its state by x^16 modulo x^23 + x^5 + 1 for each row, and the noise
+    /// is the state's upper 16 bits. Those are the next 16 of a row of bits, each of which is the
+    /// one 18 before it plus the one 23 before it, and so, squared twice, the ones 72 and 92 before
+    /// it: 64 can be made at once. The state's lower five bits differ from that row's.
+    fn make_noise(&mut self, rows: usize, noise: &mut [i16; MAX_UNIT + 16]) {
+        let mut seed = (0..std::mem::take(&mut self.quiet)).fold(self.seed, |s, _| Self::stir(s));
+        let mut words = [0u64; 2];
+        for w in &mut words {
+            for _ in 0..4 {
+                *w = *w << 16 | (seed >> 7) as u64;
+                seed = Self::stir(seed);
+            }
+        }
+        let [mut a, mut b] = words;
+        // Two rows more than asked, for the state after them.
+        for four in noise.as_chunks_mut::<4>().0.iter_mut().take(rows / 4 + 1) {
+            *four = [(a >> 48) as i16, (a >> 32) as i16, (a >> 16) as i16, a as i16];
+            (a, b) = (b, (a << 56 | b >> 8) ^ (a << 36 | b >> 28));
+        }
+        // `a` begins where the last four written end.
+        let next = |row: usize| if row < rows / 4 * 4 + 4 { noise[row] as u16 as u32 } else { (a >> 48) as u32 };
+        let bits = next(rows) << 7 | next(rows + 1) >> 9;
+        self.seed = bits ^ bits >> 18;
+    }
+
     /// Fill in the noise and apply the matrices, one after the other.
     fn rematrix(&mut self, rows: &mut [[i32; ROW]], bypassed: &[u16]) {
         if self.noisy {
-            let mut seed = (0..std::mem::take(&mut self.quiet)).fold(self.seed, |s, _| Self::stir(s));
-            for row in rows.iter_mut() {
-                row[self.last + 1] = ((seed >> 15) as i8 as i32) << self.noise_shift;
-                row[self.last + 2] = ((seed >> 7) as i8 as i32) << self.noise_shift;
-                seed = Self::stir(seed);
+            let mut noise = [0; MAX_UNIT + 16];
+            self.make_noise(rows.len(), &mut noise);
+            for (row, v) in rows.iter_mut().zip(noise) {
+                row[self.last + 1] = (v as i32 >> 8) << self.noise_shift;
+                row[self.last + 2] = (v as i8 as i32) << self.noise_shift;
             }
-            self.seed = seed;
         } else {
             self.quiet += rows.len();
         }
@@ -696,6 +773,7 @@ impl Channel {
                     }
                     let (width, shift) = (bits.get(4), bits.get(4));
                     self.errors = [0; 4];
+                    self.given = true;
                     for e in &mut self.errors[..order] {
                         *e = bits.signed(width) << shift;
                     }

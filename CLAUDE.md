@@ -237,7 +237,7 @@ a narrower set than FFmpeg can decode.
 - `random_streams_as_ffmpeg` compares with FFmpeg on made-up streams that use every feature (two substreams,
   both filters, matrices with noise and bypassed bits, shifts, all 21 channel assignments, all rates);
   `ffmpegs_files_come_back` uses FFmpeg's encoder. Not tried on a real disc (2026-12-24).
-- Rust optimised (2026-12-24), no assembly or intrinsics yet. Two channels are predicted in one loop
+- Rust optimised (2026-12-24), which ARM and x86-64 without AVX2 run. Two channels are predicted in one loop
   (`filter`, a version for each pair of filter orders), so one fills the other's wait for its last sample: 4 to 5%
   on Zen 4, 7 to 12% on ARM. Residuals come out of a register (`Run`), whose refill hardly lengthens the chain from
   one code's length to the next; that chain is what limits it. The checksum takes sixteen bytes a step, matrices skip
@@ -255,8 +255,23 @@ a narrower set than FFmpeg can decode.
 - Tried without gain: a version of the residual loop for each number of channels (slower on the A55), matrices as
   sums over whole rows on ARM, keeping the compiler from moving the newest product in the filter's sum.
 - `Mlp::read` gives 1024 samples or a little more at a time: a unit alone is as few as 40.
-- For the assembly: residuals take about a third of the time, prediction a third or less, full matrices a quarter in
-  5.1. Not tried: the residuals of two substreams, which don't depend on each other, by turns.
+- x86-64 ([src/mlp/x86.rs](src/mlp/x86.rs), 2026-12-24): needs AVX2, BMI and MOVBE; `BARFOO_MLP=plain` forces the
+  plain loops. Change both together: `assembly_as_the_plain_loops` compares them, damaged streams that pass the
+  checksum included, with AVX-512 and without.
+- Reading a residual can't take less than six cycles, as its length says where the next one begins. So one assembly
+  loop (`rows`) reads a row and meanwhile predicts the one `BEHIND` (3) rows before, all channels in a vector. It has a
+  version for each number of channels and of residuals between two refills. The taps are a ladder that is jumped into.
+- The samples then go into columns, one for each channel, for the matrices (assembly: the compiler replaces
+  `_mm256_mul_epi32` by a much longer sequence) and the output. The filters' past stays in vectors from block to block,
+  and `Plan` is only made anew after a header.
+- AVX-512 is used for its 32 registers, which save loads, and to have six channels in one vector: about 15% faster than
+  AVX2 for 5.1 in one substream, 3% otherwise.
+- Zen 4, decoder alone, handing on 1024 samples at a time as barfoo does, plain → AVX2 → AVX-512, same streams as above:
+  1694 → 3290 → 3375, 322 → 643 → 749, 1286 → 2620 → 2700, 205 → 597 → 617.
+- The noise is made 64 bits at a time (`make_noise`, for every processor): its bytes are a row of bits with a short rule.
+- Tried without gain: tables with the low bits' number added in, to save a shift (100 KB of them). Not tried: reading the
+  two substreams of a unit by turns, the same loop for ARM, matrices by columns in the plain Rust. Not run on a Zen 2 or
+  Windows.
 
 ## MP3 and AAC encoding ([src/lossy.rs](src/lossy.rs))
 

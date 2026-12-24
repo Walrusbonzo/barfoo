@@ -56,6 +56,12 @@ impl<'a> Bits<'a> {
         self.at += n;
     }
 
+    /// Go on from the bit `at`, as counted by `at()`.
+    #[cfg(target_arch = "x86_64")]
+    pub fn go_to(&mut self, at: usize) {
+        self.at = at;
+    }
+
     /// Go on to the next whole 16-bit word.
     pub fn align16(&mut self) {
         self.at = self.at.next_multiple_of(16);
@@ -185,7 +191,7 @@ const fn entry(number: i8, len: i16) -> i16 {
 }
 
 /// Kind 0 has no code: its entries take no bits.
-static TABLES: [Table; 4] = [[0; 512], huffman(4, 2), huffman(2, 1), huffman(1, 0)];
+pub static TABLES: [Table; 4] = [[0; 512], huffman(4, 2), huffman(2, 1), huffman(1, 0)];
 
 /// The table of a kind of residual, 0 to 3.
 #[inline(always)]
@@ -215,33 +221,69 @@ const fn crc8_tables() -> [[u8; 256]; 16] {
     tables
 }
 
+static REMAINDERS: [[u8; 256]; 16] = crc8_tables();
+
 /// All of a substream's bytes combined by XOR, and its checksum.
 pub fn sums(data: &[u8]) -> (u8, u8) {
-    static TABLES: [[u8; 256]; 16] = crc8_tables();
     let (mut parity, mut crc) = (0u128, 0xa2u8);
     let (blocks, rest) = data.as_chunks::<16>();
     for b in blocks {
         parity ^= u128::from_ne_bytes(*b);
-        crc = TABLES[15][crc as usize]
-            ^ (TABLES[14][b[0] as usize] ^ TABLES[13][b[1] as usize] ^ TABLES[12][b[2] as usize] ^ TABLES[11][b[3] as usize])
-            ^ (TABLES[10][b[4] as usize] ^ TABLES[9][b[5] as usize] ^ TABLES[8][b[6] as usize] ^ TABLES[7][b[7] as usize])
-            ^ (TABLES[6][b[8] as usize] ^ TABLES[5][b[9] as usize] ^ TABLES[4][b[10] as usize] ^ TABLES[3][b[11] as usize])
-            ^ (TABLES[2][b[12] as usize] ^ TABLES[1][b[13] as usize] ^ TABLES[0][b[14] as usize] ^ b[15]);
+        crc = REMAINDERS[15][crc as usize]
+            ^ (REMAINDERS[14][b[0] as usize] ^ REMAINDERS[13][b[1] as usize] ^ REMAINDERS[12][b[2] as usize] ^ REMAINDERS[11][b[3] as usize])
+            ^ (REMAINDERS[10][b[4] as usize] ^ REMAINDERS[9][b[5] as usize] ^ REMAINDERS[8][b[6] as usize] ^ REMAINDERS[7][b[7] as usize])
+            ^ (REMAINDERS[6][b[8] as usize] ^ REMAINDERS[5][b[9] as usize] ^ REMAINDERS[4][b[10] as usize] ^ REMAINDERS[3][b[11] as usize])
+            ^ (REMAINDERS[2][b[12] as usize] ^ REMAINDERS[1][b[13] as usize] ^ REMAINDERS[0][b[14] as usize] ^ b[15]);
     }
-    let mut left = parity.to_ne_bytes().iter().fold(0, |p, b| p ^ b);
-    for b in rest {
-        left ^= b;
-        crc = TABLES[0][crc as usize] ^ b;
+    sums_from(parity.to_ne_bytes().iter().fold(0, |p, b| p ^ b), crc, rest)
+}
+
+/// `sums` taken further, byte by byte.
+#[inline(always)]
+pub fn sums_from(mut parity: u8, mut crc: u8, data: &[u8]) -> (u8, u8) {
+    for b in data {
+        parity ^= b;
+        crc = REMAINDERS[0][crc as usize] ^ b;
     }
-    (left, crc)
+    (parity, crc)
+}
+
+/// The checksum of eight more bytes.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+pub fn remainder(crc: u8, b: [u8; 8]) -> u8 {
+    let mut left = REMAINDERS[7][crc as usize] ^ b[7];
+    for i in 0..7 {
+        left ^= REMAINDERS[6 - i][b[i] as usize];
+    }
+    left
+}
+
+const fn restart_table() -> [u8; 256] {
+    let mut table = [0; 256];
+    let mut n = 0;
+    while n < 256 {
+        let (mut crc, mut bit) = (n as u8, 0);
+        while bit < 8 {
+            crc = crc << 1 ^ if crc & 0x80 != 0 { 0x1d } else { 0 };
+            bit += 1;
+        }
+        table[n] = crc;
+        n += 1;
+    }
+    table
 }
 
 /// A restart header's checksum, over the bits from `from` to `to`.
 pub fn crc8_bits(bits: &Bits, from: usize, to: usize) -> u8 {
-    (from..to).fold(0u8, |crc, at| {
-        let bit = bits.data.get(at / 8).map_or(0, |b| b >> (7 - at % 8) & 1);
-        (crc << 1 | bit) ^ if crc & 0x80 != 0 { 0x1d } else { 0 }
-    })
+    static TABLE: [u8; 256] = restart_table();
+    let mut bits = Bits { data: bits.data, at: from };
+    // The bits that make no whole byte go first, as zeros before them would change nothing.
+    let mut crc = bits.get(((to - from) % 8) as u32) as u8;
+    while bits.at < to {
+        crc = TABLE[crc as usize] ^ bits.get(8) as u8;
+    }
+    crc
 }
 
 /// A major sync's checksum.

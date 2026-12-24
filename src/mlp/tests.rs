@@ -399,6 +399,45 @@ fn random_streams_as_ffmpeg() {
     }
 }
 
+/// The assembly gives what the plain loops do: samples, errors and the encoder's check, on sound
+/// streams of every kind and on damaged ones.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn assembly_as_the_plain_loops() {
+    if x86::Fast::new().is_none() {
+        return;
+    }
+    let mut rng = Rng(0xfa57_0001);
+    let mut errors = 0;
+    for round in 0..1200u32 {
+        let assignment = (round % 21) as u8;
+        let rate_code = [0, 8, 1, 9, 2, 10][rng.from(0, 5) as usize];
+        let mut units = random_stream(&mut rng, Plan { rate_code, assignment, units: 12, spare: 0 });
+        if round % 2 == 1 {
+            // Without a checksum's say the damage gets as far as the samples.
+            for unit in &mut units[1..] {
+                let len = unit.len() as i64;
+                if len > 40 && rng.one_in(3) {
+                    unit[rng.from(8, len - 1) as usize] ^= 1 << rng.from(0, 7);
+                }
+            }
+        }
+        // As made for processors with AVX-512, for those without, and plain.
+        let mut ways = [Decoder::new(), Decoder::new(), Decoder::new()];
+        ways.iter_mut().for_each(|d| d.unchecked = round % 4 == 3);
+        ways[1].fast.as_mut().unwrap().wide = false;
+        ways[2].fast = None;
+        let mut out = [vec![], vec![], vec![]];
+        for (n, unit) in units.iter().enumerate() {
+            let got: Vec<_> = ways.iter_mut().zip(&mut out).map(|(d, out)| (d.decode(unit, out), d.mismatched())).collect();
+            assert!(got[0] == got[2] && got[1] == got[2], "round {round}, unit {n}: {got:?}");
+            errors += got[0].0.is_err() as u32;
+        }
+        assert!(out[0] == out[2] && out[1] == out[2], "round {round}");
+    }
+    assert!(errors > 100, "{errors}");
+}
+
 /// A run of residuals of every size reads what the plain reader does, up to the last bit and past
 /// it, and the checksum in steps of sixteen bytes is the one bit by bit.
 #[test]
@@ -504,7 +543,7 @@ fn noise_is_no_stream() {
             d.substreams = [s.clone(), s.clone()];
             let format = d.format.unwrap();
             let _ = d.segment(0, &noise[noise.len() / 2..], false, &format, None);
-            out.resize(40 * 6, 0);
+            out.resize(40 * 6 + SPARE, 0);
             let _ = d.segment(1, &noise[4..], false, &format, Some(&mut out));
             let _ = s.header(&mut Bits::new(&noise));
         }
