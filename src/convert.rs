@@ -778,11 +778,43 @@ fn encode_wavpack(dec: &mut Decoder, pump: &mut Pump, s: &Settings, fields: &Fie
     let mut enc = crate::wavpack::Encoder::new(file, layout, channel_mask(layout), bits, pump.rate, s.quality)?;
     pump.run(dec, &mut |samples| enc.write(samples), cancel, progress)?;
     enc.finish()?;
+    tag_wavpack(fields, tmp)
+}
+
+fn tag_wavpack(fields: &Fields, tmp: &Path) -> Result<()> {
     let tags: Fields = tags::writable_fields(fields).map(|(k, v)| (k.clone(), v.clone())).collect();
     if !tags.is_empty() {
         tags::write_wavpack(tmp.to_str().context("invalid output path")?, &Fields::new(), &tags)?;
     }
     Ok(())
+}
+
+/// Whether the settings leave the audio as it is.
+fn unchanged(s: &Settings) -> bool {
+    s.bits.is_none() && s.rate.is_none() && s.layout.is_none() && s.input_gain == InputGain::Off
+}
+
+/// Write a track's DSD to the file `tmp` as DSD in WavPack. `progress` gets the seconds done.
+fn encode_dsd(dsd: &mut crate::dsdsrc::Dsd, s: &Settings, fields: &Fields, tmp: &Path, cancel: &AtomicBool, progress: &dyn Fn(f64)) -> Result<()> {
+    let file = std::fs::File::create(tmp).with_context(|| format!("create {}", tmp.display()))?;
+    let layout = match dsd.chmap[..] {
+        [-1] => vec![2],
+        [-1, -1] => vec![0, 1],
+        _ => dsd.chmap.clone(),
+    };
+    // The modes above Normal use the filter; WavPack has only these two for DSD.
+    let mut enc = crate::wavpack::DsdEncoder::new(file, &layout, channel_mask(&layout), dsd.rate, s.quality >= 2)?;
+    let mut done = 0;
+    while let Some(data) = dsd.next()? {
+        if cancel.load(Ordering::Relaxed) {
+            bail!("cancelled");
+        }
+        enc.write(&data)?;
+        done += data.len() / dsd.channels;
+        progress(done as f64 / dsd.rate as f64);
+    }
+    enc.finish()?;
+    tag_wavpack(fields, tmp)
 }
 
 /// Convert one track. Returns the output file and any notes. `taken` holds the output files
@@ -805,6 +837,31 @@ fn convert(t: &Track, s: &Settings, taken: &std::sync::Mutex<HashSet<PathBuf>>, 
     static PART: AtomicUsize = AtomicUsize::new(0);
     let part = PART.fetch_add(1, Ordering::Relaxed);
     let tmp = dir.join(format!(".{}.barfoo-part{part}.{}", out.file_stem().unwrap_or_default().to_string_lossy(), s.codec.ext()));
+
+    let duration = if t.end > t.start { t.end - t.start } else { t.duration }.max(0.001);
+    let last = std::cell::Cell::new(0.0);
+    let report = |seconds: f64| {
+        let at = (seconds / duration).min(1.0);
+        if at - last.get() >= 0.01 {
+            progress(at);
+            last.set(at);
+        }
+    };
+    let place = |made: Result<()>| -> Result<()> {
+        if let Err(e) = made {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+        std::fs::rename(&tmp, &out).with_context(|| format!("move into place: {}", out.display()))?;
+        progress(1.0);
+        Ok(())
+    };
+    if s.codec == Codec::WavPack && unchanged(s) {
+        if let Some(mut dsd) = crate::dsdsrc::Dsd::open(t)? {
+            place(encode_dsd(&mut dsd, s, &fields, &tmp, cancel, &report))?;
+            return Ok((out, "kept as DSD".into()));
+        }
+    }
 
     let mut dec = Decoder::open(&t.path, t.subtrack)?;
     dec.set_range(t.start, t.end)?;
@@ -836,26 +893,13 @@ fn convert(t: &Track, s: &Settings, taken: &std::sync::Mutex<HashSet<PathBuf>>, 
     if pump.float {
         fields.retain(|k, _| !k.starts_with("replaygain_"));
     }
-    let duration = if t.end > t.start { t.end - t.start } else { t.duration }.max(0.001);
-    let last = std::cell::Cell::new(0.0);
-    let report = |done: u64| {
-        let at = (done as f64 / fmt.rate as f64 / duration).min(1.0);
-        if at - last.get() >= 0.01 {
-            progress(at);
-            last.set(at);
-        }
-    };
+    let report = |done: u64| report(done as f64 / fmt.rate as f64);
     let made = match (s.codec, lossy_spec(s.codec, s.quality, pump.out_ch)) {
         (Codec::Flac, _) => encode_flac(&mut dec, &mut pump, s.quality, &fields, &tmp, cancel, &report),
         (_, Some(spec)) => encode_lossy(&mut dec, &mut pump, spec, &fields, &tmp, cancel, &report),
         _ => encode_wavpack(&mut dec, &mut pump, s, &fields, &tmp, cancel, &report),
     };
-    if let Err(e) = made {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
-    std::fs::rename(&tmp, &out).with_context(|| format!("move into place: {}", out.display()))?;
-    progress(1.0);
+    place(made)?;
     let mut notes = p.notes;
     notes.extend(gain_note);
     if pump.q.clipped > 0 {

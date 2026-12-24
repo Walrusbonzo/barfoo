@@ -3,7 +3,8 @@
 //! `Dsd51` presents a 3.0, 4.0 or 5.0 DSD64 file (DSF or DFF) as 5.1 by inserting silent
 //! channels, because the renderer plays native multichannel DSD only as 5.1.
 //! `DsfStream` does the same packaging for sources that come as SACD-style frames: SACD ISO
-//! tracks and DST-compressed DFF files, with DST unpacked back to the original DSD bits.
+//! tracks and DST-compressed DFF files, with DST unpacked back to the original DSD bits, and for
+//! DSD in WavPack, cut into frames of that size.
 
 use anyhow::{bail, Result};
 use crate::vfs::File;
@@ -237,6 +238,8 @@ enum Frames {
     Sacd { frames: crate::sacd::TrackFrames, dst: Option<crate::dst::DstFrames> },
     /// DST-compressed DFF: (file offset, length) of every frame.
     DffDst { file: File, index: Vec<(u64, u32)>, dst: crate::dst::DstFrames },
+    /// `held`: what is decoded from byte `at` of each channel on.
+    WavPack { file: Box<crate::wavpack::Decoder>, held: Vec<u8>, at: u64 },
 }
 
 /// A frame as the source has it.
@@ -264,6 +267,23 @@ impl Frames {
                 }
                 _ => Stored::Missing,
             },
+            Frames::WavPack { file, held, at } => {
+                let ch = file.fmt.channels as usize;
+                let (from, need) = (index * FRAME as u64, FRAME * ch);
+                let have = *at + (held.len() / ch) as u64;
+                if from < *at || from > have {
+                    file.seek(from as f64 / file.fmt.rate as f64)?;
+                    held.clear();
+                } else {
+                    held.drain(..(from - *at) as usize * ch);
+                }
+                *at = from;
+                while held.len() < need && file.read()? {
+                    held.extend_from_slice(&file.dsd);
+                }
+                // Each damaged part counts once, though its silence may be several frames.
+                if file.damage().is_empty() { Stored::Dsd(held[..need.min(held.len())].to_vec()) } else { Stored::Missing }
+            }
         })
     }
 
@@ -271,6 +291,7 @@ impl Frames {
         match self {
             Frames::Sacd { dst, .. } => dst.as_mut(),
             Frames::DffDst { dst, .. } => Some(dst),
+            Frames::WavPack { .. } => None,
         }
     }
 }
@@ -344,8 +365,8 @@ impl Drop for DsfStream {
 }
 
 impl DsfStream {
-    /// Some when the track can be sent as native DSD: an SACD ISO track or a DST-compressed
-    /// DFF, at DSD64, in stereo or with 3 to 6 channels.
+    /// Some when the track can be sent as native DSD: an SACD ISO track, a DST-compressed
+    /// DFF or DSD in WavPack, at DSD64, in stereo or with 3 to 6 channels.
     pub fn open(path: &str, subtrack: u32) -> Result<Option<Self>> {
         Self::open_span(path, subtrack, subtrack)
     }
@@ -368,6 +389,14 @@ impl DsfStream {
             let Some((file, index, ch)) = dff_dst_index(path)? else { return Ok(None) };
             let frames = index.len() as u64;
             (Frames::DffDst { file, index, dst: crate::dst::DstFrames::new(ch, FRAME) }, ch, 0, frames * FRAME as u64)
+        } else if lower.ends_with(".wv") {
+            let Some(file) = crate::wavpack::Decoder::open(path)?.filter(|w| w.is_dsd && w.fmt.rate * 8 == 2_822_400) else { return Ok(None) };
+            let ch = file.fmt.channels as usize;
+            // Channels that are what the DSF would say they are.
+            let speakers = |s: &[usize]| s.iter().map(|&i| i as i32).eq(file.fmt.chmap.iter().copied());
+            let matches = if ch == 2 { speakers(&[0, 1]) } else { slots(ch).is_some_and(speakers) };
+            let (Some(total), true) = (file.frames(), matches) else { return Ok(None) };
+            (Frames::WavPack { file: Box::new(file), held: Vec::new(), at: 0 }, ch, 0, total)
         } else {
             return Ok(None);
         };
@@ -393,7 +422,7 @@ impl DsfStream {
         HEADER as u64 + self.total.div_ceil(BLOCK as u64) * (self.out_ch * BLOCK) as u64
     }
 
-    /// Source frame `index` as plain DSD (an SACD area's timecode, or a DFF's frame number);
+    /// Source frame `index` as plain DSD (an SACD area's timecode, or another file's frame number);
     /// silence if it cannot be read or unpacked.
     fn fetch(&mut self, index: u64) -> Result<()> {
         if self.cached.as_ref().is_some_and(|c| c.0 == index) {
@@ -654,6 +683,38 @@ mod tests {
         let mut out = Vec::new();
         s.write_range(0, s.len(), &mut out).unwrap();
         assert!(out[HEADER..] == stereo_dsf(byte)[..], "the frame's audio");
+    }
+
+    #[test]
+    fn dsd_in_wavpack_goes_out_as_it_is() {
+        for (layout, len) in [(&[0, 1][..], 100_001), (&[0, 1, 2, 4, 5], 60_000)] {
+            let ch = layout.len();
+            let data: Vec<u8> = (0..len * ch as u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8).collect();
+            let file = Temp::new(&format!("dsd-{ch}.wv"), b"");
+            let mask = layout.iter().fold(0, |m, i| m | 1 << i);
+            let mut e = crate::wavpack::DsdEncoder::new(std::fs::File::create(&file.0).unwrap(), layout, mask, 352_800, false).unwrap();
+            e.write(&data).unwrap();
+            e.finish().unwrap();
+            let mut s = DsfStream::open(&file.path(), 0).unwrap().expect("sent as DSD");
+            let out_ch = if ch == 2 { 2 } else { 6 };
+            assert_eq!(s.channels(), (ch, out_ch));
+            let mut want = s.header.clone();
+            let slot: &[usize] = if ch == 2 { &[0, 1] } else { slots(ch).unwrap() };
+            for group in data.chunks(BLOCK * ch) {
+                let mut blocks = vec![SILENCE; BLOCK * out_ch];
+                for (i, b) in group.iter().enumerate() {
+                    blocks[slot[i % ch] * BLOCK + i / ch] = b.reverse_bits();
+                }
+                want.extend(blocks);
+            }
+            assert_eq!(s.len(), want.len() as u64);
+            // All of it, then parts, back and forth.
+            for (from, to) in [(0, want.len()), (150_000, 160_000), (5_000, 50_001), (50, 200), (want.len() - 9_000, want.len())] {
+                let mut out = Vec::new();
+                s.write_range(from as u64, to as u64, &mut out).unwrap();
+                assert!(out == want[from..to], "{ch} channels, {from}..{to}");
+            }
+        }
     }
 
     #[test]

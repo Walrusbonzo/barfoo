@@ -323,7 +323,7 @@ impl Group {
 
 /// What a track decodes to, going by its details in the playlist.
 fn decoded(t: &Track) -> (u32, u8, u16) {
-    if dsd(&t.codec) {
+    if dsd(&t.codec) || t.is_dsd_wavpack() {
         let rate = if t.rate % 44100 == 0 { crate::config::DSD_PCM_RATE } else { 192_000 };
         return (rate, 24, t.channels);
     }
@@ -342,6 +342,7 @@ fn group(tracks: Vec<Track>) -> Vec<Group> {
         let dsf = match extension(&t.path).as_str() {
             "iso" if dsd(&t.codec) && (2..=6).contains(&t.channels) => Some(wide),
             "dff" if t.codec == "dst" && (2..=6).contains(&t.channels) => Some(wide),
+            "wv" if t.is_dsd_wavpack() && t.rate == 352_800 && (2..=6).contains(&t.channels) => Some(wide),
             "dsf" | "dff" if t.rate == 352_800 && (3..=5).contains(&t.channels) => Some(6),
             _ => None,
         };

@@ -18,7 +18,7 @@ FFmpeg shared libraries (`libavcodec`, `libavformat`, `libavutil`, `libswresampl
 
 ## What FFmpeg decodes vs what barfoo does itself
 
-FFmpeg does all ordinary codec decoding and demuxing except FLAC and lossless integer WavPack PCM: ALAC, APE, TTA, TAK, WMA
+FFmpeg does all ordinary codec decoding and demuxing except FLAC, and WavPack with lossless integer PCM or DSD: ALAC, APE, TTA, TAK, WMA
 Lossless, PCM; MP3, AAC, Vorbis, Opus, Musepack, WMA; AC-3, E-AC-3, DTS/DTS-HD (`dca`),
 TrueHD, MLP, DSD, DST; containers such as Matroska, MP4, Ogg, DSF/DFF. Its spdif muxer builds
 the IEC 61937 bursts for HDMI passthrough ([src/spdif.rs](src/spdif.rs)).
@@ -27,7 +27,7 @@ barfoo's own code covers what FFmpeg doesn't:
 
 | Area | barfoo | FFmpeg |
 |---|---|---|
-| WavPack | Lossless integer PCM playback and conversion ([src/wavpack](src/wavpack/mod.rs)), APEv2 via lofty | Hybrid, floating point and DSD playback |
+| WavPack | Lossless integer PCM and DSD, playback and conversion ([src/wavpack](src/wavpack/mod.rs)), APEv2 via lofty | Hybrid and floating point playback; DSD to PCM |
 | FLAC | Decoder, encoder and tag editor ([src/flac](src/flac/mod.rs), [src/flacsrc.rs](src/flacsrc.rs)) | Takes Ogg, Matroska and MP4 apart |
 | SACD ISO | TOC, areas, disc text, DSD/DST frame extraction ([src/sacd.rs](src/sacd.rs)) | DSD to PCM |
 | DST | Own decoder ported from libdstdec, the default ([src/dst.rs](src/dst.rs)) | Its `dst` decoder exists but isn't used by default |
@@ -118,8 +118,8 @@ a narrower set than FFmpeg can decode.
 
 ## WavPack ([src/wavpack](src/wavpack/mod.rs))
 
-- barfoo's own port of WavPack 5.9.0 for lossless integer PCM, decoding and encoding. Hybrid
-  (`.wvc` too), floating point and DSD files still go to FFmpeg. Next in line: DSD, then hybrid.
+- barfoo's own port of WavPack 5.9.0 for lossless integer PCM and DSD, decoding and encoding. Hybrid
+  (`.wvc` too) and floating point files still go to FFmpeg. Next in line: hybrid.
   Keep the file headers; the licence is `COPYING.WavPack`.
 - The encoder's files are those of `wavpack --no-threads`, byte for byte, in all six qualities.
   Without that option `wavpack` 5.9 uses several threads, which changes its output.
@@ -169,6 +169,24 @@ a narrower set than FFmpeg can decode.
   last results, so wider vectors don't help it.
 - On ARM the encoder's MD5 isn't woven into the prediction loop. Not run on a Zen 2 or Windows, and
   its speed there isn't known.
+
+### DSD in WavPack ([src/wavpack/dsd.rs](src/wavpack/dsd.rs))
+
+- Unpacked here; FFmpeg's DSD decoder makes PCM of it, as for SACD, with the same samples as when FFmpeg did
+  both. A track holding it is listed as 8-bit at 352,800 Hz or more: `Track::is_dsd_wavpack`.
+- Files are those of `wavpack --no-threads -m` for a DFF, without and with `-h`, but for the total length,
+  which only the first block has here (and so the checksums). `reference_dsd` holds their MD5s.
+- The converter keeps DSD as DSD when the target is WavPack and bits, rate, channels and gain are all left as the
+  source's; anything else makes PCM. Its two higher qualities take the high mode. [src/dsdsrc.rs](src/dsdsrc.rs) reads
+  the DSD: SACD ISO, DSF, DFF (DST too) and WavPack.
+- Over DLNA, DSD64 with 2 to 6 channels goes out as DSF (`Frames::WavPack` in dsdpad.rs), not from cue sheets.
+- A damaged block is silence (0x69) for its whole length, as `wvunpack` has it, so more is reported than by FFmpeg.
+- Plain Rust for every processor: no assembly yet. The encoder's filters run ahead of its range coder, 64 bytes at a
+  time; when a block is given up as too big, they must stop where WavPack's do (the noise in `reference_dsd`).
+- One thread, DSD64 stereo made up by a modulator, multiples of real time, codec alone (2026-12-24), fast / high:
+  Zen 4 decoding 156 / 36, encoding 283 / 34; A76 111 / 20 and 156 / 19; A55 44 / 7 and 46 / 7. The official
+  programs on the Zen 4, reading and writing files included: 117 / 30 and 215 / 31.
+- Not tried on a real SACD, a real renderer, a Zen 2 or Windows.
 
 ## MP3 and AAC encoding ([src/lossy.rs](src/lossy.rs))
 

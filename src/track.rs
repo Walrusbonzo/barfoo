@@ -37,6 +37,12 @@ pub struct Track {
 }
 
 impl Track {
+    /// DSD in a WavPack file: listed as 8-bit samples at the rate of the DSD's bytes, which no
+    /// PCM is.
+    pub fn is_dsd_wavpack(&self) -> bool {
+        self.codec == "wavpack" && self.bits == 8 && self.rate >= 352_800
+    }
+
     pub fn display_title(&self) -> String {
         if !self.title.is_empty() {
             return self.title.clone();

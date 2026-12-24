@@ -115,7 +115,7 @@ fn damage_and_fallback() {
     let file = Fixture::new("wv-damage");
     file.encode(&[0; 100], &[2], 16, 1);
     let mut bytes = fs::read(&file.0).unwrap();
-    for flag in [super::DSD, super::HYBRID, super::FLOAT] {
+    for flag in [super::HYBRID, super::FLOAT] {
         let mut copy = bytes.clone();
         copy[24..28].copy_from_slice(&flag.to_le_bytes());
         // The checksum is the block's last four bytes, after a field header of two.
@@ -227,7 +227,8 @@ fn the_stored_md5_is_that_of_the_samples() {
     for v in &samples {
         h.update(&v.to_le_bytes()[1..]);
     }
-    assert_eq!(super::stored_md5(file.0.to_str().unwrap()), Some((h.finalize(), 24)));
+    let stored = super::stored_md5(file.0.to_str().unwrap()).unwrap();
+    assert_eq!((stored.md5, stored.order), (h.finalize(), super::Order::Pcm(24)));
 }
 
 #[test]
@@ -305,5 +306,190 @@ fn checksums_by_eights_match_the_plain_ones() {
         assert_eq!(super::sum_frames::<2>(u32::MAX, &frames[..n]), stereo);
         let mono = super::sum3(u32::MAX, frames[..n].iter().map(|v| v[0] as u32));
         assert_eq!(super::sum_frames::<1>(u32::MAX, &frames[..n]), mono);
+    }
+}
+
+/// Something like music as DSD: a slow wave through a one-bit modulator, `ch` channels in turn.
+fn dsd(len: usize, ch: usize) -> Vec<u8> {
+    let mut x = 1u32;
+    let mut state = vec![[0i64; 3]; ch];
+    let mut out = Vec::with_capacity(len * ch);
+    for _ in 0..len {
+        for (c, s) in state.iter_mut().enumerate() {
+            let mut byte = 0;
+            for _ in 0..8 {
+                x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+                // A resonator by integers only, so that every machine makes the same.
+                s[0] += s[1] >> 9;
+                s[1] -= (s[0] >> 9) + if s[0] == 0 && s[1] == 0 { 200_000 + c as i64 } else { 0 };
+                let bit = s[2] + s[0] + (x >> 20) as i64 >= 0;
+                s[2] += s[0] - if bit { 1 << 20 } else { -(1 << 20) };
+                byte = byte << 1 | bit as u8;
+            }
+            out.push(byte);
+        }
+    }
+    out
+}
+
+fn encode_dsd(file: &Fixture, data: &[u8], layout: &[i32], rate: u32, high: bool) {
+    let mask = layout.iter().fold(0, |m, &i| m | 1 << i);
+    let mut e = super::DsdEncoder::new(File::create(&file.0).unwrap(), layout, mask, rate, high).unwrap();
+    for part in data.chunks(4099 * layout.len()) {
+        e.write(part).unwrap();
+    }
+    e.finish().unwrap();
+}
+
+fn all_dsd(d: &mut Decoder) -> Vec<u8> {
+    let mut got = Vec::new();
+    while d.read().unwrap() {
+        assert_eq!(d.at(), (got.len() / d.fmt.channels as usize) as f64 / d.fmt.rate as f64);
+        got.append(&mut d.dsd);
+    }
+    got
+}
+
+#[test]
+fn dsd_comes_back_as_it_was() {
+    let file = Fixture::new("wv-dsd");
+    let noise = |n: u32| (0..n).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8).collect::<Vec<_>>();
+    let one = dsd(100_000, 1);
+    let same: Vec<u8> = one.iter().flat_map(|&b| [b, b]).collect();
+    // Lengths about each change of the fast mode's tables, too short ones, and an odd one.
+    let mut cases: Vec<(Vec<u8>, &[i32], u32)> = [1, 139, 140, 279, 280, 861, 2499, 2500, 6999, 7001, 14_000, 66_151]
+        .map(|n| (dsd(n, 2), &[0, 1][..], 352_800))
+        .into();
+    cases.push((one, &[2], 352_800));
+    cases.push((same, &[0, 1], 352_800));
+    cases.push((dsd(90_000, 6), &[0, 1, 2, 3, 4, 5], 352_800));
+    cases.push((dsd(90_000, 5), &[0, 1, 2, 4, 5], 705_600));
+    cases.push((dsd(90_000, 2), &[0, 1], 384_000));
+    // A rate that is none of WavPack's own, and bytes that can't be made smaller.
+    cases.push((noise(200_000), &[0, 1], 350_003));
+    cases.push((vec![0x69; 200_000], &[0, 1], 352_800));
+    for (data, layout, rate) in &cases {
+        for high in [false, true] {
+            let what = format!("{} bytes, {} channels, high {high}", data.len(), layout.len());
+            encode_dsd(&file, data, layout, *rate, high);
+            let mut d = file.open();
+            assert!(d.is_dsd, "{what}");
+            assert_eq!((d.fmt.rate, d.fmt.bits, &d.fmt.chmap[..]), (*rate, 1, *layout), "{what}");
+            assert_eq!(d.frames(), Some((data.len() / layout.len()) as u64));
+            assert!(all_dsd(&mut d) == *data, "{what}");
+            assert!(d.damage().is_empty());
+            let stored = super::stored_md5(file.0.to_str().unwrap()).unwrap();
+            let mut h = crate::flac::Md5::new();
+            h.update(data);
+            assert_eq!((stored.md5, stored.order), (h.finalize(), super::Order::Dff));
+        }
+    }
+}
+
+#[test]
+fn reference_dsd() {
+    use md5::{Digest, Md5};
+    // WavPack 5.9.0 --no-threads -m, without and with -h, of the same audio in a DFF. Its files
+    // were the same but for the length, which it has in every block when it knows it.
+    let golden = [
+        ["d520d0d74f0c0c360dd23935501ca7bc", "1c99695718bd4e32aea6fcef80c044c5"],
+        ["808e59cdce7341937a82baa5d35bda57", "a163be7fe6d5582d0e7e4fb4cdc5ecc6"],
+        ["084d14a3be27274afea7e51eb5b238e2", "cca03f85812e82067828ce8a28ba6d51"],
+        ["02b07f950ab89160890dba6801d2a4f8", "d6ea93dca26b75c3484ba965f08dfbd7"],
+    ];
+    let file = Fixture::new("wv-dsd-reference");
+    // Noise in the middle, which can't be made smaller: the high mode gives up inside a block, and
+    // goes on in the next from where it was.
+    let mut noisy = dsd(150_001, 2);
+    let mut x = 9u32;
+    for b in &mut noisy[60_000..200_000] {
+        x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+        *b = (x >> 24) as u8;
+    }
+    for ((data, layout), golden) in [(dsd(150_001, 2), &[0, 1][..]), (noisy, &[0, 1]), (dsd(150_000, 1), &[2]), (dsd(100_000, 6), &[0, 1, 2, 3, 4, 5])].into_iter().zip(golden) {
+        for (high, golden) in [false, true].into_iter().zip(golden) {
+            encode_dsd(&file, &data, layout, 352_800, high);
+            let bytes = fs::read(&file.0).unwrap();
+            assert_eq!(format!("{:x}", Md5::digest(bytes)), golden, "{} channels, high {high}", layout.len());
+        }
+    }
+}
+
+#[test]
+fn damaged_dsd_is_silence_and_the_rest_keeps_its_time() {
+    let file = Fixture::new("wv-dsd-lost");
+    let data = dsd(200_000, 2);
+    for (high, frames) in [(false, 44_100), (true, 22_050)] {
+        encode_dsd(&file, &data, &[0, 1], 352_800, high);
+        let whole = fs::read(&file.0).unwrap();
+        let marks: Vec<_> = (0..whole.len() - 4).filter(|&i| &whole[i..i + 4] == b"wvpk").collect();
+        for (at, bit) in [(900, 1), (60, 8), (5, 64), (0, 1)] {
+            let mut bytes = whole.clone();
+            bytes[marks[2] + at] ^= bit;
+            fs::write(&file.0, &bytes).unwrap();
+            let mut d = file.open();
+            let got = all_dsd(&mut d);
+            assert!(!d.damage().is_empty());
+            let mut expected = data.clone();
+            expected[2 * frames * 2..3 * frames * 2].fill(super::DSD_SILENCE);
+            assert!(got == expected, "high {high}, byte {at}");
+        }
+    }
+}
+
+/// Damage that the block's own checksum doesn't tell of mustn't stop the program.
+#[test]
+fn damaged_dsd_fields_are_errors() {
+    let data = dsd(20_000, 2);
+    let mut x = 5u32;
+    for high in [false, true] {
+        let mut field = Vec::new();
+        let crc = super::dsd::Packer::default().pack(&data, 2, 2, high, &mut field);
+        let mut out = vec![0; data.len()];
+        assert!(super::dsd::read(&field, &mut out, 2).unwrap() == crc && out == data);
+        for _ in 0..300 {
+            let mut bad = field.clone();
+            for _ in 0..3 {
+                x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+                // Half of them near the start, where the tables are.
+                let to = if x & 1 == 0 { 64 } else { bad.len() };
+                bad[(x >> 8) as usize % to] ^= (x >> 1) as u8 | 1;
+            }
+            x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+            if x >> 30 == 0 {
+                bad.truncate((x >> 4) as usize % field.len());
+            }
+            if let Ok(sum) = super::dsd::read(&bad, &mut out, 2) {
+                assert!(sum != crc || out == data);
+            }
+        }
+    }
+}
+
+#[test]
+fn dsd_playback_and_seek_through_barfoo() {
+    crate::decode::init();
+    let file = Fixture::new("wv-dsd-playback");
+    encode_dsd(&file, &dsd(400_000, 2), &[0, 1], 352_800, false);
+    let track = crate::track::Track { path: file.0.to_string_lossy().into_owned(), ..Default::default() };
+    let rest = |stream: &mut crate::decode::Stream| {
+        let mut got = Vec::new();
+        while let Some(chunk) = stream.next().unwrap() {
+            got.extend(chunk.data);
+        }
+        got
+    };
+    let mut stream = crate::decode::Stream::open(&track, &[]).unwrap();
+    let rate = stream.fmt().rate as usize;
+    let whole = rest(&mut stream);
+    assert_eq!(whole.len() / 2, 400_000 * rate / 352_800);
+    for start in [30_000, 100_001, 5_000, 190_000] {
+        stream.seek(start as f64 / rate as f64).unwrap();
+        let got = rest(&mut stream);
+        let from = &whole[2 * start..];
+        assert_eq!(got.len(), from.len());
+        // The filters have settled: at most the last bit of 24 differs.
+        let most = got.iter().zip(from).map(|(a, b)| (a >> 8).abs_diff(b >> 8)).max();
+        assert!(most <= Some(1), "{start}: {most:?}");
     }
 }

@@ -516,4 +516,28 @@ mod tests {
         assert_eq!(frames, [(76, 1000)]);
         assert_eq!(found, Some(76));
     }
+
+    /// The converter's DSD reader gives a track its whole length: frames that are missing or cut
+    /// short are filled with silence, so that the rest keeps its time.
+    #[test]
+    fn plain_dsd_keeps_its_time() {
+        let sector = |time, len| {
+            let mut s = audio(Some(time), len);
+            s[6..6 + len].fill(0x35);
+            s
+        };
+        let img = image("raw-dsd", 1000, 600, 999, &[(600, sector(0, 1000)), (601, sector(1, 900)), (602, sector(5, 1000))]);
+        let t = crate::track::Track { path: img.0.clone(), subtrack: 1, ..Default::default() };
+        let mut dsd = crate::dsdsrc::Dsd::open(&t).unwrap().unwrap();
+        let mut all = Vec::new();
+        while let Some(data) = dsd.next().unwrap() {
+            all.extend(data);
+        }
+        let frame = 4704 * 2;
+        let mut expected = vec![0x69; 750 * frame];
+        for (at, len) in [(0, 1000), (1, 900), (5, 1000)] {
+            expected[at * frame..at * frame + len].fill(0x35);
+        }
+        assert!(all == expected, "{}", all.len());
+    }
 }

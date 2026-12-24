@@ -38,9 +38,9 @@ fn wav_header(channels: u16, rate: u32, bits: u8, mask: u32, frames: u64) -> Vec
     h
 }
 
-fn field(block: &mut Vec<u8>, id: u8, data: &[u8]) {
+pub(super) fn field(block: &mut Vec<u8>, id: u8, data: &[u8]) {
     let words = data.len().div_ceil(2);
-    let large = words > 255 || matches!(id, 10 | 12);
+    let large = words > 255 || matches!(id, 10 | 12 | 14);
     block.push(id | ((data.len() as u8 & 1) << 6) | if large { 128 } else { 0 });
     block.extend_from_slice(&words.to_le_bytes()[..if large { 3 } else { 1 }]);
     block.extend_from_slice(data);
@@ -49,7 +49,7 @@ fn field(block: &mut Vec<u8>, id: u8, data: &[u8]) {
     }
 }
 #[inline(never)]
-fn seal(block: &mut Vec<u8>, total: u64) {
+pub(super) fn seal(block: &mut Vec<u8>, total: u64) {
     let size = (block.len() - 2) as u32;
     block[4..8].copy_from_slice(&size.to_le_bytes());
     if total == 0 {
@@ -61,7 +61,7 @@ fn seal(block: &mut Vec<u8>, total: u64) {
     let sum = super::sum_words(u32::MAX, block);
     field(block, 47, &sum.to_le_bytes());
 }
-fn header(index: u64, frames: usize, flags: u32, crc: u32) -> Vec<u8> {
+pub(super) fn header(index: u64, frames: usize, flags: u32, crc: u32) -> Vec<u8> {
     let mut b = b"wvpk".to_vec();
     for x in [
         0,
@@ -75,6 +75,38 @@ fn header(index: u64, frames: usize, flags: u32, crc: u32) -> Vec<u8> {
         b.extend_from_slice(&x.to_le_bytes());
     }
     b
+}
+
+/// How many channels go into each stream: two where they are a pair of speakers, else one.
+pub(super) fn pairs(layout: &[i32]) -> Vec<usize> {
+    let mut sizes = Vec::new();
+    let mut rest = layout;
+    while !rest.is_empty() {
+        let n = if matches!(
+            rest,
+            [0, 1, ..] | [4, 5, ..] | [6, 7, ..] | [9, 10, ..] | [12, 14, ..] | [15, 17, ..]
+        ) {
+            2
+        } else {
+            1
+        };
+        sizes.push(n);
+        rest = &rest[n..];
+    }
+    sizes
+}
+/// What the field for the speakers holds; None for plain mono and stereo.
+pub(super) fn layout_field(channels: usize, mask: u32) -> Option<Vec<u8>> {
+    let usual = match channels {
+        1 => 4,
+        2 => 3,
+        _ => u32::MAX,
+    };
+    (mask != usual).then(|| {
+        let mut layout = vec![channels as u8];
+        layout.extend_from_slice(&mask.to_le_bytes()[..(32 - mask.leading_zeros()).div_ceil(8) as usize]);
+        layout
+    })
 }
 
 #[derive(Default)]
@@ -245,22 +277,12 @@ impl Stream {
         if flags & INT32 != 0 {
             field(&mut b, 9, &info);
         }
+        if enc.rate_code == 15 {
+            field(&mut b, 39, &enc.rate.to_le_bytes()[..3]);
+        }
         if flags & FIRST != 0 {
-            if enc.mask
-                != match enc.channels {
-                    1 => 4,
-                    2 => 3,
-                    _ => u32::MAX,
-                }
-            {
-                let mut layout = vec![enc.channels as u8];
-                layout.extend_from_slice(
-                    &enc.mask.to_le_bytes()[..(32 - enc.mask.leading_zeros()).div_ceil(8) as usize],
-                );
+            if let Some(layout) = layout_field(enc.channels, enc.mask) {
                 field(&mut b, 13, &layout);
-            }
-            if enc.rate_code == 15 {
-                field(&mut b, 39, &enc.rate.to_le_bytes()[..3]);
             }
             if index == 0 {
                 let mode = [2, 0, 8, 24, 8, 24][enc.quality];
@@ -321,23 +343,7 @@ impl Encoder {
                 && (1..=1_536_000).contains(&rate),
             "invalid WavPack format"
         );
-        let mut streams = Vec::new();
-        let mut rest = layout;
-        while !rest.is_empty() {
-            let n = if matches!(
-                rest,
-                [0, 1, ..] | [4, 5, ..] | [6, 7, ..] | [9, 10, ..] | [12, 14, ..] | [15, 17, ..]
-            ) {
-                2
-            } else {
-                1
-            };
-            streams.push(Stream {
-                channels: n,
-                ..Default::default()
-            });
-            rest = &rest[n..];
-        }
+        let streams = pairs(layout).into_iter().map(|channels| Stream { channels, ..Default::default() }).collect();
         let rate_code = super::RATES.iter().position(|&r| r == rate).unwrap_or(15) as u32;
         let mut divisor = if quality >= 2 { 2 } else { 4 };
         while rate % divisor != 0 {

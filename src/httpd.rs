@@ -102,7 +102,7 @@ enum Delivery {
     Original(&'static str),
     /// 3.0, 4.0 or 5.0 DSD64 presented as 5.1 DSF, the added channels silent (still native DSD).
     Dsd51,
-    /// SACD ISO track or DST-compressed DFF, sent as native DSD in a DSF built on the fly;
+    /// SACD ISO track, DST-compressed DFF or DSD in WavPack, sent as native DSD in a DSF built on the fly;
     /// for an SACD, running on to track `last` of the same area.
     Dsf { last: u32 },
     /// Decoded and streamed as WAV.
@@ -308,9 +308,13 @@ impl Server {
                 }
                 Err(_) => how.to_string(),
             },
-            // DSD built into a DSF on the fly (from an SACD image or a DST file).
+            // DSD built into a DSF on the fly (from an SACD image, a DST file or WavPack).
             Delivery::Dsf { .. } => {
-                let what = if track.codec == "dst" { "DST unpacked to plain DSD, sent as DSF" } else { "native DSD, sent as DSF" };
+                let what = match track.codec.as_str() {
+                    "dst" => "DST unpacked to plain DSD, sent as DSF",
+                    "wavpack" => "WavPack unpacked to plain DSD, sent as DSF",
+                    _ => "native DSD, sent as DSF",
+                };
                 let (i, o) = dsf_channels.unwrap_or((track.channels as usize, track.channels as usize));
                 format!("{what} | DSD64 (2.8224 MHz) | 1 bit | {}", dsd_layout(i, o))
             }
@@ -389,8 +393,8 @@ fn as_dsf(track: &Track, last: u32) -> Option<Choice> {
     {
         return Some((Delivery::Dsd51, Some((track.channels as usize, 6))));
     }
-    // SACD ISO tracks and DST-compressed DFF files: unpacked to plain DSD, not to PCM.
-    if crate::config::DLNA_NATIVE_DSD && (ext == "iso" || (ext == "dff" && track.codec == "dst")) {
+    // SACD ISO tracks, DST-compressed DFF files and DSD in WavPack: unpacked to plain DSD, not to PCM.
+    if crate::config::DLNA_NATIVE_DSD && (ext == "iso" || (ext == "dff" && track.codec == "dst") || (track.is_dsd_wavpack() && track.start == 0.0 && track.end == 0.0)) {
         let dsf = crate::dsdpad::DsfStream::open(&track.path, track.subtrack).ok().flatten()?;
         let last = if ext == "iso" && last > track.subtrack { last } else { track.subtrack };
         return Some((Delivery::Dsf { last }, Some(dsf.channels())));

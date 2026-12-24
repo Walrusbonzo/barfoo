@@ -1,8 +1,10 @@
-//! Native integer PCM codec based on WavPack 5.9.0, open_utils.c and unpack.c.
+//! Native codec for integer PCM and DSD, based on WavPack 5.9.0, open_utils.c and unpack.c.
 //! Copyright (c) 1998 - 2025 David Bryant. See COPYING.WavPack.
+mod dsd;
 mod encode;
 mod search;
 mod specs;
+pub use dsd::Encoder as DsdEncoder;
 pub use encode::Encoder;
 mod predict;
 mod wave;
@@ -347,6 +349,31 @@ fn pack_pcm<const BYTES: usize>(pcm: &[i32], raw: &mut Vec<u8>) {
     }
 }
 
+/// Eight samples of DSD that are silence.
+pub const DSD_SILENCE: u8 = 0x69;
+
+/// Decodes a block of DSD into its channels' places in `out`.
+fn decode_dsd(b: &Block, out: &mut [u8], stride: usize, plain: &mut Vec<u8>) -> Result<()> {
+    let h = &b.h;
+    let n = if h.flags & (MONO | FALSE_STEREO) != 0 { 1 } else { 2 };
+    let whole = n == stride;
+    plain.clear();
+    plain.resize(if whole { 0 } else { h.frames * n }, 0);
+    let dest = if whole { &mut out[..h.frames * n] } else { &mut plain[..] };
+    let crc = dsd::read(b.field(dsd::AUDIO), dest, n)?;
+    ensure!(crc == h.crc, "WavPack DSD checksum mismatch at byte {}", h.index);
+    if !whole {
+        let second = if n == 2 { 1 } else { 0 };
+        for (out, v) in out.chunks_mut(stride).zip(plain.chunks_exact(n)) {
+            out[0] = v[0];
+            if h.channels() == 2 {
+                out[1] = v[second];
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Silence for lost audio is given in pieces of at most this many frames.
 const SILENCE: u64 = 65_536;
 
@@ -355,6 +382,13 @@ pub struct Decoder {
     file: File,
     pub fmt: PcmFormat,
     pub data: Vec<i32>,
+    /// Whether the audio is DSD. It is then in `dsd`, not `data`: bytes of eight samples, the
+    /// first in the highest bit, from each channel in turn. A frame is a byte from each, and
+    /// `fmt.rate` counts those.
+    pub is_dsd: bool,
+    pub dsd: Vec<u8>,
+    /// A stream's DSD on its way to `dsd`.
+    plain: Vec<u8>,
     /// The file's own number for its first frame: not 0 when it was cut from a longer one.
     first: u64,
     total: Option<u64>,
@@ -371,7 +405,7 @@ pub struct Decoder {
 }
 
 impl Decoder {
-    /// None for what this decoder doesn't do (hybrid, floating point, DSD, older versions).
+    /// None for what this decoder doesn't do (hybrid, floating point, older versions).
     pub fn open(path: &str) -> Result<Option<Self>> {
         let mut file = File::open(path)?;
         let mut magic = [0; 4];
@@ -390,6 +424,9 @@ impl Decoder {
             file,
             fmt,
             data: Vec::new(),
+            is_dsd: false,
+            dsd: Vec::new(),
+            plain: Vec::new(),
             first: 0,
             total: None,
             next: 0,
@@ -403,7 +440,7 @@ impl Decoder {
         // Whatever comes first says what the file is.
         let block = loop {
             let b = d.block()?.context("no WavPack audio")?;
-            if b.h.flags & (FLOAT | DSD | HYBRID) != 0 {
+            if b.h.flags & (FLOAT | HYBRID) != 0 {
                 return Ok(None);
             }
             if b.h.frames != 0 && b.h.flags & FIRST != 0 {
@@ -415,8 +452,16 @@ impl Decoder {
             .get(((h.flags >> 23) & 15) as usize)
             .copied()
             .unwrap_or_else(|| le(block.field(39)));
+        d.is_dsd = h.flags & DSD != 0;
+        let mut most = 1_536_000;
+        if d.is_dsd {
+            let times = dsd::multiplier(block.field(dsd::AUDIO)).context("invalid DSD rate")?;
+            d.fmt.rate = d.fmt.rate.saturating_mul(times);
+            // DSD1024, of either family.
+            most = 6_144_000;
+        }
         ensure!(
-            d.fmt.rate != 0 && d.fmt.rate <= 1_536_000,
+            d.fmt.rate != 0 && d.fmt.rate <= most,
             "invalid WavPack sample rate"
         );
         let (channels, mask) = match block.field(13) {
@@ -436,7 +481,7 @@ impl Decoder {
         d.fmt.chmap = named.chain(std::iter::repeat(-1)).take(channels).collect();
         d.fmt.channels = channels as u16;
         d.storage = (h.flags & 3) + 1;
-        d.fmt.bits = (d.storage.max(2) * 8) as u8;
+        d.fmt.bits = if d.is_dsd { 1 } else { (d.storage.max(2) * 8) as u8 };
         d.total = h.total().filter(|_| h.index == 0);
         // A first block with a number is a cut file's, unless the blocks before it were lost.
         if d.damaged.is_empty() || h.index > d.furthest() {
@@ -447,6 +492,10 @@ impl Decoder {
     }
     pub fn duration(&self) -> Option<f64> {
         self.total.map(|n| n as f64 / self.fmt.rate as f64)
+    }
+    /// All frames of the file, when it says.
+    pub fn frames(&self) -> Option<u64> {
+        self.total
     }
     pub fn at(&self) -> f64 {
         self.at as f64 / self.fmt.rate as f64
@@ -534,8 +583,14 @@ impl Decoder {
             if ahead > 0 {
                 self.damaged.push(self.next);
                 let frames = ahead.min(SILENCE);
+                let len = frames as usize * self.fmt.channels as usize;
                 self.data.clear();
-                self.data.resize(frames as usize * self.fmt.channels as usize, 0);
+                self.dsd.clear();
+                if self.is_dsd {
+                    self.dsd.resize(len, DSD_SILENCE);
+                } else {
+                    self.data.resize(len, 0);
+                }
                 self.at = self.next;
                 self.next += frames;
                 self.pending = Some(b);
@@ -546,7 +601,12 @@ impl Decoder {
                 Ok(frames) => {
                     self.at = self.next + self.skip as u64;
                     self.next += frames as u64;
-                    self.data.drain(..self.skip * self.fmt.channels as usize);
+                    let skip = self.skip * self.fmt.channels as usize;
+                    if self.is_dsd {
+                        self.dsd.drain(..skip);
+                    } else {
+                        self.data.drain(..skip);
+                    }
                     self.skip = 0;
                     return Ok(true);
                 }
@@ -560,7 +620,7 @@ impl Decoder {
             }
         }
     }
-    /// Decodes a block and those with the other channels of the same time into `data`.
+    /// Decodes a block and those with the other channels of the same time into `data` or `dsd`.
     fn group(&mut self, mut b: Block) -> Result<usize> {
         let channels = self.fmt.channels as usize;
         let frames = b.h.frames;
@@ -568,7 +628,11 @@ impl Decoder {
             frames * channels <= 16 * 1024 * 1024,
             "oversized WavPack channel group"
         );
-        self.data.resize(frames * channels, 0);
+        if self.is_dsd {
+            self.dsd.resize(frames * channels, 0);
+        } else {
+            self.data.resize(frames * channels, 0);
+        }
         let mut offset = 0;
         loop {
             let h = &b.h;
@@ -579,7 +643,9 @@ impl Decoder {
                 "misaligned WavPack block"
             );
             ensure!(
-                h.flags & (DSD | HYBRID | FLOAT) == 0 && (h.flags & 3) + 1 == self.storage,
+                h.flags & (HYBRID | FLOAT) == 0
+                    && (h.flags & DSD != 0) == self.is_dsd
+                    && (h.flags & 3) + 1 == self.storage,
                 "WavPack format changed"
             );
             ensure!(
@@ -587,7 +653,11 @@ impl Decoder {
                     && h.flags & (MONO | FALSE_STEREO) != (MONO | FALSE_STEREO),
                 "invalid WavPack channel count"
             );
-            decode_block(&b, &mut self.data[offset..], channels)?;
+            if self.is_dsd {
+                decode_dsd(&b, &mut self.dsd[offset..], channels, &mut self.plain)?;
+            } else {
+                decode_block(&b, &mut self.data[offset..], channels)?;
+            }
             offset += h.channels();
             if h.flags & LAST != 0 {
                 break;
@@ -629,6 +699,7 @@ impl Decoder {
         let (mut low, mut high) = (0, self.file.seek(SeekFrom::End(0))?);
         self.pending = None;
         self.data.clear();
+        self.dsd.clear();
         while high - low > 1 << 18 {
             let middle = low + (high - low) / 2;
             match self.find(middle, high)? {
@@ -655,15 +726,37 @@ impl Decoder {
     }
 }
 
-/// The MD5 the file holds of its samples, and their size in bits. None without one, or for a
-/// file this decoder doesn't take.
-pub fn stored_md5(path: &str) -> Option<([u8; 16], u8)> {
-    let bits = Decoder::open(path).ok()??.storage as u8 * 8;
+/// The MD5 a file holds of its samples, and how they were laid out for it.
+pub struct StoredMd5 {
+    pub md5: [u8; 16],
+    pub order: Order,
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Order {
+    /// Little-endian PCM of this many bits.
+    Pcm(u8),
+    /// DSD as `Decoder::dsd` has it, which is a DFF's.
+    Dff,
+    /// DSD as in a DSF: blocks of 4096 bytes for each channel, zeros after the end, and the first
+    /// sample in the lowest bit unless `msb`.
+    Dsf { msb: bool },
+}
+
+/// None without an MD5, or for a file this decoder doesn't take.
+pub fn stored_md5(path: &str) -> Option<StoredMd5> {
+    let d = Decoder::open(path).ok()??;
+    let mut order = if d.is_dsd { Order::Dff } else { Order::Pcm(d.storage as u8 * 8) };
     let mut file = File::open(path).ok()?;
     let mut at = 0;
     while let Some(b) = Block::read(&mut file, at).ok()? {
-        if let Ok(md5) = b.field(38).try_into() {
-            return Some((md5, bits));
+        // The kind of file it was, and how that held its samples.
+        if let (true, 0, &[_, how, ..]) = (d.is_dsd, at, b.field(42)) {
+            if how & 0x40 != 0 {
+                order = Order::Dsf { msb: how & 0x20 != 0 };
+            }
+        }
+        if let Ok(md5) = b.field(if d.is_dsd { dsd::MD5 } else { 38 }).try_into() {
+            return Some(StoredMd5 { md5, order });
         }
         at = b.end();
     }

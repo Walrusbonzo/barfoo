@@ -8,6 +8,7 @@ mod db;
 mod decode;
 mod dlna;
 mod dsdpad;
+mod dsdsrc;
 mod dst;
 mod dvda;
 mod engine;
@@ -555,9 +556,16 @@ fn play(paths: Vec<PathBuf>) {
     }
 }
 
-/// A track's PCM as little-endian bytes, being hashed.
+/// Where the samples to hash come from.
+enum Samples {
+    Pcm(Box<decode::Decoder>),
+    /// DSD in WavPack. `held`: a DSF's blocks not full yet, still by channels in turn.
+    Dsd { file: Box<wavpack::Decoder>, order: wavpack::Order, held: Vec<u8> },
+}
+
+/// A track's PCM as little-endian bytes, or its DSD, being hashed.
 struct Hashing {
-    dec: decode::Decoder,
+    src: Samples,
     fmt: decode::PcmFormat,
     md5: flac::Md5,
     /// Decoded and not hashed yet.
@@ -571,15 +579,49 @@ impl Hashing {
             decode::Decoder::open_opts(&track.path, track.subtrack, None, std::env::var("BARFOO_UNWRAP_DTS").is_ok())?;
         dec.set_range(track.start, track.end)?;
         let fmt = dec.fmt.clone();
-        Ok(Self { dec, fmt, md5: flac::Md5::new(), bytes: Vec::new(), ended: false })
+        Ok(Self { src: Samples::Pcm(Box::new(dec)), fmt, md5: flac::Md5::new(), bytes: Vec::new(), ended: false })
+    }
+
+    /// For DSD in WavPack, hashed in the order that the file's own MD5 has it.
+    fn dsd(path: &str, order: wavpack::Order) -> anyhow::Result<Self> {
+        let file = Box::new(wavpack::Decoder::open(path)?.ok_or_else(|| anyhow::anyhow!("not WavPack"))?);
+        let fmt = decode::PcmFormat { rate: file.fmt.rate * 8, ..file.fmt.clone() };
+        Ok(Self { src: Samples::Dsd { file, order, held: Vec::new() }, fmt, md5: flac::Md5::new(), bytes: Vec::new(), ended: false })
     }
 
     /// Decodes until `least` bytes are waiting, or to the end.
     fn fill(&mut self, least: usize) -> anyhow::Result<()> {
+        let dec = match &mut self.src {
+            Samples::Pcm(dec) => dec,
+            Samples::Dsd { file, order, held } => {
+                while !self.ended && self.bytes.len() < least {
+                    self.ended = !file.read()?;
+                    let dsd = if self.ended { &[][..] } else { &file.dsd };
+                    let wavpack::Order::Dsf { msb } = *order else {
+                        self.bytes.extend_from_slice(dsd);
+                        continue;
+                    };
+                    held.extend_from_slice(dsd);
+                    let channels = self.fmt.channels as usize;
+                    let group = 4096 * channels;
+                    if self.ended {
+                        held.resize(held.len().next_multiple_of(group), 0);
+                    }
+                    for group in held.chunks_exact(group) {
+                        for c in 0..channels {
+                            let block = group.iter().skip(c).step_by(channels);
+                            self.bytes.extend(block.map(|b| if msb { *b } else { b.reverse_bits() }));
+                        }
+                    }
+                    held.drain(..held.len() / group * group);
+                }
+                return Ok(());
+            }
+        };
         let width = (self.fmt.bits / 8) as usize;
         let shift = 32 - self.fmt.bits as u32;
         while !self.ended && self.bytes.len() < least {
-            let Some(chunk) = self.dec.next()? else {
+            let Some(chunk) = dec.next()? else {
                 self.ended = true;
                 break;
             };
@@ -607,6 +649,9 @@ impl Hashing {
     }
 }
 
+/// A file's own MD5, and for DSD the order it was made in.
+type Stored = ([u8; 16], Option<wavpack::Order>);
+
 /// How much of a track to decode before it is hashed.
 const HASHED_AT_ONCE: usize = 64 << 10;
 
@@ -623,7 +668,7 @@ fn pcm_md5(track: &track::Track) -> anyhow::Result<([u8; 16], decode::PcmFormat)
 
 /// `pcm_md5` for many files, several of them at a time, as that many hashes together take little
 /// longer than one. `done` gets each file, with what came with it, and its result, in order.
-fn pcm_md5s<T>(files: impl Iterator<Item = (String, T)>, mut done: impl FnMut(&str, T, anyhow::Result<([u8; 16], decode::PcmFormat)>)) {
+fn pcm_md5s(files: impl Iterator<Item = (String, Stored)>, mut done: impl FnMut(&str, Stored, anyhow::Result<([u8; 16], decode::PcmFormat)>)) {
     enum File {
         Open(Box<Hashing>),
         Done(anyhow::Result<([u8; 16], decode::PcmFormat)>),
@@ -637,7 +682,11 @@ fn pcm_md5s<T>(files: impl Iterator<Item = (String, T)>, mut done: impl FnMut(&s
         while open < flac::ABREAST && at_work.len() < 8 * flac::ABREAST {
             let Some((path, with)) = files.next() else { break };
             read_ahead(&path);
-            let file = match Hashing::new(&track::Track { path: path.clone(), ..Default::default() }) {
+            let hashing = match with.1 {
+                Some(order) => Hashing::dsd(&path, order),
+                None => Hashing::new(&track::Track { path: path.clone(), ..Default::default() }),
+            };
+            let file = match hashing {
                 Ok(h) => File::Open(Box::new(h)),
                 Err(e) => File::Done(Err(e)),
             };
@@ -705,9 +754,17 @@ fn flac_streaminfo(path: &str) -> Option<([u8; 16], u8)> {
 fn verify(paths: Vec<PathBuf>) {
     let (mut ok, mut bad, mut skipped) = (0, 0, 0);
     let files = scan::expand(&paths).into_iter().filter_map(|f| {
-        match flac_streaminfo(&f).or_else(|| wavpack::stored_md5(&f).filter(|s| s.1 > 8)) {
-            Some((md5, bits)) if md5 != [0u8; 16] && bits % 8 == 0 => Some((f, md5)),
-            _ => {
+        let stored = match flac_streaminfo(&f) {
+            Some((md5, bits)) => (md5 != [0; 16] && bits % 8 == 0).then_some((md5, None)),
+            None => wavpack::stored_md5(&f).and_then(|s| match s.order {
+                wavpack::Order::Pcm(8) => None,
+                wavpack::Order::Pcm(_) => Some((s.md5, None)),
+                order => Some((s.md5, Some(order))),
+            }),
+        };
+        match stored {
+            Some(stored) => Some((f, stored)),
+            None => {
                 skipped += 1;
                 None
             }
@@ -715,7 +772,7 @@ fn verify(paths: Vec<PathBuf>) {
     });
     pcm_md5s(files, |f, stored, result| match result {
         Ok((got, fmt)) => {
-            let good = got == stored;
+            let good = got == stored.0;
             *if good { &mut ok } else { &mut bad } += 1;
             println!("{}  {} Hz {} bit {} ch  {f}", if good { "OK  " } else { "FAIL" }, fmt.rate, fmt.bits, fmt.channels);
         }

@@ -170,8 +170,8 @@ To build a daemon-only binary that doesn't need GTK:
 cargo build --release --no-default-features
 ```
 
-Barfoo decodes and encodes lossless integer WavPack PCM in Rust. Hybrid, floating-point
-and DSD WavPack playback still uses FFmpeg. MP3 and AAC encoding uses the FFmpeg libraries.
+Barfoo decodes and encodes lossless integer PCM and DSD WavPack in Rust. Hybrid and
+floating-point WavPack playback still uses FFmpeg. MP3 and AAC encoding uses the FFmpeg libraries.
 Some utilities call `ffmpeg` and `curl`.
 
 ### Windows

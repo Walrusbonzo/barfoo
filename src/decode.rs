@@ -162,6 +162,8 @@ enum Source {
     /// FLAC, decoded by barfoo itself: FFmpeg is never asked to.
     Flac(Flac),
     WavPack(Box<crate::wavpack::Decoder>),
+    /// DSD in WavPack: barfoo's decoder gives FFmpeg plain DSD, as for an SACD.
+    WavPackDsd(Box<crate::wavpack::Decoder>),
     /// A DTS stream stored as 16-bit PCM (DTS-CD rips): `inner` yields the PCM, whose bytes
     /// are cut into DTS frames of `spacing` bytes.
     DtsPcm { inner: Box<Decoder>, buf: Vec<u8>, spacing: usize },
@@ -453,9 +455,12 @@ impl Decoder {
                 return Self::open_native(path, subtrack, max_rate, Source::Flac(f));
             }
         }
+        let mut packed_dsd = None;
         if path.to_ascii_lowercase().ends_with(".wv") {
-            if let Some(w) = crate::wavpack::Decoder::open(path)? {
-                return Self::open_native(path, subtrack, max_rate, Source::WavPack(Box::new(w)));
+            match crate::wavpack::Decoder::open(path)? {
+                Some(w) if w.is_dsd => packed_dsd = Some(Box::new(w)),
+                Some(w) => return Self::open_native(path, subtrack, max_rate, Source::WavPack(Box::new(w))),
+                None => {}
             }
         }
         // (channel order, valid bits) for sources whose layout FFmpeg cannot know.
@@ -477,7 +482,12 @@ impl Decoder {
             Ok(ctx.decoder().audio()?)
         };
         let sacd = if is_iso(path) { sacd::Image::open(path).ok() } else { None };
-        let (src, dec, codec) = if let Some(mut image) = sacd {
+        let (src, dec, codec) = if let Some(w) = packed_dsd {
+            let dec = raw_decoder(ff::codec::Id::DSD_MSBF, w.fmt.rate, w.fmt.channels)?;
+            layout = Some((w.fmt.chmap.clone(), None));
+            expected = w.duration();
+            (Source::WavPackDsd(w), dec, "wavpack".to_string())
+        } else if let Some(mut image) = sacd {
             let disc = image.disc()?;
             let (area, track) = disc.locate(subtrack)?;
             let own_dst = (area.dst && std::env::var("BARFOO_FFMPEG_DST").is_err()).then(|| OwnDst {
@@ -785,6 +795,18 @@ impl Decoder {
                 },
                 // Native sources were handled above.
                 Source::Flac(_) | Source::WavPack(_) => return Ok(false),
+                Source::WavPackDsd(w) => {
+                    let got = w.read();
+                    for at in w.damage() {
+                        self.diag.damaged(at);
+                    }
+                    if got? {
+                        let _ = dec.send_packet(&ff::Packet::copy(&w.dsd));
+                    } else {
+                        let _ = dec.send_eof();
+                        self.eof_sent = true;
+                    }
+                }
                 Source::DtsPcm { inner, buf, spacing } => {
                     // Top up to one whole frame, aligned on a sync word.
                     let mut ended = false;
@@ -1047,6 +1069,16 @@ impl Decoder {
                 w.seek(secs)?;
                 self.pos = secs;
                 self.resync = true;
+            }
+            Source::WavPackDsd(w) => {
+                // From a little before, for the conversion's filters, and on a whole 1/75 s, so
+                // that the PCM's samples fall where they do without a jump.
+                let unit = sacd::FRAMES_PER_SEC as f64;
+                let from = ((secs * unit).floor() - SACD_PREROLL as f64).max(0.0) / unit;
+                w.seek(from)?;
+                self.pos = from;
+                self.trim_to = Some(secs);
+                self.resync = false;
             }
             Source::Flac(flac) => {
                 flac.seek(secs)?;
