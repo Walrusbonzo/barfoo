@@ -145,6 +145,8 @@ struct Wide {
     delta_bits: u32,
     delta_precision: u32,
     deltas: [i32; ROW],
+    /// The numbers that aren't 0, made from the others when those change.
+    terms: Terms,
 }
 
 /// The fourth substream's state between blocks.
@@ -158,7 +160,8 @@ pub struct Objects {
     output_shift: [i32; ROW],
     matrices: [Wide; MAX_MATRICES],
     count: usize,
-    bypassed: Box<[[u8; MAX_MATRICES]; MAX_UNIT]>,
+    /// Each row's bits that go past the matrices, the last matrix's lowest.
+    bypassed: Box<[u64; MAX_UNIT]>,
     /// The access unit's samples, 24 bits each, a column for each channel.
     pub samples: Box<[[i32; MAX_UNIT]; ROW]>,
     /// The metadata that came with the access unit.
@@ -175,7 +178,7 @@ impl Objects {
             output_shift: [0; ROW],
             matrices: [Wide::default(); MAX_MATRICES],
             count: 0,
-            bypassed: Box::new([[0; MAX_MATRICES]; MAX_UNIT]),
+            bypassed: Box::new([0; MAX_UNIT]),
             samples: Box::new([[0; MAX_UNIT]; ROW]),
             metadata: Vec::new(),
         }
@@ -226,13 +229,7 @@ impl Objects {
             if bits.overran() {
                 return Err(Error::Damaged("a substream ends too early"));
             }
-            for c in self.base.min..=self.base.max {
-                let channel = &mut self.channels[c];
-                match channel.orders {
-                    [0, 0] => channel.unpredicted(&rows[done..to], c),
-                    _ => predict::<1>([channel], &mut rows[done..to], c, [self.quantiser[c]], past),
-                }
-            }
+            predict_all(&mut self.channels, &self.quantiser, self.base.min, self.base.max, &mut rows[done..to], past);
             self.rematrix(&mut rows[done..to], done, unit, dither);
             self.deliver(&rows[done..to], done);
             done = to;
@@ -343,14 +340,27 @@ impl Objects {
                 }
             }
         }
+        for m in &mut self.matrices[..self.count] {
+            m.terms = Terms::of(&m.coeffs[..=last], &m.deltas);
+        }
         Ok(())
     }
 
     /// Read a block's residuals into the rows, and the bits that go past the matrices.
     fn residuals(&mut self, bits: &mut Bits, rows: &mut [[i32; ROW]]) -> Result<()> {
         let (min, max) = (self.base.min, self.base.max);
-        // Each channel's codes, low bits, what is added, and its quantiser.
-        let mut readings = [(bits::table(0), 0, 0, 0); ROW];
+        #[derive(Clone, Copy)]
+        struct Reading {
+            table: &'static bits::Table,
+            low: u32,
+            add: i32,
+            quantiser: u32,
+            refill: bool,
+        }
+        let mut readings = [Reading { table: bits::table(0), low: 0, add: 0, quantiser: 0, refill: false }; ROW];
+        let bypass: u32 = self.matrices[..self.count].iter().map(|m| m.bypass).sum();
+        // The most bits read since the refill that begins every row.
+        let mut most = bypass;
         for c in min..=max {
             let (ch, quantiser) = (&self.channels[c], self.quantiser[c]);
             let low = ch.lsbs.checked_sub(quantiser).ok_or(Error::Damaged("a residual's size"))?;
@@ -359,59 +369,61 @@ impl Objects {
                 (0, _) => 1 << (low - 1),
                 (kind, _) => ((4i64 << low) >> kind) as i32,
             };
-            readings[c] = (bits::table(ch.huffman), low, ch.offset.wrapping_sub(middle), quantiser);
+            let bits = low + if ch.huffman > 0 { 9 } else { 0 };
+            let refill = most + bits > 56;
+            most = bits + if refill { 0 } else { most };
+            readings[c] = Reading { table: bits::table(ch.huffman), low, add: ch.offset.wrapping_sub(middle), quantiser, refill };
         }
         let readings = &readings[min..max + 1];
-        let matrices = &self.matrices[..self.count];
+        let mut run = bits.run();
         for (row, bypassed) in rows.iter_mut().zip(self.bypassed.iter_mut()) {
-            for (to, m) in bypassed.iter_mut().zip(matrices) {
-                *to = bits.get(m.bypass) as u8;
-            }
-            for (to, (table, low, add, quantiser)) in row[min..max + 1].iter_mut().zip(readings) {
-                let entry = table[bits.peek(9) as usize];
-                bits.skip((entry & 63) as usize);
-                let v = ((entry as i32 >> 8) << low).wrapping_add(bits.get(*low) as i32);
-                *to = v.wrapping_add(*add) << quantiser;
+            run.refill();
+            *bypassed = run.take_many(bypass);
+            for (to, r) in row[min..max + 1].iter_mut().zip(readings) {
+                if r.refill {
+                    run.refill();
+                }
+                *to = run.residual(r.table, r.low).wrapping_add(r.add) << r.quantiser;
             }
         }
+        bits.go_on_from(&run);
         Ok(())
     }
 
     fn rematrix(&mut self, rows: &mut [[i32; ROW]], done: usize, unit: usize, dither: &mut Dither) {
         self.base.draw(unit, dither);
+        // Where each matrix's bits are.
+        let mut bit: u32 = self.matrices[..self.count].iter().map(|m| m.bypass).sum();
+        let mut noise = [0i64; MAX_UNIT];
         for (n, m) in self.matrices[..self.count].iter().enumerate() {
+            bit -= m.bypass;
             let mask = -1i32 << self.quantiser[m.dest];
-            let moving = m.deltas != [0; ROW];
-            let mut noise = [0i64; MAX_UNIT];
+            let mut noisy = &[0i64; MAX_UNIT];
             if m.dither > 0 {
-                for (to, v) in noise.iter_mut().zip(dithered(dither, self.count - n, done, unit)) {
+                for (to, v) in noise[..rows.len()].iter_mut().zip(dithered(dither, self.count - n, done, unit)) {
                     *to = (v as i64) << (11 + m.dither);
                 }
+                noisy = &noise;
             }
-            // The channels with a number, side by side.
-            let (mut from, mut coeffs, mut deltas, mut terms) = ([0; ROW], [0i64; ROW], [0i64; ROW], 0);
-            for c in (0..=self.base.last).filter(|c| m.coeffs[*c] != 0 || m.deltas[*c] != 0) {
-                (from[terms], coeffs[terms], deltas[terms]) = (c, m.coeffs[c] as i64, m.deltas[c] as i64);
-                terms += 1;
+            let terms = &m.terms;
+            let to = Target { dest: m.dest % ROW, mask, bit, bits: (1 << m.bypass) - 1, done, step: (65536 / unit as i64) << 2 };
+            macro_rules! apply {
+                ($($n:literal)*) => {
+                    match (terms.count, terms.moving) {
+                        $(($n, false) => terms.apply::<$n, false>(rows, noisy, &self.bypassed, to),
+                        ($n, true) => terms.apply::<$n, true>(rows, noisy, &self.bypassed, to),)*
+                        _ => {}
+                    }
+                };
             }
-            let step = (65536 / unit as i64) << 2;
-            for (i, (row, bypassed)) in rows.iter_mut().zip(self.bypassed.iter()).enumerate() {
-                let mut sum = noise[i];
-                for (c, k) in from[..terms].iter().zip(&coeffs) {
-                    sum += row[*c % ROW] as i64 * k;
-                }
-                if moving {
-                    let change: i64 = from[..terms].iter().zip(&deltas).map(|(c, k)| row[*c % ROW] as i64 * k).sum();
-                    sum = sum.wrapping_add((change >> 18).wrapping_mul((done + i) as i64 * step));
-                }
-                row[m.dest % ROW] = ((sum >> 18) as i32 & mask).wrapping_add(bypassed[n] as i32);
-            }
+            apply!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16);
         }
         if done + rows.len() == unit {
-            for m in &mut self.matrices[..self.count] {
+            for m in self.matrices[..self.count].iter_mut().filter(|m| m.terms.moving) {
                 for (c, d) in m.coeffs.iter_mut().zip(&m.deltas) {
                     *c = c.wrapping_add(*d);
                 }
+                m.terms = Terms::of(&m.coeffs[..=self.base.last], &m.deltas);
             }
         }
     }
@@ -419,13 +431,78 @@ impl Objects {
     fn deliver(&mut self, rows: &[[i32; ROW]], done: usize) {
         for c in 0..=self.base.last {
             let (left, right) = (self.output_shift[c].max(0), (-self.output_shift[c]).max(0));
-            let mut fold = 0;
-            for (row, to) in rows.iter().zip(&mut self.samples[self.places[c]][done..]) {
-                let v = row[c] << left >> right;
-                fold ^= v;
-                *to = v.clamp(-1 << 23, (1 << 23) - 1);
+            let to = &mut self.samples[self.places[c]][done..][..rows.len()];
+            for (row, to) in rows.iter().zip(&mut *to) {
+                *to = row[c];
+            }
+            let (mut fold, mut size) = (0, 0);
+            for v in &mut *to {
+                *v = *v << left >> right;
+                fold ^= *v;
+                size |= *v ^ *v >> 31;
             }
             self.base.check ^= (fold as u32 & 0xff_ffff) << (c & 7);
+            // Hardly ever.
+            if size >= 1 << 23 {
+                to.iter_mut().for_each(|v| *v = (*v).clamp(-1 << 23, (1 << 23) - 1));
+            }
+        }
+    }
+}
+
+/// A matrix's terms without those that are 0.
+#[derive(Clone, Copy, Default)]
+struct Terms {
+    count: usize,
+    /// They change over the access unit.
+    moving: bool,
+    from: [u8; ROW],
+    coeffs: [i32; ROW],
+    deltas: [i32; ROW],
+}
+
+/// Where a matrix's sums go, and what becomes of them on the way.
+struct Target {
+    dest: usize,
+    mask: i32,
+    /// Its bypassed bits.
+    bit: u32,
+    bits: u64,
+    /// The rows of the access unit before these, and the part of a change that a row makes.
+    done: usize,
+    step: i64,
+}
+
+impl Terms {
+    fn of(coeffs: &[i32], deltas: &[i32; ROW]) -> Self {
+        let mut t = Terms::default();
+        for (c, (k, d)) in coeffs.iter().zip(deltas).enumerate().filter(|(_, (k, d))| **k != 0 || **d != 0) {
+            (t.from[t.count], t.coeffs[t.count], t.deltas[t.count]) = (c as u8, *k, *d);
+            t.moving |= *d != 0;
+            t.count += 1;
+        }
+        t
+    }
+
+    /// Work out a channel of every row; `N` is the number of terms, `MOVING` whether they change.
+    fn apply<const N: usize, const MOVING: bool>(&self, rows: &mut [[i32; ROW]], noise: &[i64; MAX_UNIT], bypassed: &[u64; MAX_UNIT], to: Target) {
+        let from: [usize; N] = std::array::from_fn(|i| self.from[i] as usize % ROW);
+        let coeffs: [i64; N] = std::array::from_fn(|i| self.coeffs[i] as i64);
+        let deltas: [i64; N] = std::array::from_fn(|i| self.deltas[i] as i64);
+        let mut part = to.done as i64 * to.step;
+        for ((row, noise), bypassed) in rows.iter_mut().zip(noise).zip(bypassed) {
+            let (mut sum, mut change) = (*noise, 0i64);
+            for i in 0..N {
+                sum += row[from[i] % ROW] as i64 * coeffs[i];
+            }
+            if MOVING {
+                for i in 0..N {
+                    change += row[from[i] % ROW] as i64 * deltas[i];
+                }
+                sum = sum.wrapping_add((change >> 18).wrapping_mul(part));
+                part += to.step;
+            }
+            row[to.dest] = ((sum >> 18) as i32 & to.mask).wrapping_add((bypassed >> to.bit & to.bits) as i32);
         }
     }
 }

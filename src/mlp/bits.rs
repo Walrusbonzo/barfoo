@@ -147,6 +147,15 @@ impl Run<'_> {
         v
     }
 
+    /// `take` for up to 56 bits.
+    #[inline(always)]
+    pub fn take_many(&mut self, n: u32) -> u64 {
+        let v = self.window >> 1 >> (63 - n);
+        self.window <<= n;
+        self.have = self.have.wrapping_sub(n);
+        v
+    }
+
     /// A residual: its Huffman code's number, with the `low` bits after it added below.
     #[inline(always)]
     pub fn residual(&mut self, table: &Table, low: u32) -> i32 {
@@ -155,7 +164,8 @@ impl Run<'_> {
         let bits = (self.window << len >> 1 >> (63 - low)) as i32;
         self.window = self.window << low << len;
         self.have = self.have.wrapping_sub(low).wrapping_sub(entry as u32);
-        ((entry as i32 >> 8) << low) + bits
+        // Atmos's substream has up to 31 low bits.
+        ((entry as i32 >> 8) << low).wrapping_add(bits)
     }
 }
 

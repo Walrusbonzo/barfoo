@@ -24,6 +24,14 @@ type Gains = [f32; SPEAKERS];
 
 /// While an object moves, its gains are worked out anew after so many samples. No change is quicker.
 const STEP: usize = 32;
+const COUNT: [f32; STEP] = {
+    let (mut count, mut i) = ([0.0; STEP], 0);
+    while i < STEP {
+        count[i] = (i + 1) as f32;
+        i += 1;
+    }
+    count
+};
 
 /// What Atmos can be rendered for, as the settings have it, with what the window shows.
 pub const LAYOUTS: [(&str, &str); 8] = [
@@ -231,8 +239,9 @@ impl Renderer {
         }
         self.buses.iter_mut().for_each(|b| b[..unit].fill(0.0));
         let mut sounds = std::mem::take(&mut self.sounds);
+        let mut plain = [0.0; MAX_UNIT];
         for (n, (sound, samples)) in sounds.iter_mut().zip(samples).enumerate() {
-            self.sound(n, sound, &samples[..unit]);
+            self.sound(n, sound, &samples[..unit], &mut plain);
         }
         self.sounds = sounds;
         self.now += unit as u64;
@@ -245,9 +254,13 @@ impl Renderer {
         let channels = if self.ears.is_some() { 2 } else { self.speakers.len() };
         let start = out.len();
         out.resize(start + count * channels, 0);
+        let mut whole = [0; MAX_UNIT];
         for (c, bus) in self.buses[..channels].iter().enumerate() {
-            for (to, v) in out[start + c..].iter_mut().step_by(channels).zip(bus) {
-                *to = (v * 64.0).round_ties_even() as i32;
+            for (to, v) in whole[..count].iter_mut().zip(bus) {
+                *to = quarter_level(*v);
+            }
+            for (row, v) in out[start..].chunks_exact_mut(channels).zip(&whole[..count]) {
+                row[c] = *v;
             }
         }
     }
@@ -287,7 +300,15 @@ impl Renderer {
     }
 
     /// Add one channel's samples to the speakers.
-    fn sound(&mut self, n: usize, sound: &mut Sound, samples: &[i32]) {
+    fn sound(&mut self, n: usize, sound: &mut Sound, samples: &[i32], plain: &mut [f32; MAX_UNIT]) {
+        // A silent one needs no gains on its way, only those at the end.
+        let mut all = 0;
+        for (p, v) in plain.iter_mut().zip(samples) {
+            *p = *v as f32;
+            all |= v;
+        }
+        let silent = all == 0;
+        let samples = &plain[..samples.len()];
         let mut at = 0;
         let mut next = 0;
         while at < samples.len() {
@@ -304,26 +325,28 @@ impl Renderer {
                 end = end.min((*t - self.now) as usize);
             }
             if !sound.moving {
-                if sound.gains != [0.0; SPEAKERS] {
+                if !silent {
                     for (bus, gain) in self.buses.iter_mut().zip(&sound.gains).filter(|(_, g)| **g != 0.0) {
-                        bus[at..end].iter_mut().zip(&samples[at..end]).for_each(|(b, v)| *b += *v as f32 * gain);
+                        bus[at..end].iter_mut().zip(&samples[at..end]).for_each(|(b, v)| *b += *v * gain);
                     }
                 }
                 at = end;
                 continue;
             }
             let last = sound.start + sound.ramp as u64;
-            end = end.min(at + STEP).min(at + (last - time) as usize);
+            end = end.min(if silent { end } else { at + STEP }).min(at + (last - time) as usize);
             let part = (time + (end - at) as u64 - sound.start) as f32 / sound.ramp as f32;
             let to = match &sound.fade {
                 Some([a, b]) => std::array::from_fn(|i| a[i] + (b[i] - a[i]) * part),
                 None => self.gains(sound, &between(&sound.from, &sound.to, part)),
             };
-            let step = 1.0 / (end - at) as f32;
-            for ((bus, a), b) in self.buses.iter_mut().zip(&sound.gains).zip(&to).filter(|((_, a), b)| **a != 0.0 || **b != 0.0) {
-                let by = (b - a) * step;
-                for (i, (o, v)) in bus[at..end].iter_mut().zip(&samples[at..end]).enumerate() {
-                    *o += *v as f32 * (a + by * (i + 1) as f32);
+            if !silent {
+                let step = 1.0 / (end - at) as f32;
+                for ((bus, a), b) in self.buses.iter_mut().zip(&sound.gains).zip(&to).filter(|((_, a), b)| **a != 0.0 || **b != 0.0) {
+                    let by = (b - a) * step;
+                    for ((o, v), i) in bus[at..end].iter_mut().zip(&samples[at..end]).zip(&COUNT) {
+                        *o += v * (a + by * i);
+                    }
                 }
             }
             sound.gains = to;
@@ -448,6 +471,18 @@ fn forbidden(zones: usize, above: bool, [x, y, z]: [f32; 3]) -> bool {
         }
 }
 
+/// A sample as `Renderer::render` gives it. What is cut off is far below the last bit that is kept.
+#[inline(always)]
+fn quarter_level(v: f32) -> i32 {
+    // The greatest number below the limit.
+    const MOST: f32 = 2_147_483_520.0;
+    let v = v * 64.0;
+    let v = if v > -MOST { v } else { -MOST };
+    let v = if v < MOST { v } else { MOST };
+    // SAFETY: it is within the limits, and a NaN has become one of them.
+    unsafe { v.to_int_unchecked() }
+}
+
 /// The state a part of the way from one to another.
 fn between(a: &Object, b: &Object, part: f32) -> Object {
     if part >= 1.0 {
@@ -473,6 +508,8 @@ pub struct Limiter {
     /// Where they begin, in seconds.
     at: f64,
     gain: f32,
+    /// Kept for its memory.
+    gains: Vec<f32>,
 }
 
 impl Limiter {
@@ -493,31 +530,37 @@ impl Limiter {
             self.gain = 1.0;
             at
         } else {
-            data.splice(..0, self.held.drain(..));
+            self.held.append(data);
+            std::mem::swap(&mut self.held, data);
             self.at
         };
         let frames = data.len() / channels;
-        let mut gains: Vec<f32> = data
-            .chunks_exact(channels)
-            .map(|row| {
-                let peak = row.iter().fold(0, |m, v| m.max(v.unsigned_abs())) as f32;
-                // A hair below, for the rounding.
-                if peak < FULL { 1.0 } else { FULL * 0.999_999 / peak }
-            })
-            .collect();
-        // Down in a straight line to each peak.
-        let slope = 1.0 / ahead.max(1) as f32;
-        for i in (1..frames).rev() {
-            gains[i - 1] = gains[i - 1].min(gains[i] + slope);
-        }
-        let release = 1.0 / (rate as f32 * Self::RELEASE);
         let keep = if last { 0 } else { ahead.min(frames) };
         let out = frames - keep;
-        for (row, wanted) in data.chunks_exact_mut(channels).zip(&gains).take(out) {
+        let whole = |row: &mut [i32]| row.iter_mut().for_each(|v| *v = ((*v + 32) >> 6).min((1 << 23) - 1) << 8);
+        let gains = &mut self.gains;
+        gains.clear();
+        // As a rule nothing is too loud.
+        if self.gain >= 1.0 && data.iter().fold(0, |all, v| all | (v ^ v >> 31)) < 1 << 29 {
+            whole(&mut data[..out * channels]);
+        } else {
+            gains.extend(data.chunks_exact(channels).map(|row| {
+                let peak = row.iter().fold(0, |m, v| m.max(v.unsigned_abs()));
+                // A hair below, for the rounding.
+                if peak < 1 << 29 { 1.0 } else { FULL * 0.999_999 / peak as f32 }
+            }));
+            // Down in a straight line to each peak.
+            let slope = 1.0 / ahead.max(1) as f32;
+            for i in (1..frames).rev() {
+                gains[i - 1] = gains[i - 1].min(gains[i] + slope);
+            }
+        }
+        let release = 1.0 / (rate as f32 * Self::RELEASE);
+        for (row, wanted) in data.chunks_exact_mut(channels).zip(&*gains).take(out) {
             self.gain = wanted.min(self.gain + release);
             if self.gain >= 1.0 {
                 self.gain = 1.0;
-                row.iter_mut().for_each(|v| *v = ((*v + 32) >> 6).clamp(-1 << 23, (1 << 23) - 1) << 8);
+                whole(row);
             } else {
                 row.iter_mut().for_each(|v| *v = ((*v as f32 * self.gain / 64.0).round() as i32).clamp(-1 << 23, (1 << 23) - 1) << 8);
             }

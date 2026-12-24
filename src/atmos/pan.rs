@@ -4,7 +4,7 @@
 //! keep the power the same.
 
 use super::{Gains, SPEAKERS};
-use std::f32::consts::FRAC_PI_2;
+use std::f32::consts::{FRAC_PI_2, LN_2, LOG2_10};
 
 /// The places at which a large object is taken to sound, for each direction.
 const GRID: usize = 40;
@@ -26,11 +26,29 @@ impl Axis {
         match near {
             _ if at == self.own => 1.0,
             None => 1.0,
-            Some(n) => {
-                let part = (at - self.own) / (n - self.own);
-                if part >= 1.0 { 0.0 } else { (part * FRAC_PI_2).cos() }
-            }
+            Some(n) => quarter((at - self.own) / (n - self.own)),
         }
+    }
+}
+
+/// The cosine of a part of a quarter turn, 0 from a whole one on.
+fn quarter(part: f32) -> f32 {
+    if part >= 1.0 {
+        return 0.0;
+    }
+    let x = part * part;
+    1.0 + x * (-1.233_700_5 + x * (0.253_669_35 + x * (-0.020_862_743 + x * (0.000_917_771_66 - x * 0.000_023_838_678))))
+}
+
+/// Powers of two for exponents up to 0, all at once. What is too small to matter is 0.
+fn powers(v: &mut [f32]) {
+    for v in v {
+        let x = v.max(-60.0);
+        // The whole part and what is left, from 0 to 1.
+        let whole = x as i32 - 1;
+        let part = x - whole as f32;
+        let y = 1.0 + part * (LN_2 + part * (0.240_230_12 + part * (0.055_481_38 + part * (0.009_683_567 + part * (0.001_239_133 + part * 0.000_218_808_55)))));
+        *v = if x > -60.0 { y * f32::from_bits(((whole + 127) as u32) << 23) } else { 0.0 };
     }
 }
 
@@ -86,9 +104,14 @@ impl Panner {
 
     /// The gains for a place without size.
     pub fn point(&self, at: [f32; 3]) -> Gains {
+        // There are fewer kinds of shares than speakers.
+        let mut shares = [[0.0; SPEAKERS]; 3];
+        for ((to, tables), at) in shares.iter_mut().zip(&self.tables).zip(at) {
+            to.iter_mut().zip(tables).for_each(|(to, t)| *to = t.axis.gain(at));
+        }
         let mut gains = [0.0; SPEAKERS];
-        for (n, _, kinds) in &self.speakers {
-            gains[*n] = (0..3).map(|d| self.tables[d][kinds[d]].axis.gain(at[d])).product();
+        for (n, _, [x, y, z]) in &self.speakers {
+            gains[*n] = shares[0][*x] * shares[1][*y] * shares[2][*z];
         }
         gains
     }
@@ -124,18 +147,23 @@ impl Panner {
         for d in 0..self.dimensions {
             let least = 2.0 / (GRID - 1) as f32;
             let reach = 1.5 / size[d].max(least) / if d == 2 { 1.0 } else { 2.0 };
+            // Further away a point counts for less than a millionth.
+            let far = 1.6 / reach;
+            let place = |v: f32| (if d == 2 { v } else { (v + 1.0) / 2.0 }) * (GRID - 1) as f32;
+            let (first, end) = (place(at[d] - far).max(0.0) as usize, (place(at[d] + far).max(0.0) as usize + 1).min(GRID));
             let mut weights = [0.0; GRID];
-            for (i, w) in weights.iter_mut().enumerate() {
+            for (i, w) in weights.iter_mut().enumerate().take(end).skip(first) {
                 let far = (grid(d, i) - at[d]) * reach;
-                *w = -(far * far * far * far).min(6.5) * std::f32::consts::LOG2_10;
+                *w = -(far * far * far * far).min(6.5) * LOG2_10;
             }
             for (table, sums) in self.tables[d].iter().zip(&mut sums[d]) {
                 let mut each = [0.0; GRID];
-                for ((to, w), g) in each.iter_mut().zip(&weights).zip(&table.logs) {
-                    *to = (power * (w + g)).exp2();
+                for ((to, w), g) in each[first..end].iter_mut().zip(&weights[first..end]).zip(&table.logs[first..end]) {
+                    *to = power * (w + g);
                 }
+                powers(&mut each[first..end]);
                 // The floor is no wall: the speakers around the listener stand there.
-                *sums = [each.iter().sum(), if d == 2 { 0.0 } else { each[0] }, each[GRID - 1]];
+                *sums = [each[first..end].iter().sum(), if d == 2 { 0.0 } else { each[0] }, each[GRID - 1]];
             }
         }
         let (mut inside, mut walls) = ([0.0; SPEAKERS], [0.0; SPEAKERS]);

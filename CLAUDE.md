@@ -359,10 +359,27 @@ a narrower set than FFmpeg can decode.
 - `config::with_atmos` sets the choice for a thread: the disc probe turns it off, as ISO Track Loading must see the disc's channels.
 - FLAC and AAC hold 8 channels: more, and heights in AAC, are mixed to 7.1. `convert::fold` knows the height channels. ALSA refuses
   a layout with heights when the device's own map has none, rather than play them elsewhere.
-- Portable Rust only for the fourth substream and the renderer. Zen 4, one thread, 16 channels at 48 kHz, made up, multiples of real
-  time (2026-12-24): ordinary 7.1 326, objects 96, rendered to 2.0 84, 5.1 77, 7.1.4 70, headphones 50.
-- Not tried: a real Atmos stream (none at hand), a real disc, speakers with heights, listening, running on ARM or Windows (the
-  Android engine builds, and the app's code compiles; its new menu wasn't looked at).
+- Portable Rust only for the fourth substream and the renderer, optimised 2026-12-24. One thread, 16 channels at 48 kHz, made up,
+  decoding and rendering together, multiples of real time, first version → optimised:
+
+| | objects only | 2.0 | 5.1 | 7.1.4 | headphones |
+|---|---|---|---|---|---|
+| Zen 4 | 97 → 114 | 86 → 104 | 78 → 100 | 72 → 96 | 51 → 84 |
+| A76 | 41 → 51 | 36 → 43 | 34 → 41 | 32 → 39 | 21 → 35 |
+| A55 | 13 → 17 | 11 → 14 | 10 → 13 | 9 → 12 | 4.6 → 9.9 |
+
+- What paid: residuals out of a register as in `Substream::residuals`, with a row's bypassed bits in one number; channels predicted
+  in pairs (`predict_all`, shared with the ordinary substreams); a matrix loop for each number of terms (`Terms::apply`), with the
+  terms listed when the header changes them. In the renderer: no calls to libm (`quarter`, `powers`), samples converted once for all
+  speakers, only the grid points an object reaches, and a limiter that does nothing but shift while nothing is too loud.
+- `Ears`: speakers on either side go through two filters, for their sum and their difference, instead of four, and `convolve` keeps
+  32 sums in registers. A filter's end is cut where it is more than 120 dB down; at 100 dB it was 3% faster and less exact.
+- Decoded objects are the same bits as before. Rendered for speakers they differ from the first version by at most 1 in 24 bits,
+  for headphones by up to 88 of 8.4 million, about 100 dB below the sound.
+- Inlining matters for the ordinary channels too: `predict` must be in place everywhere, `predict_all` only on ARM (9% there, but 2%
+  slower on Zen 4). Clearing a buffer of `MAX_UNIT` for every object cost the A76 6% in stereo: `render` lends one.
+- Not tried: a real Atmos stream (none at hand), a real disc, speakers with heights, listening, running on Windows or in the app on a device (its tests pass on the tablet's
+  A76 and A55, the Android engine builds, and the app's code compiles; its new menu wasn't looked at).
 
 ## DTS-HD Master Audio ([src/dts](src/dts/mod.rs))
 

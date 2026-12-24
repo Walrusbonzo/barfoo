@@ -966,26 +966,7 @@ impl Substream {
 
     /// Turn a block's residuals into the channels' samples.
     fn predict(&mut self, rows: &mut [[i32; ROW]], past: &mut Past) {
-        let mut c = self.min;
-        while c <= self.max {
-            if c < self.max {
-                let [one, two] = &mut self.channels[c..c + 2] else { return };
-                let quantiser = [self.quantiser[c], self.quantiser[c + 1]];
-                // Two channels in one loop: a sample waits for the one before it, and meanwhile
-                // there is time for the other channel's.
-                if one.orders != [0, 0] && two.orders != [0, 0] {
-                    predict::<2>([one, two], rows, c, quantiser, past);
-                    c += 2;
-                    continue;
-                }
-            }
-            if self.channels[c].orders == [0, 0] {
-                self.channels[c].unpredicted(rows, c);
-            } else {
-                predict::<1>([&mut self.channels[c]], rows, c, [self.quantiser[c]], past);
-            }
-            c += 1;
-        }
+        predict_all(&mut self.channels, &self.quantiser, self.min, self.max, rows, past);
     }
 
     /// The noise generator's next state.
@@ -1217,7 +1198,34 @@ impl Channel {
     }
 }
 
+/// Turn a block's residuals in the columns from `min` to `max` into samples.
+// In place it is 9% faster on ARM and 2% slower on Zen 4.
+#[cfg_attr(target_arch = "aarch64", inline(always))]
+fn predict_all(channels: &mut [Channel], quantiser: &[u32], min: usize, max: usize, rows: &mut [[i32; ROW]], past: &mut Past) {
+    let mut c = min;
+    while c <= max {
+        if c < max {
+            let [one, two] = &mut channels[c..c + 2] else { return };
+            let quantiser = [quantiser[c], quantiser[c + 1]];
+            // Two channels in one loop: a sample waits for the one before it, and meanwhile
+            // there is time for the other channel's.
+            if one.orders != [0, 0] && two.orders != [0, 0] {
+                predict::<2>([one, two], rows, c, quantiser, past);
+                c += 2;
+                continue;
+            }
+        }
+        if channels[c].orders == [0, 0] {
+            channels[c].unpredicted(rows, c);
+        } else {
+            predict::<1>([&mut channels[c]], rows, c, [quantiser[c]], past);
+        }
+        c += 1;
+    }
+}
+
 /// Turn a block's residuals in the columns from `c` on into the samples of `C` channels, 1 or 2.
+#[inline(always)]
 fn predict<const C: usize>(channels: [&mut Channel; C], rows: &mut [[i32; ROW]], c: usize, quantiser: [u32; C], past: &mut Past) {
     // One version for each pair of orders. The shorter filters of two channels have zeros at
     // their ends, which count as well as any.
