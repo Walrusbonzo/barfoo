@@ -1,19 +1,25 @@
 // Ported from the Rust crate truehd 0.9.0 (https://github.com/truehdd/truehdd): its reading of
 // access units, major syncs, substreams, blocks, filters and matrices, and its decoding of them.
-// Changed for barfoo: MLP alone (no TrueHD), no diagnostics, damaged data never stops it.
+// Changed for barfoo: no 16-channel presentation (Atmos), no diagnostics, damaged data never stops it.
 //
 // Copyright 2025-2026 Rainbaby
 //
 // Licensed under the Apache License, Version 2.0: see COPYING.truehd at the root of this
 // repository for the full text.
 
-//! MLP (Meridian Lossless Packing), the lossless format of DVD-Audio.
+//! MLP (Meridian Lossless Packing), the lossless format of DVD-Audio, and Dolby TrueHD, the same
+//! format taken further for Blu-ray.
 //!
 //! The stream is a row of access units, each worth 40 samples per channel at 44.1 and 48 kHz (80
 //! and 160 at the higher rates). Now and then one holds a major sync with the format, and only
 //! there can decoding begin. A unit has one or two substreams: with two, the first has the
 //! channels of a stereo mix, and the second the others with the matrices that make the full set
 //! out of all of them. barfoo always decodes the full set.
+//!
+//! TrueHD has up to four substreams and says which of them each set of channels (presentation)
+//! takes: stereo, up to 5.1, and up to 7.1, which barfoo decodes when there is one. The fourth
+//! substream has Atmos's objects and is passed over. From the second substream on another kind of
+//! noise can be added to a matrix's sum, instead of the two channels of it.
 //!
 //! A substream's samples come in blocks: for each channel a residual (Huffman code and low bits),
 //! which goes through a predictor of up to eight past outputs and four past errors. Then each
@@ -31,21 +37,26 @@ mod x86;
 
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 use bits::sums;
-use bits::{crc16, crc8_bits, Bits};
+use bits::{crc16, crc8_bits, Bits, DITHER};
 #[cfg(target_arch = "aarch64")]
 use arm::sums;
 #[cfg(target_arch = "x86_64")]
 use x86::sums;
 
-/// The four bytes that open a major sync, four bytes into an access unit.
+/// The four bytes that open a major sync, four bytes into an access unit: MLP's, and TrueHD's.
 pub const SYNC: [u8; 4] = [0xf8, 0x72, 0x6f, 0xbb];
+pub const SYNC_TRUEHD: [u8; 4] = [0xf8, 0x72, 0x6f, 0xba];
 
 /// Most samples per channel in an access unit.
 const MAX_UNIT: usize = 160;
-/// Channels of a DVD-Audio stream at most, and with the two of noise that the matrices see.
-const MAX_CHANNELS: usize = 6;
-const ROW: usize = MAX_CHANNELS + 2;
+/// Channels at most. A row has room for them and the two of noise that the matrices see.
+const MAX_CHANNELS: usize = 8;
+const ROW: usize = 16;
+/// The most channels a matrix takes, noise included.
+const TERMS: usize = MAX_CHANNELS + 2;
 const MAX_MATRICES: usize = 16;
+/// Substreams that may be decoded: the fourth is Atmos's.
+const MAX_SUBSTREAMS: usize = 3;
 
 /// Samples that decoding may write past the unit's own, for a moment.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -67,9 +78,9 @@ pub enum Error {
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         match self {
-            Error::Damaged(what) => write!(f, "damaged MLP data: {what}"),
-            Error::Waiting => f.write_str("no MLP restart point yet"),
-            Error::Unsupported(what) => write!(f, "MLP with {what} isn't supported"),
+            Error::Damaged(what) => write!(f, "damaged MLP or TrueHD data: {what}"),
+            Error::Waiting => f.write_str("no MLP or TrueHD restart point yet"),
+            Error::Unsupported(what) => write!(f, "MLP or TrueHD with {what} isn't supported"),
         }
     }
 }
@@ -81,13 +92,161 @@ type Result<T> = std::result::Result<T, Error>;
 /// What a major sync says of the stream.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Format {
+    pub truehd: bool,
     pub rate: u32,
     /// 16, 20 or 24.
     pub bits: u8,
-    /// DVD-Audio's channel assignment, see `dvda::channel_order`.
-    pub assignment: u8,
+    /// The channels' FFmpeg ids in the stream's order, `channels` of them.
+    order: [u8; MAX_CHANNELS],
+    channels: usize,
     substreams: usize,
+    /// The substreams to decode, a bit for each. The last one's matrices make the channels.
+    mask: u8,
 }
+
+/// A major sync as it is read. TrueHD's leaves open which of its sets of channels the substreams
+/// make: that takes a look at a restart header, see `Sync::format`.
+struct Sync {
+    truehd: bool,
+    rate: u32,
+    bits: u8,
+    /// MLP's channel assignment, or TrueHD's for the sets of up to six and of up to eight.
+    assignments: [u16; 2],
+    /// TrueHD: the fifth pair of eight is at the sides, above, and not in front.
+    side: bool,
+    substreams: usize,
+    /// The substreams that make each set of channels, a bit for each. 0 for none.
+    masks: [u8; 3],
+    /// Its length in bytes.
+    len: usize,
+}
+
+const SYNC_BYTES: usize = 28;
+
+fn rate_of(code: u8) -> Option<u32> {
+    match code {
+        0..=2 => Some(48000 << code),
+        8..=10 => Some(44100 << (code - 8)),
+        _ => None,
+    }
+}
+
+impl Sync {
+    /// The major sync at the start of `d`, if one is there.
+    fn read(d: &[u8]) -> Result<Option<Sync>> {
+        let truehd = match d.first_chunk::<4>() {
+            Some(&SYNC) => false,
+            Some(&SYNC_TRUEHD) => true,
+            _ => return Ok(None),
+        };
+        const SHORT: Error = Error::Damaged("a major sync is cut short");
+        // TrueHD's may say more of its fourth substream, which makes it longer.
+        let more = match d.get(25..27).ok_or(SHORT)? {
+            [flags, len] if truehd && flags & 1 != 0 => 2 * (*len as usize >> 4) + 2,
+            _ => 0,
+        };
+        let len = SYNC_BYTES + more;
+        let d = d.get(..len).ok_or(SHORT)?;
+        if crc16(&d[..len - 2]) != u16::from_be_bytes([d[len - 2], d[len - 1]]) {
+            return Err(Error::Damaged("a major sync's checksum"));
+        }
+        let sync = if truehd { Self::truehd(d) } else { Self::mlp(d) }?;
+        if !(1..=if truehd { 4 } else { 2 }).contains(&sync.substreams) {
+            return Err(Error::Unsupported("this number of substreams"));
+        }
+        Ok(Some(sync))
+    }
+
+    fn mlp(d: &[u8]) -> Result<Sync> {
+        let bits = |code: u8| match code {
+            0..=2 => Some(16 + 4 * code),
+            _ => None,
+        };
+        let (Some(first), Some(rate)) = (bits(d[4] >> 4), rate_of(d[5] >> 4)) else {
+            return Err(Error::Unsupported("this rate or number of bits"));
+        };
+        if rate_of(d[5] & 15).is_some_and(|second| second != rate) {
+            return Err(Error::Unsupported("two sample rates"));
+        }
+        let assignment = d[7] & 0x1f;
+        if assignment > 20 {
+            return Err(Error::Unsupported("this channel assignment"));
+        }
+        let substreams = (d[16] >> 4) as usize;
+        let bits = bits(d[4] & 15).map_or(first, |second| second.max(first));
+        Ok(Sync { truehd: false, rate, bits, assignments: [assignment as u16, 0], side: false, substreams, masks: [(1 << substreams) - 1, 0, 0], len: d.len() })
+    }
+
+    fn truehd(d: &[u8]) -> Result<Sync> {
+        let rate = rate_of(d[4] >> 4).ok_or(Error::Unsupported("this sample rate"))?;
+        // Four bits of the rate, four flags, two for each set's kind of stereo, and the channels.
+        let info = u32::from_be_bytes([d[4], d[5], d[6], d[7]]);
+        Ok(Sync {
+            truehd: true,
+            rate,
+            bits: 24,
+            assignments: [(info >> 15 & 0x1f) as u16, (info & 0x1fff) as u16],
+            side: d[10] & 8 != 0,
+            substreams: (d[16] >> 4) as usize,
+            masks: [1, d[17] >> 2 & 3, d[17] >> 4 & 7],
+            len: d.len(),
+        })
+    }
+
+    /// The substreams to decode: those of the largest set of channels.
+    fn mask(&self) -> u8 {
+        self.masks.iter().rev().copied().find(|m| *m != 0 && *m < 1 << self.substreams).unwrap_or(1)
+    }
+
+    /// `last` is the last channel by the restart header of the last substream to decode.
+    fn format(&self, last: usize) -> Result<Format> {
+        let mask = self.mask();
+        let mut format =
+            Format { truehd: self.truehd, rate: self.rate, bits: self.bits, order: [0; MAX_CHANNELS], channels: 0, substreams: self.substreams, mask };
+        let mut set = |ids: &[u8]| {
+            format.channels = ids.len();
+            format.order.iter_mut().zip(ids).for_each(|(to, id)| *to = *id);
+        };
+        if !self.truehd {
+            let ids: Vec<u8> = crate::dvda::channel_order(self.assignments[0] as u8).iter().map(|id| *id as u8).collect();
+            set(&ids);
+            return Ok(format);
+        }
+        // The same substreams may stand for several sets: the one of so many channels it is.
+        let top = mask.ilog2();
+        for (n, _) in self.masks.iter().enumerate().filter(|(_, m)| m.checked_ilog2() == Some(top)) {
+            let mut ids = [0; 24];
+            let mut count = 0;
+            let mut add = |some: &[u8]| {
+                ids[count..count + some.len()].copy_from_slice(some);
+                count += some.len();
+            };
+            match n {
+                0 if last == 0 => add(&[2]),
+                0 => add(&[0, 1]),
+                _ => {
+                    let bits = if n == 1 || self.side { 5 } else { 13 };
+                    for (bit, some) in SPEAKERS.iter().enumerate().take(bits) {
+                        if self.assignments[n - 1] >> bit & 1 != 0 {
+                            add(if n == 2 && self.side && bit == 4 { &[36, 37] } else { some });
+                        }
+                    }
+                }
+            }
+            if count == last + 1 && count <= MAX_CHANNELS {
+                set(&ids[..count]);
+                return Ok(format);
+            }
+        }
+        Err(Error::Unsupported("this channel assignment"))
+    }
+}
+
+/// The speakers for each bit of TrueHD's channel assignments, as FFmpeg's ids: front pair, centre,
+/// LFE, surrounds, front pair above, inner front pair, back pair, back centre, above, a second
+/// surround pair, wide pair, front centre above, second LFE.
+const SPEAKERS: [&[u8]; 13] =
+    [&[0, 1], &[2], &[3], &[9, 10], &[12, 14], &[6, 7], &[4, 5], &[8], &[11], &[33, 34], &[31, 32], &[13], &[35]];
 
 impl Format {
     /// Samples per channel in each access unit.
@@ -96,43 +255,16 @@ impl Format {
     }
 
     pub fn channels(&self) -> usize {
-        crate::dvda::channel_order(self.assignment).len()
+        self.channels
     }
 
-    /// The major sync at the start of `d`, whose length is `SYNC_BYTES`.
-    fn read(d: &[u8]) -> Result<Format> {
-        let d = d.get(..SYNC_BYTES).ok_or(Error::Damaged("a major sync is cut short"))?;
-        if crc16(&d[..SYNC_BYTES - 2]) != u16::from_be_bytes([d[SYNC_BYTES - 2], d[SYNC_BYTES - 1]]) {
-            return Err(Error::Damaged("a major sync's checksum"));
-        }
-        let bits = |code: u8| match code {
-            0..=2 => Some(16 + 4 * code),
-            _ => None,
-        };
-        let rate = |code: u8| match code {
-            0..=2 => Some(48000 << code),
-            8..=10 => Some(44100 << (code - 8)),
-            _ => None,
-        };
-        let (Some(first), Some(hz)) = (bits(d[4] >> 4), rate(d[5] >> 4)) else {
-            return Err(Error::Unsupported("this rate or number of bits"));
-        };
-        if rate(d[5] & 15).is_some_and(|second| second != hz) {
-            return Err(Error::Unsupported("two sample rates"));
-        }
-        let assignment = d[7] & 0x1f;
-        if assignment > 20 {
-            return Err(Error::Unsupported("this channel assignment"));
-        }
-        let substreams = (d[16] >> 4) as usize;
-        if !(1..=2).contains(&substreams) {
-            return Err(Error::Unsupported("this number of substreams"));
-        }
-        Ok(Format { rate: hz, bits: bits(d[4] & 15).map_or(first, |second| second.max(first)), assignment, substreams })
+    /// The channels' FFmpeg ids, in the order they are given out in.
+    pub fn chmap(&self) -> Vec<i32> {
+        let mut ids: Vec<i32> = self.order[..self.channels].iter().map(|id| *id as i32).collect();
+        ids.sort();
+        ids
     }
 }
-
-const SYNC_BYTES: usize = 28;
 
 /// A matrix: channel `dest` becomes the sum of every channel times its number in `coeffs`, in
 /// 1/16384, plus a bit of the stream.
@@ -143,8 +275,10 @@ struct Matrix {
     bit: u32,
     /// The channels whose number isn't zero, `terms` of them, and those numbers.
     terms: usize,
-    from: [u8; ROW],
-    coeffs: [i32; ROW],
+    from: [u8; TERMS],
+    coeffs: [i32; TERMS],
+    /// How far TrueHD's second kind of noise is shifted before it is added, 0 for none of it.
+    dither: u32,
 }
 
 const NO_BIT: u32 = 15;
@@ -197,6 +331,12 @@ struct Substream {
     last: usize,
     noise_shift: u32,
     seed: u32,
+    /// The noise is TrueHD's second kind, a table for each access unit. Then `noisy` says whether
+    /// any matrix takes it, and `quiet` counts units. `drawn`: this unit's table is made.
+    second: bool,
+    drawn: bool,
+    /// The time the access unit is to be heard, in samples, as TrueHD's restart headers have it.
+    time: u16,
     protected: bool,
     /// Where each channel goes in the stream's channel order.
     places: [usize; MAX_CHANNELS],
@@ -209,8 +349,8 @@ struct Substream {
     noisy: bool,
     /// Samples since the noise was last made: nobody asked for it.
     quiet: usize,
-    output_shift: [i32; ROW],
-    quantiser: [u32; ROW],
+    output_shift: [i32; MAX_CHANNELS],
+    quantiser: [u32; MAX_CHANNELS],
     channels: [Channel; MAX_CHANNELS],
     /// The outputs folded together, for the next restart header's check.
     check: u32,
@@ -229,6 +369,9 @@ impl Default for Substream {
             last: 0,
             noise_shift: 0,
             seed: 0,
+            second: false,
+            drawn: false,
+            time: 0,
             protected: false,
             places: [0; MAX_CHANNELS],
             guards: 0xff,
@@ -238,8 +381,8 @@ impl Default for Substream {
             bypass: 0,
             noisy: false,
             quiet: 0,
-            output_shift: [0; ROW],
-            quantiser: [0; ROW],
+            output_shift: [0; MAX_CHANNELS],
+            quantiser: [0; MAX_CHANNELS],
             channels: [Channel::default(); MAX_CHANNELS],
             check: 0,
             changed: true,
@@ -258,13 +401,19 @@ struct Past {
     errors: [[i32; 2]; MAX_UNIT + 4],
 }
 
+/// TrueHD's second kind of noise: a number for each row of an access unit, and up to the next
+/// power of two.
+type Dither = [i8; 256];
+
 pub struct Decoder {
     format: Option<Format>,
-    substreams: [Substream; 2],
+    substreams: [Substream; MAX_SUBSTREAMS],
     rows: Box<Rows>,
     past: Box<Past>,
     /// Each row's bypassed bits for the block being read, the last matrix's lowest.
     bypassed: Box<[u16; MAX_UNIT]>,
+    /// TrueHD's second kind of noise for the access unit.
+    dither: Box<Dither>,
     /// The output channel for each place in the stream's channel order.
     slots: [usize; MAX_CHANNELS],
     /// The samples since the restart header before didn't match the check in the last one read.
@@ -291,6 +440,7 @@ impl Decoder {
             rows: Box::new([[0; ROW]; MAX_UNIT]),
             past: Box::new(Past { outputs: [[0; 2]; MAX_UNIT + 8], errors: [[0; 2]; MAX_UNIT + 4] }),
             bypassed: Box::new([0; MAX_UNIT]),
+            dither: Box::new([0; 256]),
             slots: [0; MAX_CHANNELS],
             mismatch: false,
             #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -318,7 +468,9 @@ impl Decoder {
 
     /// Decode an access unit, adding its samples to `out`: interleaved, left-justified, the
     /// channels in the order of their FFmpeg ids. Gives the number of samples per channel, which
-    /// is less than `Format::unit` where the stream ends. After an error `out` is as it was.
+    /// is less than `Format::unit` where the stream ends, and 0 for a unit that says the one before
+    /// it again: TrueHD can have those where two streams were joined. After an error `out` is as it
+    /// was.
     pub fn decode(&mut self, unit: &[u8], out: &mut Vec<i32>) -> Result<usize> {
         let before = out.len();
         let got = self.unit(unit, out);
@@ -334,54 +486,80 @@ impl Decoder {
         let head = unit.get(..4).ok_or(SHORT)?;
         let len = 2 * ((head[0] as usize & 15) << 8 | head[1] as usize);
         let unit = unit.get(..len).ok_or(SHORT)?;
-        let mut at = 4;
-        let sync = unit.get(4..8) == Some(&SYNC[..]);
-        let format = match self.format {
-            _ if sync => {
-                at += SYNC_BYTES;
-                Format::read(&unit[4..])?
-            }
-            Some(f) => f,
-            None => return Err(Error::Waiting),
+        let sync = if unit.get(4..7) == Some(&SYNC[..3]) { Sync::read(&unit[4..])? } else { None };
+        let at = 4 + sync.as_ref().map_or(0, |s| s.len);
+        let (truehd, substreams, mask) = match (&sync, &self.format) {
+            (Some(s), _) => (s.truehd, s.substreams, s.mask()),
+            (None, Some(f)) => (f.truehd, f.substreams, f.mask),
+            (None, None) => return Err(Error::Waiting),
         };
-        let directory = unit.get(at..at + 2 * format.substreams).ok_or(SHORT)?;
-        let parity = head.iter().chain(directory).fold(0, |p, b| p ^ b);
+        // Where each substream ends, and whether it has a checksum.
+        let mut parts = [(0, false); 4];
+        let mut directory = at;
+        for part in &mut parts[..substreams] {
+            let entry = unit.get(directory..directory + 2).ok_or(SHORT)?;
+            let entry = u16::from_be_bytes([entry[0], entry[1]]);
+            *part = (2 * (entry as usize & 0xfff), entry & 0x2000 != 0);
+            directory += 2;
+            if entry & 0x8000 != 0 {
+                // A gain for quiet listening, which isn't applied.
+                if !truehd {
+                    return Err(Error::Damaged("a substream's directory entry"));
+                }
+                directory += 2;
+            }
+        }
+        let parity = head.iter().chain(unit.get(at..directory).ok_or(SHORT)?).fold(0, |p, b| p ^ b);
         if (parity ^ parity >> 4) & 15 != 15 {
             return Err(Error::Damaged("an access unit's parity"));
         }
+        let body = &unit[directory..];
+        let segment = |n: usize| {
+            let from = if n > 0 { parts[n - 1].0 } else { 0 };
+            body.get(from..parts[n].0).ok_or(Error::Damaged("a substream's length"))
+        };
+        let top = mask.ilog2() as usize;
         // Only now is the sync known to be one.
-        if self.format != Some(format) {
-            self.format = Some(format);
-            self.reset();
-            let order = crate::dvda::channel_order(format.assignment);
-            for (slot, id) in self.slots.iter_mut().zip(order) {
-                *slot = order.iter().filter(|other| *other < id).count();
+        let format = match (sync, self.format) {
+            (Some(sync), _) => {
+                let mut last = 0;
+                if truehd {
+                    let mut bits = Bits::new(segment(top)?);
+                    if !(bits.flag() && bits.flag()) {
+                        return Err(Error::Damaged("a restart header is missing"));
+                    }
+                    last = Restart::read(&mut bits, MAX_CHANNELS, true)?.last;
+                }
+                let format = sync.format(last)?;
+                if self.format != Some(format) {
+                    self.format = Some(format);
+                    self.reset();
+                    let order = &format.order[..format.channels];
+                    for (slot, id) in self.slots.iter_mut().zip(order) {
+                        *slot = order.iter().filter(|other| *other < id).count();
+                    }
+                }
+                format
             }
-        }
-        let segments = &unit[at + directory.len()..];
+            (None, Some(f)) => f,
+            (None, None) => return Err(Error::Waiting),
+        };
         let channels = format.channels();
-        let (mut from, mut dropped) = (0, 0);
+        let mut ending = End::default();
         let start = out.len();
         out.resize(start + format.unit() * channels + SPARE, 0);
-        for (n, entry) in directory.chunks_exact(2).enumerate() {
-            let entry = u16::from_be_bytes([entry[0], entry[1]]);
-            if entry & 0x8000 != 0 {
-                return Err(Error::Damaged("a substream's directory entry"));
-            }
-            let to = 2 * (entry as usize & 0xfff);
-            let segment = segments.get(from..to).ok_or(Error::Damaged("a substream's length"))?;
-            from = to;
-            let output = (n + 1 == format.substreams).then(|| &mut out[start..]);
-            dropped = self.segment(n, segment, entry & 0x2000 != 0, &format, output)?;
+        for n in (0..=top).filter(|n| mask >> n & 1 != 0) {
+            let output = (n == top).then(|| &mut out[start..]);
+            ending = self.segment(n, segment(n)?, parts[n].1, &format, output)?;
         }
-        let kept = format.unit() - dropped.min(format.unit());
+        let kept = if ending.again { 0 } else { format.unit() - ending.spare.min(format.unit()) };
         out.truncate(start + kept * channels);
         Ok(kept)
     }
 
     /// Decode a substream's part of an access unit. The last substream has the matrices, and
-    /// gives the `output`. Returns how many samples at the end are only there to fill the unit.
-    fn segment(&mut self, n: usize, data: &[u8], checked: bool, format: &Format, mut output: Option<&mut [i32]>) -> Result<usize> {
+    /// gives the `output`.
+    fn segment(&mut self, n: usize, data: &[u8], checked: bool, format: &Format, mut output: Option<&mut [i32]>) -> Result<End> {
         let mut data = data;
         if checked {
             let (body, stored) = data.split_at_checked(data.len().wrapping_sub(2)).ok_or(Error::Damaged("a substream is cut short"))?;
@@ -396,15 +574,26 @@ impl Decoder {
         let s = &mut self.substreams[n];
         let mut bits = Bits::new(data);
         let mut done = 0;
+        let mut end = End::default();
+        s.next_unit(format.unit());
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-        if let Some(fast) = &mut self.fast {
+        let mut fast = self.fast.as_mut().filter(|_| format.channels() <= fast::CHANNELS);
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        if let Some(fast) = &mut fast {
             fast.load(data);
         }
         loop {
             if bits.flag() {
                 if bits.flag() {
-                    let check = s.restart(&mut bits, format.channels())?;
-                    self.mismatch |= output.is_some() && check;
+                    let (ready, due) = (s.ready, s.time);
+                    let mut wrong = s.restart(&Restart::read(&mut bits, format.channels(), format.truehd)?);
+                    if format.truehd {
+                        // Where another stream was joined on, the check is of samples that were cut.
+                        wrong &= s.time == due.wrapping_add(done as u16);
+                        end.again |= ready && done == 0 && s.time == due.wrapping_sub(format.unit() as u16);
+                        s.time = s.time.wrapping_sub(done as u16);
+                    }
+                    self.mismatch |= output.is_some() && wrong;
                 }
                 if !s.ready {
                     return Err(Error::Waiting);
@@ -426,9 +615,9 @@ impl Decoder {
                 return Err(Error::Damaged("a substream ends too early"));
             }
             #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-            if let Some(fast) = &mut self.fast {
+            if let Some(fast) = &mut fast {
                 let output = output.as_deref_mut().map(|out| (out, format.channels()));
-                fast::block(s, n, fast, &mut bits, done, to - done, output, &self.slots)?;
+                fast::block(s, n, fast, &mut bits, done, to - done, output, &self.slots, &mut self.dither)?;
                 done = to;
                 if bits.flag() {
                     break;
@@ -446,7 +635,7 @@ impl Decoder {
             }
             s.predict(rows, &mut self.past);
             if let Some(out) = output.as_deref_mut() {
-                s.rematrix(rows, bypassed);
+                s.rematrix(rows, bypassed, done, format.unit(), &mut self.dither);
                 let channels = format.channels();
                 s.deliver(rows, &mut out[done * channels..to * channels], &self.slots)?;
             }
@@ -463,23 +652,50 @@ impl Decoder {
         if bits.left() >= 32 && bits.peek(18) == 0x348d3 {
             bits.skip(18);
             if bits.flag() {
-                return Ok(bits.get(13) as usize);
+                end.spare = bits.get(13) as usize;
             }
         }
-        Ok(0)
+        Ok(end)
     }
 }
 
-impl Substream {
-    /// Read a restart header. Says whether the samples before it fail its check.
-    fn restart(&mut self, bits: &mut Bits, channels: usize) -> Result<bool> {
+/// What is to be known of an access unit once a substream's part of it was decoded.
+#[derive(Default)]
+struct End {
+    /// Samples at the end that are only there to fill the unit.
+    spare: usize,
+    /// It has the time of the unit before it once more.
+    again: bool,
+}
+
+/// A restart header's contents.
+#[derive(Default)]
+struct Restart {
+    min: usize,
+    max: usize,
+    last: usize,
+    second: bool,
+    time: u16,
+    noise_shift: u32,
+    seed: u32,
+    protected: bool,
+    check: u32,
+    places: [usize; MAX_CHANNELS],
+}
+
+impl Restart {
+    /// Read the restart header of a substream, in a stream of so many `channels`.
+    fn read(bits: &mut Bits, channels: usize, truehd: bool) -> Result<Restart> {
         let start = bits.at();
-        if bits.get(14) != 0x31ea {
-            return Err(Error::Damaged("a restart header's mark"));
-        }
-        bits.skip(16);
-        let mut new = Substream { min: bits.get(4) as usize, max: bits.get(4) as usize, last: bits.get(4) as usize, ..Default::default() };
-        if new.min > new.max || new.max > new.last || new.last >= channels {
+        let second = match bits.get(14) {
+            0x31ea => false,
+            0x31eb if truehd => true,
+            _ => return Err(Error::Damaged("a restart header's mark")),
+        };
+        let time = bits.get(16) as u16;
+        let mut new = Restart { min: bits.get(4) as usize, max: bits.get(4) as usize, last: bits.get(4) as usize, second, time, ..Default::default() };
+        // One past the last channel is the first of none: a substream may have matrices alone.
+        if new.min > new.max + 1 || new.max > new.last || new.last >= channels {
             return Err(Error::Damaged("a restart header's channels"));
         }
         new.noise_shift = bits.get(4);
@@ -487,12 +703,12 @@ impl Substream {
         // The most the outputs are shifted, and the most bits numbers have (twice).
         bits.skip(4 + 5 + 5 + 5);
         new.protected = bits.flag();
-        let check = bits.get(8);
+        new.check = bits.get(8);
         bits.skip(16);
         let mut taken = 0u8;
         for place in &mut new.places[..=new.last] {
             *place = bits.get(6) as usize;
-            if *place >= channels || taken >> *place & 1 != 0 {
+            if *place >= if truehd { new.last + 1 } else { channels } || taken >> *place & 1 != 0 {
                 return Err(Error::Damaged("a restart header's channel order"));
             }
             taken |= 1 << *place;
@@ -501,11 +717,28 @@ impl Substream {
         if bits.get(8) != crc8_bits(bits, start, end) as u32 || bits.overran() {
             return Err(Error::Damaged("a restart header's checksum"));
         }
+        Ok(new)
+    }
+}
+
+impl Substream {
+    /// Start anew with a restart header. Says whether the samples before it fail its check.
+    fn restart(&mut self, r: &Restart) -> bool {
         let folded = self.check ^ self.check >> 16;
-        let wrong = self.ready && (folded ^ folded >> 8) & 0xff != check;
-        new.ready = true;
-        *self = new;
-        Ok(wrong)
+        let wrong = self.ready && (folded ^ folded >> 8) & 0xff != r.check;
+        // The matrices stay as they are, being many: there are none until a header gives some.
+        self.matrix_count = 0;
+        (self.bypass, self.noisy, self.quiet) = (0, false, 0);
+        (self.min, self.max, self.last) = (r.min, r.max, r.last);
+        (self.noise_shift, self.seed) = (r.noise_shift, r.seed);
+        (self.second, self.drawn, self.time) = (r.second, false, r.time);
+        (self.protected, self.places) = (r.protected, r.places);
+        (self.guards, self.block) = (0xff, 8);
+        (self.output_shift, self.quantiser) = ([0; MAX_CHANNELS], [0; MAX_CHANNELS]);
+        self.channels[r.min..=r.max].fill(Channel::default());
+        self.check = 0;
+        (self.ready, self.changed, self.fresh) = (true, true, true);
+        wrong
     }
 
     /// Read a block header: the parameters that change.
@@ -534,12 +767,19 @@ impl Substream {
                     m.bit = self.bypass;
                     self.bypass += 1;
                 }
-                for from in 0..self.last + 3 {
+                for from in 0..self.last + if self.second { 1 } else { 3 } {
                     let c = if bits.flag() { bits.signed(fraction + 2) << (14 - fraction) } else { 0 };
                     if c != 0 {
                         (m.from[m.terms], m.coeffs[m.terms]) = (from as u8, c);
                         m.terms += 1;
                         self.noisy |= from > self.last;
+                    }
+                }
+                if self.second {
+                    let scale = bits.get(4);
+                    if scale > 0 {
+                        m.dither = 7 + scale;
+                        self.noisy = true;
                     }
                 }
             }
@@ -668,9 +908,39 @@ impl Substream {
         self.seed = bits ^ bits >> 18;
     }
 
-    /// Fill in the noise and apply the matrices, one after the other.
-    fn rematrix(&mut self, rows: &mut [[i32; ROW]], bypassed: &[u16]) {
-        if self.noisy {
+    /// Take note of a new access unit of `unit` rows.
+    fn next_unit(&mut self, unit: usize) {
+        self.time = self.time.wrapping_add(unit as u16);
+        if self.second {
+            self.quiet += !self.drawn as usize;
+            self.drawn = false;
+        }
+    }
+
+    /// Have the second kind of noise for an access unit of `unit` rows in `table`, if a matrix
+    /// takes any and it isn't there yet.
+    fn draw(&mut self, unit: usize, table: &mut Dither) {
+        if !self.second || !self.noisy || std::mem::replace(&mut self.drawn, true) {
+            return;
+        }
+        let stir = |seed: u32| {
+            let high = seed >> 15;
+            (seed << 8 ^ high ^ high << 5) & 0x7f_ffff
+        };
+        let size = unit.next_power_of_two();
+        self.seed = (0..std::mem::take(&mut self.quiet) * size).fold(self.seed, |s, _| stir(s));
+        for v in &mut table[..size] {
+            *v = DITHER[(self.seed >> 15) as usize];
+            self.seed = stir(self.seed);
+        }
+    }
+
+    /// Fill in the noise and apply the matrices, one after the other, to the rows from `done` on of
+    /// a unit of `unit`.
+    fn rematrix(&mut self, rows: &mut [[i32; ROW]], bypassed: &[u16], done: usize, unit: usize, dither: &mut Dither) {
+        if self.second {
+            self.draw(unit, dither);
+        } else if self.noisy {
             let mut noise = [0; MAX_UNIT + 16];
             self.make_noise(rows.len(), &mut noise);
             for (row, v) in rows.iter_mut().zip(noise) {
@@ -680,8 +950,12 @@ impl Substream {
         } else {
             self.quiet += rows.len();
         }
-        for m in &self.matrices[..self.matrix_count] {
+        for (n, m) in self.matrices[..self.matrix_count].iter().enumerate() {
             let mask = -1i32 << self.quantiser[m.dest];
+            if m.dither > 0 {
+                m.apply_dithered(rows, bypassed, mask, |row| m.noise(dither, self.matrix_count - n, done + row, unit));
+                continue;
+            }
             match m.terms {
                 0 => m.apply::<0>(rows, bypassed, mask),
                 1 => m.apply::<1>(rows, bypassed, mask),
@@ -691,7 +965,9 @@ impl Substream {
                 5 => m.apply::<5>(rows, bypassed, mask),
                 6 => m.apply::<6>(rows, bypassed, mask),
                 7 => m.apply::<7>(rows, bypassed, mask),
-                _ => m.apply::<8>(rows, bypassed, mask),
+                8 => m.apply::<8>(rows, bypassed, mask),
+                9 => m.apply::<9>(rows, bypassed, mask),
+                _ => m.apply::<10>(rows, bypassed, mask),
             }
         }
     }
@@ -704,7 +980,9 @@ impl Substream {
             3 => self.deliver_to::<3>(rows, out, slots),
             4 => self.deliver_to::<4>(rows, out, slots),
             5 => self.deliver_to::<5>(rows, out, slots),
-            _ => self.deliver_to::<6>(rows, out, slots),
+            6 => self.deliver_to::<6>(rows, out, slots),
+            7 => self.deliver_to::<7>(rows, out, slots),
+            _ => self.deliver_to::<8>(rows, out, slots),
         };
         if range >> 23 != 0 {
             return Err(Error::Damaged("samples out of range"));
@@ -736,6 +1014,23 @@ impl Substream {
 }
 
 impl Matrix {
+    /// What the second kind of noise adds to the sum in `row` of a unit of `unit` rows. `step` is 1
+    /// for the last matrix, and one more for each before it.
+    #[inline(always)]
+    fn noise(&self, table: &Dither, step: usize, row: usize, unit: usize) -> i64 {
+        let at = step * (2 * row + 1) + row;
+        (table[at & (unit.next_power_of_two() - 1) & 255] as i64) << self.dither
+    }
+
+    /// `apply` for any number of terms, with `noise(i)` added to the sum of row `i`.
+    fn apply_dithered(&self, rows: &mut [[i32; ROW]], bypassed: &[u16], mask: i32, noise: impl Fn(usize) -> i64) {
+        for (i, (row, bypassed)) in rows.iter_mut().zip(bypassed).enumerate() {
+            let terms = self.from.iter().zip(&self.coeffs).take(self.terms);
+            let sum = terms.fold(noise(i), |sum, (from, c)| sum + row[*from as usize % ROW] as i64 * *c as i64);
+            row[self.dest] = ((sum >> 14) as i32 & mask).wrapping_add((bypassed >> self.bit & 1) as i32);
+        }
+    }
+
     /// Work out channel `dest` of every row; `N` is the number of terms.
     fn apply<const N: usize>(&self, rows: &mut [[i32; ROW]], bypassed: &[u16], mask: i32) {
         let from: [usize; N] = std::array::from_fn(|i| self.from[i] as usize % ROW);

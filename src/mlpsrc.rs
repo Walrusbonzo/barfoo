@@ -1,16 +1,28 @@
-//! MLP for the decoder: a DVD-Audio track's or a file's access units, decoded by barfoo's own
-//! decoder (`mlp`). FFmpeg only cuts a `.mlp` file (or another container) into its units.
+//! MLP and TrueHD for the decoder: the access units of a DVD-Audio track, a Blu-ray playlist or a
+//! file, decoded by barfoo's own decoder (`mlp`). FFmpeg only cuts a playlist, a `.mlp` or `.thd`
+//! file or another container into the units.
 
 use crate::decode::PcmFormat;
 use crate::dvda;
 use crate::mlp;
 use anyhow::{bail, Result};
 use ffmpeg_next as ff;
+use std::collections::VecDeque;
 
 /// Where the access units come from.
 enum Units {
     Disc { reader: dvda::Reader, first_pts: u32, length: f64 },
-    File { ictx: ff::format::context::Input, stream: usize, tb: f64, start: f64, length: Option<f64> },
+    /// `bd`: a Blu-ray playlist, sought by libbluray's entry points; `start` then follows the clip
+    /// being read. `rest`: what a packet has after the unit last taken from it.
+    File {
+        ictx: ff::format::context::Input,
+        stream: usize,
+        tb: f64,
+        start: f64,
+        length: Option<f64>,
+        bd: Option<Box<crate::bluray::Seeker>>,
+        rest: Vec<u8>,
+    },
 }
 
 pub struct Mlp {
@@ -21,6 +33,8 @@ pub struct Mlp {
     pub fmt: PcmFormat,
     /// Units still to come that lie before the track: decoded for what follows, not heard.
     lead: usize,
+    /// Units read ahead to learn where a seek has led; the first has the time found out.
+    ahead: VecDeque<(Vec<u8>, Option<f64>)>,
     /// Audio came since the start or the last seek. Until then units that can't be decoded are
     /// passed over, as decoding only begins at a sync point; after that they are silence.
     settled: bool,
@@ -36,6 +50,30 @@ pub struct Mlp {
     failed: Option<anyhow::Error>,
 }
 
+/// Take the first access unit off a packet, which may hold several, and leave the others in `rest`.
+fn cut(mut packet: Vec<u8>, rest: &mut Vec<u8>) -> Vec<u8> {
+    let len = packet.first_chunk().map_or(0, |[a, b]: &[u8; 2]| 2 * ((*a as usize & 15) << 8 | *b as usize));
+    if len >= 4 && len < packet.len() {
+        *rest = packet.split_off(len);
+    }
+    packet
+}
+
+/// How many units are read after a seek to learn its time: more than twice what a transport
+/// stream's packet holds.
+const AHEAD: usize = 64;
+
+/// Where the first of some units starts, from the times they came with; each lasts `unit` seconds.
+/// After a seek in a transport stream, FFmpeg gives the time of the first unit in a packet to the
+/// first sync point there, which may be several units later. From the next packet on the times are
+/// right. Matroska's are rounded to a millisecond, more than a unit may last. So the middle one of
+/// the later half's answers it is.
+fn first_time(times: &[Option<f64>], unit: f64) -> Option<f64> {
+    let mut starts: Vec<f64> = times.iter().enumerate().skip(times.len() / 2).filter_map(|(i, t)| t.map(|t| t - i as f64 * unit)).collect();
+    starts.sort_by(f64::total_cmp);
+    starts.get(starts.len() / 2).copied()
+}
+
 /// Samples per channel read at a time, or a little more: a unit has as few as 40, and everything
 /// after this costs something for each piece.
 const AT_ONCE: usize = 1024;
@@ -47,12 +85,19 @@ impl Mlp {
         Ok(Self::new(Units::Disc { reader, first_pts: info.first_pts, length: info.pts_len as f64 / 90000.0 }))
     }
 
-    /// The MLP `stream` of a file FFmpeg opened; `length` in seconds when it is known.
+    /// The MLP or TrueHD `stream` of a file FFmpeg opened; `length` in seconds when it is known.
     pub fn contained(ictx: ff::format::context::Input, stream: usize, length: Option<f64>) -> Result<Self> {
         let Some(st) = ictx.stream(stream) else { bail!("no such stream") };
         let tb = f64::from(st.time_base());
         let start = if st.start_time() == ff::ffi::AV_NOPTS_VALUE { 0.0 } else { st.start_time() as f64 * tb };
-        Ok(Self::new(Units::File { ictx, stream, tb, start, length }))
+        Ok(Self::new(Units::File { ictx, stream, tb, start, length, bd: None, rest: vec![] }))
+    }
+
+    /// The TrueHD `stream` of a Blu-ray playlist, opened at its beginning.
+    pub fn bluray(ictx: ff::format::context::Input, stream: usize, seeker: Box<crate::bluray::Seeker>) -> Result<Self> {
+        let Some(st) = ictx.stream(stream) else { bail!("no such stream") };
+        let (tb, start) = (f64::from(st.time_base()), seeker.title.offset_at(0.0));
+        Ok(Self::new(Units::File { ictx, stream, tb, start, length: None, bd: Some(seeker), rest: vec![] }))
     }
 
     fn new(units: Units) -> Self {
@@ -62,6 +107,7 @@ impl Mlp {
             format: None,
             fmt: PcmFormat { rate: 0, channels: 0, bits: 0, chmap: vec![], spdif: None },
             lead: 0,
+            ahead: VecDeque::new(),
             settled: false,
             base: 0.0,
             count: 0,
@@ -74,6 +120,9 @@ impl Mlp {
 
     /// The next access unit, and its time when it has one.
     fn unit(&mut self) -> Result<Option<(Vec<u8>, Option<f64>)>> {
+        if let Some(unit) = self.ahead.pop_front() {
+            return Ok(Some(unit));
+        }
         match &mut self.units {
             Units::Disc { reader, .. } => {
                 let unit = reader.next()?;
@@ -81,12 +130,16 @@ impl Mlp {
                 self.lead += std::mem::take(&mut reader.pre_units);
                 Ok(unit.map(|u| (u, None)))
             }
-            Units::File { ictx, stream, tb, start, .. } => loop {
+            Units::File { ictx, stream, tb, start, rest, .. } => loop {
+                if !rest.is_empty() {
+                    let unit = std::mem::take(rest);
+                    return Ok(Some((cut(unit, rest), None)));
+                }
                 let mut pkt = ff::Packet::empty();
                 match pkt.read(ictx) {
                     Ok(()) if pkt.stream() == *stream => {
-                        let time = pkt.pts().map(|t| (t as f64 * *tb - *start).max(0.0));
-                        return Ok(Some((pkt.data().unwrap_or_default().to_vec(), time)));
+                        let time = pkt.pts().map(|t| t as f64 * *tb - *start);
+                        return Ok(Some((cut(pkt.data().unwrap_or_default().to_vec(), rest), time)));
                     }
                     Ok(()) => {}
                     Err(ff::Error::Eof) => return Ok(None),
@@ -123,20 +176,19 @@ impl Mlp {
         loop {
             let Some((unit, time)) = self.unit()? else { return Ok(false) };
             if let Some(t) = time.filter(|_| !self.settled) {
-                (self.base, self.count) = (t, 0);
+                (self.base, self.count) = (t.max(0.0), 0);
             }
             let at = self.base + self.count as f64 / self.fmt.rate.max(1) as f64;
             let got = self.decoder.decode(&unit, &mut self.data);
             if let Some(now) = self.decoder.format() {
                 match self.format {
                     None => {
-                        let mut chmap = dvda::channel_order(now.assignment).to_vec();
-                        chmap.sort();
                         let bits = if now.bits == 16 { 16 } else { 24 };
-                        self.fmt = PcmFormat { rate: now.rate, channels: now.channels() as u16, bits, chmap, spdif: None };
+                        self.fmt = PcmFormat { rate: now.rate, channels: now.channels() as u16, bits, chmap: now.chmap(), spdif: None };
                         self.format = Some(now);
                     }
-                    Some(f) if f != now => bail!("the MLP stream's format changes at {at:.1} s"),
+                    // Which substreams the channels are made of doesn't matter.
+                    Some(f) if (f.rate, f.chmap()) != (now.rate, now.chmap()) => bail!("the stream's format changes at {at:.1} s"),
                     _ => {}
                 }
             }
@@ -184,6 +236,11 @@ impl Mlp {
         std::mem::take(&mut self.damage)
     }
 
+    /// The codec's name, as FFmpeg has it.
+    pub fn codec(&self) -> &'static str {
+        if self.format.is_some_and(|f| f.truehd) { "truehd" } else { "mlp" }
+    }
+
     pub fn duration(&self) -> Option<f64> {
         match &self.units {
             Units::Disc { length, .. } => Some(*length),
@@ -191,13 +248,58 @@ impl Mlp {
         }
     }
 
+    /// Read some units ahead and give the first its true time, which is returned.
+    fn look_ahead(&mut self) -> Result<Option<f64>> {
+        let (Units::File { tb, bd, .. }, Some(f)) = (&self.units, self.format) else { return Ok(None) };
+        let unit = f.unit() as f64 / f.rate as f64;
+        // Times too coarse for the units, which then begin at whole ones from the file's start.
+        let coarse = *tb > unit / 4.0 && bd.is_none();
+        let (mut units, mut times) = (VecDeque::new(), Vec::new());
+        while units.len() < AHEAD {
+            let Some((data, time)) = self.unit()? else { break };
+            // A disc's next clip has times of its own.
+            let other = matches!((times.first(), time), (Some(Some(a)), Some(b)) if (b - a - times.len() as f64 * unit).abs() > 0.25);
+            units.push_back((data, None));
+            if other {
+                break;
+            }
+            times.push(time);
+        }
+        let mut first = first_time(&times, unit);
+        if coarse {
+            first = first.map(|t| (t / unit).round() * unit);
+        }
+        if let Some(u) = units.front_mut() {
+            u.1 = first;
+        }
+        self.ahead = units;
+        Ok(first)
+    }
+
     /// Go to a place near `secs`, as a rule before it: `at` tells where, after the next `read`.
     pub fn seek(&mut self, secs: f64) -> Result<()> {
+        self.go(secs)?;
+        // The sync point found may come after the place asked for.
+        if self.look_ahead()?.is_some_and(|t| t > secs + 1e-6) && secs > 0.0 {
+            self.go((secs - 0.25).max(0.0))?;
+            self.look_ahead()?;
+        }
+        Ok(())
+    }
+
+    fn go(&mut self, secs: f64) -> Result<()> {
+        self.ahead.clear();
         self.base = match &mut self.units {
             // Early enough for a sync point before the target: `Reader::seek` lands within 0.3 s,
             // and there is one every 0.1 s or so.
             Units::Disc { reader, first_pts, length } => reader.seek((secs - 0.4).max(0.0), *first_pts, *length)?,
-            Units::File { ictx, start, .. } => {
+            Units::File { ictx, start, bd: Some(bd), rest, .. } => {
+                rest.clear();
+                *start = bd.seek(ictx, secs)?;
+                secs
+            }
+            Units::File { ictx, start, rest, .. } => {
+                rest.clear();
                 let ts = ((secs + *start) * ff::ffi::AV_TIME_BASE as f64) as i64;
                 ictx.seek(ts, ..ts + 1)?;
                 secs
@@ -209,5 +311,26 @@ impl Mlp {
         self.failed = None;
         self.decoder.reset();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_first_units_time() {
+        let unit = 40.0 / 48000.0;
+        let near = |times: &[Option<f64>], to: f64, by: f64| (first_time(times, unit).unwrap() - to).abs() < by;
+        // A transport stream: the first ten units are said to be seven too early.
+        let times: Vec<_> = (0..AHEAD).map(|i| Some(5.0 + unit * if i < 10 { i as f64 - 7.0 } else { i as f64 })).collect();
+        assert!(near(&times, 5.0, 1e-9));
+        // Matroska: rounded to a millisecond.
+        for start in 0..12 {
+            let start = start as f64 * unit;
+            let times: Vec<_> = (0..AHEAD).map(|i| Some(((start + i as f64 * unit) * 1000.0).round() / 1000.0)).collect();
+            assert!(near(&times, start, unit / 2.0));
+        }
+        assert!(first_time(&[], unit).is_none() && first_time(&[None, None], unit).is_none());
     }
 }

@@ -2,7 +2,7 @@ truehd
 Copyright 2025-2026 Rainbaby
 Project: https://github.com/truehdd/truehdd
 
-barfoo's MLP decoder (src/mlp) is ported from version 0.9.0 of this crate, with changes.
+barfoo's MLP and TrueHD decoder (src/mlp) is ported from version 0.9.0 of this crate, with changes.
 
 
                                  Apache License

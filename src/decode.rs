@@ -160,7 +160,7 @@ enum Source {
     Sacd { reader: FrameReader, held: Option<Frame>, track: sacd::SacdTrack, first_lsn: u32, own_dst: Option<OwnDst> },
     /// A DVD-Audio track in LPCM.
     Dvda { reader: dvda::Reader, first_pts: u32, duration: f64 },
-    /// MLP from a DVD-Audio disc or a file, decoded by barfoo itself.
+    /// MLP or TrueHD from a disc or a file, decoded by barfoo itself.
     Mlp(Box<crate::mlpsrc::Mlp>),
     /// FLAC, decoded by barfoo itself: FFmpeg is never asked to.
     Flac(Flac),
@@ -524,6 +524,12 @@ impl Decoder {
             let st = ictx.stream(stream).unwrap();
             let tb = f64::from(st.time_base());
             let ctx = ff::codec::context::Context::from_parameters(st.parameters())?;
+            if ctx.id() == ff::codec::Id::TRUEHD {
+                let mlp = crate::mlpsrc::Mlp::bluray(ictx, stream, Box::new(seeker))?;
+                let mut d = Self::open_native(path, subtrack, max_rate, Source::Mlp(Box::new(mlp)))?;
+                d.set_range(from, from + len)?;
+                return Ok(d);
+            }
             let codec = ctx.id().name().to_string();
             let dec = ctx.decoder().audio()?;
             (Source::File { ictx, stream, tb, start, bd: Some(Box::new(seeker)) }, dec, codec)
@@ -565,7 +571,7 @@ impl Decoder {
                 ((*p).duration > 0 && (*p).duration_estimation_method != ff::ffi::AVDurationEstimationMethod::AVFMT_DURATION_FROM_BITRATE)
                     .then(|| (*p).duration as f64 / ff::ffi::AV_TIME_BASE as f64)
             };
-            if ictx.stream(stream).unwrap().parameters().id() == ff::codec::Id::MLP {
+            if matches!(ictx.stream(stream).unwrap().parameters().id(), ff::codec::Id::MLP | ff::codec::Id::TRUEHD) {
                 return Self::open_native(path, subtrack, max_rate, Source::Mlp(Box::new(crate::mlpsrc::Mlp::contained(ictx, stream, expected)?)));
             }
             let st = ictx.stream(stream).unwrap();
@@ -650,7 +656,8 @@ impl Decoder {
         let (codec, fmt) = match &src {
             Source::Flac(f) => ("flac", f.fmt.clone()),
             Source::WavPack(w) => ("wavpack", w.fmt.clone()),
-            Source::Mlp(m) => ("mlp", m.fmt.clone()),
+            // Known after the first unit.
+            Source::Mlp(m) => ("", m.fmt.clone()),
             _ => unreachable!(),
         };
         let mut d = Decoder {
@@ -683,6 +690,9 @@ impl Decoder {
             _ => unreachable!(),
         };
         d.diag.expected = duration;
+        if let Source::Mlp(m) = &d.src {
+            d.codec = m.codec().to_string();
+        }
         d.fmt = max_rate.map_or(source.clone(), |m| source.limited(m));
         if d.fmt.rate != source.rate {
             // The resampler takes FFmpeg's frames: an empty one tells it the source's format.
@@ -1864,28 +1874,63 @@ mod tests {
         assert!(both == samples);
     }
 
-    /// A `.mlp` file, whole and from anywhere in it; with a damaged unit it keeps its length.
+    /// The first stream of a file, in a transport stream as Blu-rays have it.
+    fn in_transport_stream(from: &std::path::Path, to: &std::path::Path) {
+        let mut ictx = ff::format::input(from).unwrap();
+        let mut octx = ff::format::output_as(to, "mpegts").unwrap();
+        let mut ost = octx.add_stream(ff::encoder::find(ff::codec::Id::None)).unwrap();
+        ost.set_parameters(ictx.stream(0).unwrap().parameters());
+        unsafe { (*ost.parameters().as_mut_ptr()).codec_tag = 0 };
+        octx.write_header().unwrap();
+        let (tb, out) = (ictx.stream(0).unwrap().time_base(), octx.stream(0).unwrap().time_base());
+        let mut pkt = ff::Packet::empty();
+        while pkt.read(&mut ictx).is_ok() {
+            pkt.rescale_ts(tb, out);
+            pkt.set_position(-1);
+            pkt.write_interleaved(&mut octx).unwrap();
+        }
+        octx.write_trailer().unwrap();
+    }
+
+    /// A `.mlp` or `.thd` file, whole and from anywhere in it, and TrueHD in a transport stream;
+    /// with a damaged unit it keeps its length.
     #[test]
     fn mlp_is_decoded_by_barfoo_and_sought_exactly() {
-        use crate::mlp::tests::{random_stream, Plan, Rng};
-        for rate_code in [8, 1] {
-            let rate = if rate_code == 8 { 44_100.0 } else { 96_000.0 };
-            let units = random_stream(&mut Rng(4711), Plan { rate_code, assignment: 12, units: 4000, spare: 0, loud: false });
+        use crate::mlp::tests::{random_stream, Kind, Plan, Rng, MLP};
+        ff::init().unwrap();
+        // 7.1 in three substreams, and with objects in a fourth.
+        let truehd = |substreams| Kind { truehd: true, six: 0xf, eight: 0x4f, substreams, ..MLP };
+        for (rate_code, kind) in [(8, MLP), (1, MLP), (0, truehd(3)), (1, truehd(4))] {
+            let (name, channels) = if kind.truehd { ("truehd", 8) } else { ("mlp", 6) };
+            let rate = [48_000.0, 96_000.0][rate_code as usize & 1] * if rate_code & 8 != 0 { 0.91875 } else { 1.0 };
+            let units = random_stream(&mut Rng(4711), Plan { rate_code, assignment: 12, units: 4000, spare: 0, loud: false, kind });
             let mut samples = Vec::new();
             let mut decoder = crate::mlp::Decoder::new();
             for u in &units {
                 decoder.decode(u, &mut samples).unwrap();
             }
-            let p = std::env::temp_dir().join(format!("barfoo-mlp-{rate_code}-{}.mlp", std::process::id()));
+            let p = std::env::temp_dir().join(format!("barfoo-{name}-{rate_code}-{}.{}", std::process::id(), if kind.truehd { "thd" } else { "mlp" }));
             std::fs::write(&p, units.concat()).unwrap();
             let mut d = Decoder::open(&p.to_string_lossy(), 0).unwrap();
             assert!(d.dec.is_none(), "FFmpeg has no part in it");
-            assert_eq!((d.codec.as_str(), d.fmt.rate, d.fmt.channels, d.fmt.bits), ("mlp", rate as u32, 6, 24));
+            assert_eq!((d.codec.as_str(), d.fmt.rate, d.fmt.channels, d.fmt.bits), (name, rate as u32, channels, 24));
             assert!(rest(&mut d) == samples);
-            let frames = samples.len() / 6;
+            let channels = channels as usize;
+            let frames = samples.len() / channels;
             for at in [frames / 2 + 1, 3, frames - 5, 0] {
                 d.seek(at as f64 / rate).unwrap();
-                assert!(rest(&mut d) == samples[at * 6..], "from {at}");
+                assert!(rest(&mut d) == samples[at * channels..], "{name} from {at}");
+            }
+            if kind.truehd {
+                let ts = p.with_extension("m2ts");
+                in_transport_stream(&p, &ts);
+                let mut d = Decoder::open(&ts.to_string_lossy(), 0).unwrap();
+                assert!(rest(&mut d) == samples);
+                for at in (1..12).map(|n| n * frames / 13 + n).chain([0]) {
+                    d.seek(at as f64 / rate).unwrap();
+                    assert!(rest(&mut d) == samples[at * channels..], "transport stream from {at}");
+                }
+                let _ = std::fs::remove_file(&ts);
             }
             let mut units = units;
             // One byte near the middle of a unit: silence until the next sync point.

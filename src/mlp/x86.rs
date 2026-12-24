@@ -13,7 +13,7 @@
 //! all channels side by side, of a row read `BEHIND` rows earlier. The samples then go into
 //! columns, one for each channel, where matrices and output take eight rows at a time.
 
-use super::fast::{group, power, Fast, COLUMN};
+use super::fast::{CHANNELS, group, power, Fast, COLUMN};
 use super::*;
 use std::arch::x86_64::*;
 
@@ -80,11 +80,11 @@ pub struct Plan {
     shift: [i64; 8],
     a: [[i64; 8]; 8],
     b: [[i64; 8]; 4],
-    readings: [Reading; MAX_CHANNELS],
+    readings: [Reading; CHANNELS],
     /// The number of bypassed bits at the start of a row.
     bypass: u64,
     /// The low bits of the residuals between two refills, and the bypassed ones in the first.
-    lows: [u64; MAX_CHANNELS],
+    lows: [u64; CHANNELS],
     orders: [u64; 2],
     run: Option<Run>,
 }
@@ -478,7 +478,7 @@ impl Plan {
         let channels = &s.channels[s.min..=s.max];
         let quantisers = &s.quantiser[s.min..=s.max];
         self.bypass = s.bypass as u64;
-        let mut most = [0; MAX_CHANNELS];
+        let mut most = [0; CHANNELS];
         let mut orders = [0; 2];
         for (k, (ch, quantiser)) in channels.iter().zip(quantisers).enumerate() {
             let low = ch.lsbs - quantiser;
@@ -507,7 +507,7 @@ impl Plan {
         }
         self.orders = orders.map(|o| o as u64);
         let group = group(&most[..n], s.bypass as usize);
-        self.lows = [0; MAX_CHANNELS];
+        self.lows = [0; CHANNELS];
         self.lows[0] = self.bypass;
         for (k, r) in self.readings[..n].iter().enumerate() {
             self.lows[k / group.max(1)] += r.low;
@@ -645,7 +645,7 @@ macro_rules! term {
 /// `matrix` with `N` terms. In assembly, as the compiler makes something else of the
 /// multiplications.
 #[target_feature(enable = "avx2")]
-unsafe fn matrix_of<const N: usize>(m: &Matrix, from: &[*const i32; ROW], to: *mut i32, rows: usize, mask: i32, bits: *const i32) {
+unsafe fn matrix_of<const N: usize>(m: &Matrix, from: &[*const i32; TERMS], to: *mut i32, rows: usize, mask: i32, bits: *const i32) {
     let (coeffs, one) = (m.coeffs.map(|c| c as i64), (m.bit != NO_BIT) as i32);
     std::arch::asm!(
         "2:
@@ -710,7 +710,7 @@ unsafe fn matrix_of<const N: usize>(m: &Matrix, from: &[*const i32; ROW], to: *m
 /// # Safety
 /// `usable()`, and room for whole vectors in all columns.
 #[target_feature(enable = "avx2")]
-pub unsafe fn matrix(m: &Matrix, from: &[*const i32; ROW], to: *mut i32, rows: usize, mask: i32, bits: *const i32) {
+pub unsafe fn matrix(m: &Matrix, from: &[*const i32; TERMS], to: *mut i32, rows: usize, mask: i32, bits: *const i32) {
     let ways = [matrix_of::<0>, matrix_of::<1>, matrix_of::<2>, matrix_of::<3>, matrix_of::<4>, matrix_of::<5>, matrix_of::<6>, matrix_of::<7>, matrix_of::<8>];
     ways[m.terms](m, from, to, rows, mask, bits)
 }
@@ -720,7 +720,7 @@ pub unsafe fn matrix(m: &Matrix, from: &[*const i32; ROW], to: *mut i32, rows: u
 ///
 /// # Safety
 /// `usable()`, whole vectors in the columns, and room for `SPARE` more in `out`.
-pub unsafe fn output<const N: usize>(from: &[(*const i32, i32); MAX_CHANNELS], rows: usize, out: *mut i32, folds: &mut [u32; MAX_CHANNELS]) -> bool {
+pub unsafe fn output<const N: usize>(from: &[(*const i32, i32); CHANNELS], rows: usize, out: *mut i32, folds: &mut [u32; CHANNELS]) -> bool {
     if from[..N].iter().any(|f| f.1 != 0) {
         shifted::<N, true>(from, rows, out, folds)
     } else {
@@ -730,7 +730,7 @@ pub unsafe fn output<const N: usize>(from: &[(*const i32, i32); MAX_CHANNELS], r
 
 /// `output`, where some channels are to be `SHIFTED` or none.
 #[target_feature(enable = "avx2")]
-unsafe fn shifted<const N: usize, const SHIFTED: bool>(from: &[(*const i32, i32); MAX_CHANNELS], rows: usize, out: *mut i32, folds: &mut [u32; MAX_CHANNELS]) -> bool {
+unsafe fn shifted<const N: usize, const SHIFTED: bool>(from: &[(*const i32, i32); CHANNELS], rows: usize, out: *mut i32, folds: &mut [u32; CHANNELS]) -> bool {
     let zero = _mm256_setzero_si256();
     let half = _mm256_set1_epi32(1 << 23);
     let (mut fold, mut range) = ([zero; N], zero);

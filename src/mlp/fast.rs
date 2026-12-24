@@ -18,30 +18,36 @@ use super::x86 as here;
 
 /// Most bytes of an access unit, and what a block can read past its end before that is noticed.
 const UNIT_BYTES: usize = 8192;
-const SLACK: usize = ((MAX_UNIT + 2) * (16 + MAX_CHANNELS * 33) / 8 + 64).next_multiple_of(64);
+const SLACK: usize = ((MAX_UNIT + 2) * (16 + CHANNELS * 33) / 8 + 64).next_multiple_of(64);
 /// Rows of a column, with room to work past the end: up to seven rows to the next eight, and on
 /// ARM eight more that are loaded ahead.
 pub const COLUMN: usize = MAX_UNIT + 16;
 
+/// Channels at most: MLP's. More of TrueHD's take the plain loops.
+pub const CHANNELS: usize = 6;
+
 /// Samples that `block` may write past its own.
-pub const SPARE: usize = 8 * MAX_CHANNELS;
+pub const SPARE: usize = 8 * CHANNELS;
 
 #[repr(C, align(64))]
 pub struct Fast {
-    pub plans: [here::Plan; 2],
-    pub work: here::Work,
-    pub past: [here::Past; 2],
-    /// A substream's bytes, with room after them.
-    pub data: [u8; UNIT_BYTES + SLACK],
-    /// The unit's samples, a column for each channel and then the noise.
+    /// The unit's samples, a column for each channel and then the noise. These come first to begin
+    /// at whole cache lines, all of them: a small ARM core takes twice as long otherwise.
     pub columns: [[i32; COLUMN]; ROW],
     /// The block's bypassed bits, the last matrix's lowest.
     pub bypassed: [i32; COLUMN],
+    /// A substream's bytes, with room after them.
+    pub data: [u8; UNIT_BYTES + SLACK],
+    pub work: here::Work,
+    pub plans: [here::Plan; MAX_SUBSTREAMS],
+    pub past: [here::Past; MAX_SUBSTREAMS],
     /// What `here::wide` says, and how many substreams' parts may come before it is asked again:
     /// threads move between ARM's large and small cores.
     pub wide: bool,
     pub asked: u32,
 }
+
+const _: () = assert!((COLUMN * 4).is_multiple_of(64));
 
 impl Fast {
     pub fn new() -> Option<Box<Fast>> {
@@ -66,7 +72,7 @@ impl Fast {
 /// at before it. 0 when that isn't so even for one: those are looked at after it.
 pub fn group(most: &[usize], bypass: usize) -> usize {
     // What there are versions of the loops for, by the number of channels.
-    const GROUPS: [&[usize]; MAX_CHANNELS] = [&[1], &[2, 1], &[3, 1], &[2, 1], &[2, 1], &[3, 2, 1]];
+    const GROUPS: [&[usize]; CHANNELS] = [&[1], &[2, 1], &[3, 1], &[2, 1], &[2, 1], &[3, 2, 1]];
     let fits = |group: usize| {
         most.chunks(group).enumerate().all(|(i, some)| {
             let (first, last) = (i == 0, (i + 1) * group >= most.len());
@@ -76,13 +82,16 @@ pub fn group(most: &[usize], bypass: usize) -> usize {
     GROUPS[most.len() - 1].iter().copied().find(|g| fits(*g)).unwrap_or(0)
 }
 
-/// The matrices, one after the other, each on all rows from `done` on.
+/// The matrices, one after the other, each on all rows from `done` on. `dither` has the second kind
+/// of noise for a unit of `unit` rows.
 ///
 /// # Safety
 /// `here::usable()`, and the rows within a unit.
 #[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2"))]
-unsafe fn rematrix(s: &mut Substream, fast: &mut Fast, done: usize, rows: usize) {
-    if s.noisy {
+unsafe fn rematrix(s: &mut Substream, fast: &mut Fast, done: usize, rows: usize, unit: usize, dither: &mut Dither) {
+    if s.second {
+        s.draw(unit, dither);
+    } else if s.noisy {
         let mut noise = [0; MAX_UNIT + 16];
         s.make_noise(rows, &mut noise);
         let [one, two] = &mut fast.columns[s.last + 1..s.last + 3] else { return };
@@ -93,9 +102,18 @@ unsafe fn rematrix(s: &mut Substream, fast: &mut Fast, done: usize, rows: usize)
     } else {
         s.quiet += rows;
     }
-    for m in &s.matrices[..s.matrix_count] {
+    for (n, m) in s.matrices[..s.matrix_count].iter().enumerate() {
+        if m.dither > 0 {
+            for row in done..done + rows {
+                let terms = m.from.iter().zip(&m.coeffs).take(m.terms);
+                let noise = m.noise(dither, s.matrix_count - n, row, unit);
+                let sum = terms.fold(noise, |sum, (from, c)| sum + fast.columns[*from as usize][row] as i64 * *c as i64);
+                fast.columns[m.dest][row] = ((sum >> 14) as i32 & -1 << s.quantiser[m.dest]) + (fast.bypassed[row - done] >> m.bit & 1);
+            }
+            continue;
+        }
         let column = |c: usize| fast.columns[c][done..].as_ptr();
-        let from: [*const i32; ROW] = std::array::from_fn(|i| column(m.from[i] as usize));
+        let from: [*const i32; TERMS] = std::array::from_fn(|i| column(m.from[i] as usize));
         let bits = fast.bypassed.as_ptr();
         let to = &mut fast.columns[m.dest][done..];
         // What lies past the block may be samples of the next one already.
@@ -112,11 +130,11 @@ unsafe fn rematrix(s: &mut Substream, fast: &mut Fast, done: usize, rows: usize)
 unsafe fn deliver(s: &mut Substream, fast: &Fast, done: usize, rows: usize, out: *mut i32, channels: usize, slots: &[usize; MAX_CHANNELS]) -> bool {
     // A channel that no substream has is silent.
     static SILENCE: [i32; COLUMN] = [0; COLUMN];
-    let mut from = [(SILENCE.as_ptr(), 0); MAX_CHANNELS];
+    let mut from = [(SILENCE.as_ptr(), 0); CHANNELS];
     for c in 0..=s.last {
         from[slots[s.places[c]]] = (fast.columns[c][done..].as_ptr(), s.output_shift[c]);
     }
-    let mut folds = [0; MAX_CHANNELS];
+    let mut folds = [0; CHANNELS];
     let good = match channels {
         1 => here::output::<1>(&from, rows, out, &mut folds),
         2 => here::output::<2>(&from, rows, out, &mut folds),
@@ -144,14 +162,22 @@ pub fn block(
     rows: usize,
     output: Option<(&mut [i32], usize)>,
     slots: &[usize; MAX_CHANNELS],
+    dither: &mut Dither,
 ) -> Result<()> {
     assert!(here::usable() && rows >= 8 && done + rows <= MAX_UNIT && bits.at() / 8 <= UNIT_BYTES);
     if s.quantiser[s.min..=s.max].iter().zip(&s.channels[s.min..=s.max]).any(|(q, c)| *q > c.lsbs) {
         return Err(Error::Damaged("a residual's size"));
     }
-    // SAFETY: `usable` was asked, a block reads less than `SLACK` past where it begins, and rows
-    // and channels are within what the arrays hold.
-    unsafe { here::read_and_predict(s, which, fast, bits, done, rows) };
+    if s.min > s.max {
+        // Nothing but bits that go past the matrices.
+        for to in &mut fast.bypassed[..rows] {
+            *to = bits.get(s.bypass) as i32;
+        }
+    } else {
+        // SAFETY: `usable` was asked, a block reads less than `SLACK` past where it begins, and rows
+        // and channels are within what the arrays hold.
+        unsafe { here::read_and_predict(s, which, fast, bits, done, rows) };
+    }
     if s.protected {
         bits.skip(8);
     }
@@ -159,10 +185,11 @@ pub fn block(
         return Err(Error::Damaged("a substream ends too early"));
     }
     let Some((out, channels)) = output else { return Ok(()) };
-    assert!(out.len() >= (done + rows) * channels + SPARE && s.last < channels && channels <= MAX_CHANNELS);
+    let unit = (out.len() - SPARE) / channels;
+    assert!(out.len() >= (done + rows) * channels + SPARE && s.last < channels && channels <= CHANNELS);
     // SAFETY: as above; `deliver` writes whole vectors, eight rows at a time, which `SPARE` is for.
     let good = unsafe {
-        rematrix(s, fast, done, rows);
+        rematrix(s, fast, done, rows, unit, dither);
         deliver(s, fast, done, rows, out[done * channels..].as_mut_ptr(), channels, slots)
     };
     if !good {

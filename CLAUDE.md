@@ -18,9 +18,9 @@ FFmpeg shared libraries (`libavcodec`, `libavformat`, `libavutil`, `libswresampl
 
 ## What FFmpeg decodes vs what barfoo does itself
 
-FFmpeg does all ordinary codec decoding and demuxing except FLAC, MLP, and WavPack with lossless integer PCM or DSD: ALAC, APE, TTA, TAK, WMA
+FFmpeg does all ordinary codec decoding and demuxing except FLAC, MLP, TrueHD, and WavPack with lossless integer PCM or DSD: ALAC, APE, TTA, TAK, WMA
 Lossless, PCM; MP3, AAC, Vorbis, Opus, Musepack, WMA; AC-3, E-AC-3, DTS/DTS-HD (`dca`),
-TrueHD, DSD, DST; containers such as Matroska, MP4, Ogg, DSF/DFF. Its spdif muxer builds
+DSD, DST; containers such as Matroska, MP4, Ogg, DSF/DFF. Its spdif muxer builds
 the IEC 61937 bursts for HDMI passthrough ([src/spdif.rs](src/spdif.rs)).
 
 barfoo's own code covers what FFmpeg doesn't:
@@ -32,7 +32,7 @@ barfoo's own code covers what FFmpeg doesn't:
 | SACD ISO | TOC, areas, disc text, DSD/DST frame extraction ([src/sacd.rs](src/sacd.rs)) | DSD to PCM |
 | DST | Own decoder ported from libdstdec, the default ([src/dst.rs](src/dst.rs)) | Its `dst` decoder exists but isn't used by default |
 | DVD-Audio ISO | ISO 9660, ATS title tables, AOB demux ([src/dvda.rs](src/dvda.rs)) | PCM decoding |
-| MLP | Decoder ([src/mlp](src/mlp/mod.rs), [src/mlpsrc.rs](src/mlpsrc.rs)) | Cuts `.mlp` files into access units |
+| MLP, TrueHD | Decoder ([src/mlp](src/mlp/mod.rs), [src/mlpsrc.rs](src/mlpsrc.rs)) | Cuts files and Blu-ray streams into access units |
 | Blu-ray | Playlists, chapters, streams via libbluray ([src/bluray.rs](src/bluray.rs)) | Demux through `bluray:` and decode |
 | Native DSD over DLNA | DSF packaging on the fly, 5.0 padded to 5.1 ([src/dsdpad.rs](src/dsdpad.rs)) | None |
 | Cue sheets | Parser ([src/cue.rs](src/cue.rs)) | Decodes the underlying file |
@@ -222,10 +222,10 @@ a narrower set than FFmpeg can decode.
 - The official programs on the Zen 4, without MD5: decoding 117 / 30, encoding 215 / 31 (fast / high).
 - Not tried on a real SACD, a real renderer, a Zen 2 or Windows.
 
-## MLP ([src/mlp](src/mlp/mod.rs))
+## MLP and TrueHD ([src/mlp](src/mlp/mod.rs))
 
 - A port of the Rust crate `truehd` 0.9.0 (Apache 2.0: keep the file headers, and `COPYING.truehd` in the
-  packages), MLP alone. TrueHD still goes to FFmpeg. FFmpeg's own MLP decoder is LGPL: it is a check to run,
+  packages), one decoder for both formats. FFmpeg's own is LGPL: it is a check to run,
   never a source to copy.
 - [src/mlpsrc.rs](src/mlpsrc.rs) joins it to DVD-Audio tracks and `.mlp` files. The full set of channels is
   always decoded, in the order of FFmpeg's channel ids.
@@ -295,6 +295,23 @@ a narrower set than FFmpeg can decode.
 | A55 | 160 → 95 (425) | 345 → 197 (94) | 190 → 113 (330) | 528 → 255 (73) |
 
 - Not run on the phone's cores.
+
+### TrueHD (2026-12-24)
+
+- The largest set of channels is decoded, up to 7.1. The fourth substream (Atmos's objects) is passed over, and the gain for
+  quiet listening isn't applied. Passthrough ([src/spdif.rs](src/spdif.rs)) has no part in this and stays FFmpeg's.
+- Up to six channels go through MLP's assembly (`fast::CHANNELS`), with TrueHD's second kind of noise added by a plain loop.
+  7.1 takes the plain Rust. It hasn't had its own round of optimisation yet.
+- How many channels there are is learnt from the restart header of the last substream decoded.
+- Where streams were joined, a unit can come again with the same time: it is decoded and not heard (`End::again`).
+- After a seek in a transport stream FFmpeg gives the first sync point the time of its packet's first unit, up to 11 ms off as
+  measured. `Mlp::look_ahead` reads 64 units and takes the time from the later ones, which also puts right Matroska's rounding
+  to a millisecond. Seeks were to the sample in `.thd`, `.mka`, `.mkv`, `.m2ts` and a made-up Blu-ray folder of two clips.
+- `random_truehd_as_ffmpeg` compares with FFmpeg. It doesn't decode a set of eight that leaves out the second substream: that
+  was compared with the crate itself, outside the repository, on 600 streams.
+- `Fast::columns` must begin at a whole cache line: when it didn't, the A55 took up to 19% longer.
+- Against MLP alone before (cycles, busy machine for Zen 4): Zen 4 1 to 4% more, A55 0.5 to 3%, A76 1 to 7% (stereo most).
+- Not tried on a real disc, a real TrueHD file, the phone or Windows.
 
 ## MP3 and AAC encoding ([src/lossy.rs](src/lossy.rs))
 

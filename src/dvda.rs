@@ -847,7 +847,7 @@ mod tests {
     fn mlp_tracks_meet_and_seek_exactly() {
         use crate::mlp;
         let mut rng = mlp::tests::Rng(0x3141_5926_5358_9793);
-        let units = mlp::tests::random_stream(&mut rng, mlp::tests::Plan { rate_code: 0, assignment: 20, units: 4800, spare: 0, loud: false });
+        let units = mlp::tests::random_stream(&mut rng, mlp::tests::Plan { rate_code: 0, assignment: 20, units: 4800, spare: 0, loud: false, kind: mlp::tests::MLP });
         let mut samples = Vec::new();
         let mut decoder = mlp::Decoder::new();
         for u in &units {

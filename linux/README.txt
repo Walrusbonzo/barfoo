@@ -24,7 +24,7 @@ Tag repairs and cover downloads use ffmpeg and curl when installed. MP3 needs an
 
 barfoo's FLAC decoder and encoder are ported from libFLAC, whose licence is in COPYING.Xiph.
 The lossless integer PCM and DSD codec is based on WavPack 5.9.0, licensed under COPYING.WavPack.
-The MLP decoder is ported from the Rust crate truehd, licensed under COPYING.truehd.
+The MLP and TrueHD decoder is ported from the Rust crate truehd, licensed under COPYING.truehd.
 
 Phone app
 ---------

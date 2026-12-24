@@ -12,7 +12,7 @@
 //! earlier, all channels in vectors. A small core, which runs instructions in the order given,
 //! reads a block first and then predicts it, two channels at a time.
 
-use super::fast::{group, power, Fast, COLUMN};
+use super::fast::{CHANNELS, group, power, Fast, COLUMN};
 use super::*;
 use std::arch::aarch64::*;
 use std::mem::offset_of;
@@ -72,17 +72,17 @@ pub struct Plan {
     /// Those of the fifth and sixth channels, two taps together.
     third_a: [[i32; 4]; 4],
     third_b: [[i32; 4]; 2],
-    codes: [*const u8; MAX_CHANNELS],
+    codes: [*const u8; CHANNELS],
     /// The number of bypassed bits at the start of a row.
     bypass: u64,
     orders: [u64; 2],
     /// For large cores and for small ones.
     runs: Option<[Run; 2]>,
     /// The highest orders of each pair of channels.
-    pairs: [[u8; 2]; MAX_CHANNELS / 2],
+    pairs: [[u8; 2]; CHANNELS / 2],
     /// What `predict_pair` wants. Only this is made for small cores, and only the coefficients
     /// above for large ones.
-    small: [[[i32; 2]; 15]; MAX_CHANNELS / 2],
+    small: [[[i32; 2]; 15]; CHANNELS / 2],
     wide: bool,
 }
 
@@ -694,8 +694,8 @@ impl Plan {
         let n = s.max + 1 - s.min;
         let channels = &s.channels[s.min..=s.max];
         self.bypass = s.bypass as u64;
-        let mut most = [0; MAX_CHANNELS];
-        self.pairs = [[0; 2]; MAX_CHANNELS / 2];
+        let mut most = [0; CHANNELS];
+        self.pairs = [[0; 2]; CHANNELS / 2];
         // A channel that isn't there.
         self.quantiser = [64; 8];
         self.small[(n - 1) / 2] = [[0; 2]; 15];
@@ -947,7 +947,7 @@ macro_rules! term {
 }
 
 /// `matrix` with `N` terms, not none, and with a bypassed bit or without.
-unsafe fn matrix_of<const N: usize, const BIT: bool>(m: &Matrix, from: &[*const i32; ROW], to: *mut i32, rows: usize, mask: i32, bits: *const i32) {
+unsafe fn matrix_of<const N: usize, const BIT: bool>(m: &Matrix, from: &[*const i32; TERMS], to: *mut i32, rows: usize, mask: i32, bits: *const i32) {
     std::arch::asm!(
         concat!("
             ldp q16, q17, [x9]
@@ -1029,7 +1029,7 @@ unsafe fn matrix_of<const N: usize, const BIT: bool>(m: &Matrix, from: &[*const 
 ///
 /// # Safety
 /// Room for that in all columns.
-pub unsafe fn matrix(m: &Matrix, from: &[*const i32; ROW], to: *mut i32, rows: usize, mask: i32, bits: *const i32) {
+pub unsafe fn matrix(m: &Matrix, from: &[*const i32; TERMS], to: *mut i32, rows: usize, mask: i32, bits: *const i32) {
     macro_rules! ways {
         ($($n:literal)*) => {
             match (m.terms, m.bit != NO_BIT) {
@@ -1051,7 +1051,7 @@ pub unsafe fn matrix(m: &Matrix, from: &[*const i32; ROW], to: *mut i32, rows: u
 ///
 /// # Safety
 /// Whole vectors in the columns, and room for `SPARE` more in `out`.
-pub unsafe fn output<const N: usize>(from: &[(*const i32, i32); MAX_CHANNELS], rows: usize, out: *mut i32, folds: &mut [u32; MAX_CHANNELS]) -> bool {
+pub unsafe fn output<const N: usize>(from: &[(*const i32, i32); CHANNELS], rows: usize, out: *mut i32, folds: &mut [u32; CHANNELS]) -> bool {
     if from[..N].iter().any(|f| f.1 < 0) {
         shifted::<N, true>(from, rows, out, folds)
     } else {
@@ -1060,7 +1060,7 @@ pub unsafe fn output<const N: usize>(from: &[(*const i32, i32); MAX_CHANNELS], r
 }
 
 /// `output`, where some shifts are to the right (`DOWN`) or none.
-unsafe fn shifted<const N: usize, const DOWN: bool>(from: &[(*const i32, i32); MAX_CHANNELS], rows: usize, out: *mut i32, folds: &mut [u32; MAX_CHANNELS]) -> bool {
+unsafe fn shifted<const N: usize, const DOWN: bool>(from: &[(*const i32, i32); CHANNELS], rows: usize, out: *mut i32, folds: &mut [u32; CHANNELS]) -> bool {
     // The shift up to the top of 32 bits saturates where a sample is out of range, and that is
     // kept in a register: not in the compiler's sight, but it can't move loads and stores past
     // either of these.
@@ -1137,7 +1137,7 @@ unsafe fn shifted<const N: usize, const DOWN: bool>(from: &[(*const i32, i32); M
 
 /// `output`, sample by sample.
 #[cold]
-unsafe fn again<const N: usize>(from: &[(*const i32, i32); MAX_CHANNELS], rows: usize, out: *mut i32, folds: &mut [u32; MAX_CHANNELS]) -> bool {
+unsafe fn again<const N: usize>(from: &[(*const i32, i32); CHANNELS], rows: usize, out: *mut i32, folds: &mut [u32; CHANNELS]) -> bool {
     let mut good = true;
     for (i, (from, shift)) in from[..N].iter().enumerate() {
         folds[i] = 0;

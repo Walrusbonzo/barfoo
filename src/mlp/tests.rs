@@ -52,10 +52,14 @@ struct State {
     guards: u8,
     block: usize,
     matrices: Vec<bool>,
-    quantiser: [u32; 6],
-    kinds: [(usize, u32); 6],
+    quantiser: [u32; MAX_CHANNELS],
+    kinds: [(usize, u32); MAX_CHANNELS],
     protected: bool,
     loud: bool,
+    /// The restart header's mark for the second kind of noise.
+    second: bool,
+    /// The access unit's time, for the restart header.
+    time: u16,
 }
 
 /// How to make a stream up.
@@ -69,18 +73,104 @@ pub struct Plan {
     /// Residuals of up to 24 bits and more, which an output shift to the right makes up for.
     /// Without filters.
     pub loud: bool,
+    pub kind: Kind,
+}
+
+/// What a stream is made of. TrueHD's channel assignments, for up to six and for up to eight,
+/// begin with a front pair, but for a centre alone.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Kind {
+    pub truehd: bool,
+    pub six: u16,
+    pub eight: u16,
+    /// The fifth pair of eight is at the sides, above.
+    pub side: bool,
+    /// How many substreams, 1 to 4.
+    pub substreams: usize,
+    /// The set of eight takes the first and third substream, and that of six the second alone.
+    pub apart: bool,
+}
+
+pub const MLP: Kind = Kind { truehd: false, six: 0, eight: 0, side: false, substreams: 0, apart: false };
+
+/// How many channels an assignment has.
+fn count(assignment: u16) -> usize {
+    SPEAKERS.iter().enumerate().filter(|(i, _)| assignment >> i & 1 != 0).map(|(_, s)| s.len()).sum()
+}
+
+impl Kind {
+    fn random(rng: &mut Rng) -> Kind {
+        let substreams = rng.from(1, 4) as usize;
+        let side = rng.one_in(4);
+        loop {
+            let six = rng.next() as u16 & 0x1f | 1;
+            let eight = rng.next() as u16 & rng.next() as u16 & if side { 0x1f } else { 0x1fff } | 1;
+            if !(3..=6).contains(&count(six)) || !(count(six)..=8).contains(&count(eight)) {
+                continue;
+            }
+            // A single substream has one or two channels.
+            let six = if substreams == 1 { rng.from(1, 2) as u16 } else { six };
+            // Up to two substreams the set of eight is that of six.
+            let eight = if substreams < 3 { six } else { eight };
+            return Kind { truehd: true, six, eight, side, substreams, apart: false };
+        }
+    }
+
+    /// Each substream's channels.
+    fn ranges(&self) -> Vec<(usize, usize)> {
+        let (six, eight) = (count(self.six), count(self.eight));
+        let mut ranges = match (self.apart, self.substreams) {
+            (true, _) => vec![(0, 1), (0, six - 1), (2, eight - 1)],
+            (_, 1) => vec![(0, six - 1)],
+            _ => vec![(0, 1), (2, six - 1), (six, eight - 1)],
+        };
+        ranges.push((0, 15));
+        ranges.truncate(self.substreams);
+        ranges
+    }
+
+    fn write_sync(&self, rng: &mut Rng, rate_code: u8) -> Vec<u8> {
+        let mut d = vec![0u8; SYNC_BYTES - 2];
+        d[..4].copy_from_slice(&SYNC_TRUEHD);
+        let info = (rate_code as u32) << 28 | (self.six as u32) << 15 | self.eight as u32 | if self.six == 2 { 0xf0_6000 } else { 0 };
+        d[4..8].copy_from_slice(&info.to_be_bytes());
+        d[8..10].copy_from_slice(&[0xb7, 0x52]);
+        d[10] = if self.side { 8 } else { 0 };
+        d[14] = 0x80;
+        d[15] = 0xff;
+        d[16] = (self.substreams as u8) << 4;
+        d[17] = match (self.apart, self.substreams) {
+            (true, _) => 0x58,
+            (_, 1) => 0x14,
+            (_, 2) => 0x3c,
+            _ => 0x7c,
+        };
+        if self.substreams == 4 {
+            d[17] |= 0x80;
+            d[25] |= 1;
+            let words = rng.from(0, 15) as u8;
+            d.push(words << 4);
+            d.extend((0..2 * words + 1).map(|_| rng.next() as u8));
+        }
+        let crc = crc16(&d).to_be_bytes();
+        d.extend(crc);
+        d
+    }
 }
 
 /// A stream made up at random, as access units. Its restart headers' checks aren't right.
 pub fn random_stream(rng: &mut Rng, plan: Plan) -> Vec<Vec<u8>> {
-    let channels = crate::dvda::channel_order(plan.assignment).len();
+    let channels = if plan.kind.truehd { 0 } else { crate::dvda::channel_order(plan.assignment).len() };
     let samples = 40usize << (plan.rate_code & 7);
-    let two = channels > 2 && !rng.one_in(3);
+    let two = !plan.kind.truehd && channels > 2 && !rng.one_in(3);
     let checked = !rng.one_in(3);
-    let ranges = if two { vec![(0, 1), (2, channels - 1)] } else { vec![(0, channels - 1)] };
+    let ranges = if plan.kind.truehd {
+        plan.kind.ranges()
+    } else if two { vec![(0, 1), (2, channels - 1)] } else { vec![(0, channels - 1)] };
     let mut states: Vec<State> = ranges
         .iter()
-        .map(|r| State { min: r.0, max: r.1, guards: 255, block: 8, matrices: vec![], quantiser: [0; 6], kinds: [(0, 24); 6], protected: false, loud: plan.loud })
+        .enumerate()
+        .map(|(n, r)| State { second: plan.kind.truehd && n > 0, time: 0, min: r.0, max: r.1, guards: 255, block: 8, matrices: vec![], quantiser: [0; MAX_CHANNELS], kinds: [(0, 24); MAX_CHANNELS], protected: false, loud: plan.loud })
         .collect();
     let mut until_sync = 0;
     let mut units = Vec::new();
@@ -91,11 +181,17 @@ pub fn random_stream(rng: &mut Rng, plan: Plan) -> Vec<Vec<u8>> {
         }
         until_sync -= 1;
         let mut segments = Vec::new();
-        for s in &mut states {
+        for (i, s) in states.iter_mut().enumerate() {
+            if i == 3 {
+                // Objects, which only the decoders that know of them look at.
+                segments.push((0..2 * rng.from(1, 100)).map(|_| rng.next() as u8).collect());
+                continue;
+            }
             let mut w = Writer::default();
+            s.time = if plan.kind.truehd { (n * samples) as u16 } else { 0 };
             // Filters can change once per unit. Matrices, shifts and quantisers do so in its first
             // block only: FFmpeg applies a unit's last ones to all of it, barfoo goes by blocks.
-            let mut filters = [true; 6];
+            let mut filters = [true; MAX_CHANNELS];
             let mut done = 0;
             let mut blocks = 0;
             while done < samples {
@@ -135,12 +231,28 @@ pub fn random_stream(rng: &mut Rng, plan: Plan) -> Vec<Vec<u8>> {
             }
             segments.push(w.data);
         }
-        let format = sync.then(|| write_sync(plan, channels, segments.len()));
+        let format = sync.then(|| match plan.kind.truehd {
+            true => plan.kind.write_sync(rng, plan.rate_code),
+            false => write_sync(plan, channels, segments.len()),
+        });
         let mut directory = Vec::new();
         let mut end = 0;
         for s in &segments {
             end += s.len() / 2;
-            directory.extend(((!sync as u16) << 14 | (checked as u16) << 13 | end as u16).to_be_bytes());
+            let more = plan.kind.truehd && rng.one_in(4);
+            directory.extend(((more as u16) << 15 | (!sync as u16) << 14 | (checked as u16) << 13 | end as u16).to_be_bytes());
+            if more {
+                directory.extend((rng.next() as u16).to_be_bytes());
+            }
+        }
+        if plan.kind.truehd && rng.one_in(3) {
+            // Something after the substreams, which has a length of its own.
+            let len = rng.from(1, 20) as u16;
+            let parity = [len, len >> 4, len >> 8].iter().fold(15, |p, n| p ^ n & 15);
+            let mut extra = (parity << 12 | len).to_be_bytes().to_vec();
+            extra.extend((0..2 * len).map(|_| rng.next() as u8));
+            end += extra.len() / 2;
+            segments.push(extra);
         }
         let len = 4 + format.as_ref().map_or(0, |f| f.len()) + directory.len() + 2 * end;
         let mut head = [(len / 512) as u8, (len / 2) as u8, 0, 0];
@@ -170,8 +282,8 @@ fn write_sync(plan: Plan, channels: usize, substreams: usize) -> Vec<u8> {
 
 fn write_restart(w: &mut Writer, rng: &mut Rng, s: &mut State) {
     let start = w.len;
-    w.put(14, 0x31ea);
-    w.put(16, 0);
+    w.put(14, 0x31ea + s.second as u32);
+    w.put(16, s.time as u32);
     for v in [s.min, s.max, s.max] {
         w.put(4, v as u32);
     }
@@ -194,7 +306,7 @@ fn write_restart(w: &mut Writer, rng: &mut Rng, s: &mut State) {
     s.guards = 255;
     s.block = 8;
     s.matrices.clear();
-    s.quantiser = [0; 6];
+    s.quantiser = [0; MAX_CHANNELS];
 }
 
 /// A number whose size is up to `most`, in units of `1 << shift`, and the bits it takes.
@@ -203,7 +315,7 @@ fn small(rng: &mut Rng, most: i64, shift: u32) -> (i32, u32) {
     (v, 33 - if v < 0 { !v } else { v }.leading_zeros())
 }
 
-fn write_header(w: &mut Writer, rng: &mut Rng, s: &mut State, restart: bool, first: bool, size: usize, filters: &mut [bool; 6]) {
+fn write_header(w: &mut Writer, rng: &mut Rng, s: &mut State, restart: bool, first: bool, size: usize, filters: &mut [bool; MAX_CHANNELS]) {
     if s.guards & guard::GUARDS != 0 {
         let new = !s.loud && rng.one_in(6);
         w.put(1, new as u32);
@@ -234,13 +346,16 @@ fn write_header(w: &mut Writer, rng: &mut Rng, s: &mut State, restart: bool, fir
                 w.put(1, s.matrices[s.matrices.len() - 1] as u32);
                 // The sum of their sizes stays at one or under.
                 let mut left = 1i64 << fraction;
-                for _ in 0..s.max + 3 {
+                for _ in 0..s.max + if s.second { 1 } else { 3 } {
                     let v = small(rng, left, 0).0;
                     left -= v.unsigned_abs() as i64;
                     w.put(1, (v != 0) as u32);
                     if v != 0 {
                         w.put(fraction + 2, v as u32);
                     }
+                }
+                if s.second {
+                    w.put(4, if rng.one_in(2) { rng.from(1, 15) as u32 } else { 0 });
                 }
             }
         }
@@ -357,12 +472,13 @@ fn write_samples(w: &mut Writer, rng: &mut Rng, s: &State) {
 /// FFmpeg's samples for a row of access units, as barfoo gives them.
 pub fn by_ffmpeg(units: &[Vec<u8>]) -> Vec<i32> {
     ff::init().unwrap();
-    let codec = ff::decoder::find(ff::codec::Id::MLP).expect("FFmpeg's MLP decoder");
+    let truehd = units[0].get(4..8) == Some(&SYNC_TRUEHD);
+    let codec = ff::decoder::find(if truehd { ff::codec::Id::TRUEHD } else { ff::codec::Id::MLP }).expect("FFmpeg's decoder");
     let mut dec = ff::codec::context::Context::new_with_codec(codec).decoder().audio().unwrap();
     let mut frame = ff::frame::Audio::empty();
     let mut out = Vec::new();
     for (n, u) in units.iter().enumerate() {
-        dec.send_packet(&ff::Packet::copy(u)).unwrap_or_else(|e| panic!("FFmpeg at unit {n} of {}: {e}", units.len()));
+        dec.send_packet(&ff::Packet::copy(u)).unwrap_or_else(|e| panic!("FFmpeg at unit {n} of {}: {e}, {:x?}", units.len(), &units[0][..40]));
         while dec.receive_frame(&mut frame).is_ok() {
             let n = frame.samples() * frame.channels() as usize;
             match frame.format() {
@@ -393,7 +509,7 @@ fn random_streams_as_ffmpeg() {
             units: 40,
             // FFmpeg takes no others.
             spare: 0,
-            loud: false,
+            loud: false, kind: MLP,
         };
         let units = random_stream(&mut rng, plan);
         let (ours, theirs) = (by_barfoo(&units), by_ffmpeg(&units));
@@ -403,6 +519,26 @@ fn random_streams_as_ffmpeg() {
             panic!("round {round}, assignment {}: sample {at} is {} and not {}", plan.assignment, ours[at], theirs[at]);
         }
     }
+}
+
+#[test]
+fn random_truehd_as_ffmpeg() {
+    let mut rng = Rng(0x9876_5432_1fed_cba1);
+    let mut most = 0;
+    for round in 0..800 {
+        let kind = Kind::random(&mut rng);
+        let rate_code = [0, 1, 2, 8, 9, 10][round % 6];
+        let units = random_stream(&mut rng, Plan { rate_code, assignment: 0, units: 40, spare: 0, loud: false, kind });
+        let (ours, theirs) = (by_barfoo(&units), by_ffmpeg(&units));
+        let channels = ours.len() / 40 / (40 << (rate_code & 7));
+        most = most.max(channels);
+        assert!(ours.iter().any(|v| *v != 0), "round {round}: silence");
+        assert_eq!((ours.len(), round), (theirs.len(), round), "{kind:?}");
+        if let Some(at) = ours.iter().zip(&theirs).position(|(a, b)| a != b) {
+            panic!("round {round}, {kind:?}: sample {at} of {channels} channels is {:x} and not {:x}", ours[at], theirs[at]);
+        }
+    }
+    assert_eq!(most, 8);
 }
 
 /// The assembly gives what the plain loops do: samples, errors and the encoder's check, on sound
@@ -418,7 +554,9 @@ fn assembly_as_the_plain_loops() {
     for round in 0..1200u32 {
         let assignment = (round % 21) as u8;
         let rate_code = [0, 8, 1, 9, 2, 10][rng.from(0, 5) as usize];
-        let mut units = random_stream(&mut rng, Plan { rate_code, assignment, units: 12, spare: 0, loud: round % 3 == 0 });
+        // Every other pair of rounds is TrueHD.
+        let kind = if round / 2 % 2 == 1 { Kind::random(&mut rng) } else { MLP };
+        let mut units = random_stream(&mut rng, Plan { rate_code, assignment, units: 12, spare: 0, loud: round % 3 == 0, kind });
         if round % 2 == 1 {
             // Without a checksum's say the damage gets as far as the samples.
             for unit in &mut units[1..] {
@@ -490,7 +628,7 @@ fn residuals_and_sums_as_bit_by_bit() {
 #[test]
 fn the_end_is_exact() {
     for spare in [0, 1, 39, 40] {
-        let plan = Plan { rate_code: 0, assignment: 20, units: 30, spare, loud: false };
+        let plan = Plan { rate_code: 0, assignment: 20, units: 30, spare, loud: false, kind: MLP };
         let whole = by_barfoo(&random_stream(&mut Rng(99), Plan { spare: 0, ..plan }));
         let cut = by_barfoo(&random_stream(&mut Rng(99), plan));
         assert_eq!(cut.len(), (30 * 40 - spare) * 6);
@@ -503,8 +641,9 @@ fn the_end_is_exact() {
 #[test]
 fn damage_is_noticed_and_passed() {
     let mut rng = Rng(0xfeed_beef_1234_5677);
-    for round in 0..300 {
-        let plan = Plan { rate_code: 1, assignment: (round % 21) as u8, units: 60, spare: 0, loud: false };
+    for round in 0..600 {
+        let kind = if round % 2 == 1 { Kind::random(&mut rng) } else { MLP };
+        let plan = Plan { rate_code: 1, assignment: (round / 2 % 21) as u8, units: 60, spare: 0, loud: false, kind };
         let good = random_stream(&mut rng, plan);
         let mut whole = Decoder::new();
         let expected: Vec<Vec<i32>> = good
@@ -526,7 +665,7 @@ fn damage_is_noticed_and_passed() {
             units[hit].truncate(len);
         }
         let mut d = Decoder::new();
-        let resync = (hit + 1..60).find(|n| good[*n].get(4..8) == Some(&SYNC[..])).unwrap();
+        let resync = (hit + 1..60).find(|n| good[*n][4..7] == SYNC[..3]).unwrap();
         for (n, u) in units.iter().enumerate() {
             let mut out = Vec::new();
             let got = d.decode(u, &mut out);
@@ -543,23 +682,27 @@ fn damage_is_noticed_and_passed() {
 #[test]
 fn noise_is_no_stream() {
     let mut rng = Rng(77);
-    let good = random_stream(&mut rng, Plan { rate_code: 0, assignment: 20, units: 30, spare: 0, loud: false });
-    for _ in 0..3000 {
+    let good = random_stream(&mut rng, Plan { rate_code: 0, assignment: 20, units: 30, spare: 0, loud: false, kind: MLP });
+    for round in 0..4000 {
+        let truehd = round % 2 == 1;
         let mut d = Decoder::new();
         let mut out = Vec::new();
         // Without checksums, so that the damage gets as far as it can.
         for u in &good {
-            let mut s = Substream { ready: true, last: 5, max: 5, ..Default::default() };
+            let last = if truehd { 7 } else { 5 };
+            let mut s = Substream { ready: true, last, max: last, second: truehd, ..Default::default() };
             let mut noise = u.clone();
             for _ in 0..20 {
                 let at = rng.from(0, noise.len() as i64 - 1) as usize;
                 noise[at] = rng.next() as u8;
             }
-            d.format = Some(Format { rate: 48000, bits: 24, assignment: 20, substreams: 2 });
-            d.substreams = [s.clone(), s.clone()];
+            // MLP's six channels through the assembly, then TrueHD's eight through the plain loops.
+            let channels = last + 1;
+            d.format = Some(Format { truehd, rate: 48000, bits: 24, order: [0, 1, 2, 3, 4, 5, 6, 7], channels, substreams: 2, mask: 3 });
+            d.substreams = std::array::from_fn(|_| s.clone());
             let format = d.format.unwrap();
             let _ = d.segment(0, &noise[noise.len() / 2..], false, &format, None);
-            out.resize(40 * 6 + SPARE, 0);
+            out.resize(40 * channels + SPARE, 0);
             let _ = d.segment(1, &noise[4..], false, &format, Some(&mut out));
             let _ = s.header(&mut Bits::new(&noise));
         }
@@ -571,14 +714,20 @@ fn noise_is_no_stream() {
 #[test]
 fn ffmpegs_files_come_back() {
     ff::init().unwrap();
-    for (rate, layout, wide) in [
+    for (truehd, (rate, layout, wide)) in [false, true].into_iter().flat_map(|t| [
         (44100, ff::ChannelLayout::STEREO, false),
         (48000, ff::ChannelLayout::MONO, true),
         (96000, ff::ChannelLayout::_5POINT1_BACK, true),
         (88200, ff::ChannelLayout::_5POINT0_BACK, false),
         (192000, ff::ChannelLayout::STEREO, true),
-    ] {
-        let Some((units, samples)) = encoded(rate, layout, wide, 30000) else { return };
+    ].map(|f| (t, f))) {
+        // The two have other names for the same surrounds.
+        let layout = match layout {
+            l if truehd && l == ff::ChannelLayout::_5POINT1_BACK => ff::ChannelLayout::_5POINT1,
+            l if truehd && l == ff::ChannelLayout::_5POINT0_BACK => ff::ChannelLayout::_5POINT0,
+            l => l,
+        };
+        let Some((units, samples)) = encoded(truehd, rate, layout, wide, 30000) else { return };
         let mut d = Decoder::new();
         let mut out = Vec::new();
         for (n, u) in units.iter().enumerate() {
@@ -593,9 +742,9 @@ fn ffmpegs_files_come_back() {
 }
 
 /// Made-up music through FFmpeg's encoder: the access units, and the samples left-justified.
-pub fn encoded(rate: i32, layout: ff::ChannelLayout, wide: bool, length: usize) -> Option<(Vec<Vec<u8>>, Vec<i32>)> {
+pub fn encoded(truehd: bool, rate: i32, layout: ff::ChannelLayout, wide: bool, length: usize) -> Option<(Vec<Vec<u8>>, Vec<i32>)> {
     use ff::format::sample::{Sample, Type};
-    let codec = ff::encoder::find(ff::codec::Id::MLP)?;
+    let codec = ff::encoder::find(if truehd { ff::codec::Id::TRUEHD } else { ff::codec::Id::MLP })?;
     let format = if wide { Sample::I32(Type::Planar) } else { Sample::I16(Type::Planar) };
     let mut enc = ff::codec::context::Context::new_with_codec(codec).encoder().audio().ok()?;
     enc.set_rate(rate);
@@ -642,4 +791,48 @@ pub fn encoded(rate: i32, layout: ff::ChannelLayout, wide: bool, length: usize) 
     enc.send_eof().ok()?;
     take(&mut enc);
     Some((units, samples))
+}
+
+/// Where two streams are joined, a unit may come that has the time of the one before it: it is
+/// decoded for what follows, and not heard.
+#[test]
+fn a_second_unit_of_the_same_time_is_dropped() {
+    let mut rng = Rng(0xd0b1e);
+    for _ in 0..50 {
+        let kind = Kind::random(&mut rng);
+        let units = random_stream(&mut rng, Plan { rate_code: 0, assignment: 0, units: 60, spare: 0, loud: false, kind });
+        let expected = by_barfoo(&units);
+        let at = (25..60).find(|n| units[*n][4..7] == SYNC[..3]).unwrap();
+        let mut twice = units.clone();
+        twice.insert(at, units[at].clone());
+        assert!(by_barfoo(&twice) == expected);
+    }
+}
+
+/// A set of eight channels made by the first and third substream, without the second, which is a
+/// set of six by itself.
+#[test]
+fn substreams_of_another_set_are_passed_over() {
+    let mut rng = Rng(0xa9a27);
+    for substreams in [3, 4, 3, 4, 3, 4] {
+        let kind = Kind { truehd: true, six: 0xf, eight: 0x4f, substreams, apart: true, ..MLP };
+        let units = random_stream(&mut rng, Plan { rate_code: 0, assignment: 0, units: 40, spare: 0, loud: false, kind });
+        let expected = by_barfoo(&units);
+        assert_eq!(expected.len(), 40 * 40 * 8);
+        let mut d = Decoder::new();
+        let mut out = Vec::new();
+        for u in &units {
+            // The checksum of the second is wrong: nobody looks at it.
+            let mut u = u.clone();
+            let head = if u[4..7] == SYNC[..3] { 4 + SYNC_BYTES + if u[29] & 1 != 0 { 2 * (u[30] as usize >> 4) + 2 } else { 0 } } else { 4 };
+            let (mut ends, mut dir) = (vec![], head);
+            for _ in 0..substreams {
+                ends.push(2 * (u16::from_be_bytes([u[dir], u[dir + 1]]) as usize & 0xfff));
+                dir += if u[dir] & 0x80 != 0 { 4 } else { 2 };
+            }
+            u[dir + ends[0]..dir + ends[1]].fill(0x55);
+            d.decode(&u, &mut out).unwrap();
+        }
+        assert!(out == expected);
+    }
 }
