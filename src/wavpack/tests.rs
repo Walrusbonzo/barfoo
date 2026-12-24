@@ -493,3 +493,56 @@ fn dsd_playback_and_seek_through_barfoo() {
         assert!(most <= Some(1), "{start}: {most:?}");
     }
 }
+
+/// Every way there is to decode and encode gives the same.
+#[test]
+fn dsd_together_as_one_by_one() {
+    use super::dsd::{read, read_together, together, Packer};
+    for n in [1, 2] {
+        // Blocks of several lengths, some of noise in part, the last not as long as the others.
+        let data = dsd(150_000, n);
+        let mut x = 3u32;
+        for high in [false, true] {
+            let mut p = Packer::default();
+            let mut blocks = Vec::new();
+            for (i, d) in data.chunks(20_011 * n).enumerate() {
+                let mut d = d.to_vec();
+                if i % 3 == 1 {
+                    for b in &mut d[..6_000] {
+                        x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+                        *b = (x >> 24) as u8;
+                    }
+                }
+                let mut out = Vec::new();
+                let crc = p.pack(&d, n, 2, high, &mut out);
+                blocks.push((d, out, crc));
+            }
+            blocks.retain(|b| b.1[1] == if high { 3 } else { 1 });
+            assert!(blocks.len() >= 6);
+            for (d, field, crc) in &blocks {
+                let mut out = vec![0; d.len()];
+                assert_eq!(read(field, &mut out, n).unwrap(), *crc);
+                assert!(out == *d);
+            }
+            for count in 2..=together(&blocks[0].1, n) {
+                for group in blocks.windows(count) {
+                    let fields: Vec<_> = group.iter().map(|b| (&b.1[..], b.0.len())).collect();
+                    let Some(got) = read_together(&fields, n, &mut Default::default()) else {
+                        assert!(high && count < 6);
+                        continue;
+                    };
+                    assert_eq!(got.len(), count);
+                    for (got, b) in got.iter().zip(group) {
+                        assert!(got.0 == b.0 && got.1 == b.2, "{n} channels, high {high}, {count} blocks");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The encoder's vectors and its loops stop at the same byte, with the same state.
+#[test]
+fn dsd_encoders_agree() {
+    super::dsd::tests_agree(&dsd(60_000, 2));
+}

@@ -181,11 +181,29 @@ a narrower set than FFmpeg can decode.
   the DSD: SACD ISO, DSF, DFF (DST too) and WavPack.
 - Over DLNA, DSD64 with 2 to 6 channels goes out as DSF (`Frames::WavPack` in dsdpad.rs), not from cue sheets.
 - A damaged block is silence (0x69) for its whole length, as `wvunpack` has it, so more is reported than by FFmpeg.
-- Plain Rust for every processor: no assembly yet. The encoder's filters run ahead of its range coder, 64 bytes at a
-  time; when a block is given up as too big, they must stop where WavPack's do (the noise in `reference_dsd`).
-- One thread, DSD64 stereo made up by a modulator, multiples of real time, codec alone (2026-12-24), fast / high:
-  Zen 4 decoding 156 / 36, encoding 283 / 34; A76 111 / 20 and 156 / 19; A55 44 / 7 and 46 / 7. The official
-  programs on the Zen 4, reading and writing files included: 117 / 30 and 215 / 31.
+- Blocks don't depend on each other when decoding, so `Decoder::unpack_ahead` reads some ahead and decodes them
+  together (`dsd::together`): eight in the high mode, a lane each ([src/wavpack/dsd/vector.rs](src/wavpack/dsd/vector.rs), AVX2
+  and NEON from one loop over the `Lanes` trait), two by turns in the fast mode, except on ARM's small in-order cores, which
+  lose by that. A damaged block is decoded again by itself, when it is its turn. `read_bit` and `FastReader` alone are the
+  reference and the portable way.
+- Encoding: the fast mode does two blocks by turns (`pack_two`). In the high mode each block starts from the one before, but
+  the filters know the bits beforehand, so both channels' run in a small vector beside the scalar range coder. There the
+  fast form is only made when `FastPlan::least` says it could win. All ways are compared by `dsd_together_as_one_by_one`
+  and `dsd_encoders_agree`.
+- Tried without gain: gathers, sixteen lanes with AVX-512 (a tenth less time, but twice the reading ahead), working out both of
+  the next predictions before the bit is known (only mono gains), shifting two bytes at once out of the lanes, three or four
+  blocks in the fast mode. Loops left to the compiler to turn into vectors were as fast with AVX2 and far slower with the rest.
+- Blocks' memory is kept (`Pool`): on the tablet's A76 the fast mode takes 13% less time for it decoding and 31% encoding.
+- One thread, DSD64 stereo made up by a modulator, through files with the MD5, multiples of real time before and after
+  (2026-12-24; still no assembly):
+
+| | fast decode | fast encode | high decode | high encode |
+|---|---|---|---|---|
+| Zen 4 | 152 → 238 | 243 → 308 | 36 → 123 | 34 → 53 |
+| A76 | 109 → 132 | 88 → 128 | 20 → 29 | 17 → 21 |
+| A55 | 42 → 42 | 33 → 34 | 7.2 → 9.4 | 6.1 → 7.1 |
+
+- The official programs on the Zen 4, without MD5: decoding 117 / 30, encoding 215 / 31 (fast / high).
 - Not tried on a real SACD, a real renderer, a Zen 2 or Windows.
 
 ## MP3 and AAC encoding ([src/lossy.rs](src/lossy.rs))

@@ -16,6 +16,7 @@ mod words;
 use crate::{decode::PcmFormat, vfs::File};
 use anyhow::{ensure, Context, Result};
 use predict::Pass;
+use std::collections::VecDeque;
 use std::io::{Read, Seek, SeekFrom};
 use words::{Bits, Words};
 
@@ -150,6 +151,8 @@ struct Block {
     data: Vec<u8>,
     /// Each field's place in `data`, by number.
     fields: [(u32, u32); 64],
+    /// Its DSD, where that was decoded with other blocks' and is as the checksum says.
+    dsd: Option<Vec<u8>>,
 }
 impl Block {
     fn read(file: &mut File, start: u64) -> Result<Option<Self>> {
@@ -160,10 +163,14 @@ impl Block {
         let mut data = vec![0; h.size + words::SLACK];
         file.read_exact(&mut data[..h.size])?;
         let fields = Self::parse(&h, &data[..h.size])?;
-        Ok(Some(Self { h, start, data, fields }))
+        Ok(Some(Self { h, start, data, fields, dsd: None }))
     }
     fn end(&self) -> u64 {
         self.start + 32 + self.h.size as u64
+    }
+    /// How many channels it holds the audio of.
+    fn coded(&self) -> usize {
+        if self.h.flags & (MONO | FALSE_STEREO) != 0 { 1 } else { 2 }
     }
     fn field(&self, id: usize) -> &[u8] {
         let (at, len) = self.fields[id];
@@ -355,15 +362,20 @@ pub const DSD_SILENCE: u8 = 0x69;
 /// Decodes a block of DSD into its channels' places in `out`.
 fn decode_dsd(b: &Block, out: &mut [u8], stride: usize, plain: &mut Vec<u8>) -> Result<()> {
     let h = &b.h;
-    let n = if h.flags & (MONO | FALSE_STEREO) != 0 { 1 } else { 2 };
+    let n = b.coded();
     let whole = n == stride;
-    plain.clear();
-    plain.resize(if whole { 0 } else { h.frames * n }, 0);
-    let dest = if whole { &mut out[..h.frames * n] } else { &mut plain[..] };
-    let crc = dsd::read(b.field(dsd::AUDIO), dest, n)?;
-    ensure!(crc == h.crc, "WavPack DSD checksum mismatch at byte {}", h.index);
+    if b.dsd.is_none() {
+        plain.clear();
+        plain.resize(if whole { 0 } else { h.frames * n }, 0);
+        let dest = if whole { &mut out[..h.frames * n] } else { &mut plain[..] };
+        let crc = dsd::read(b.field(dsd::AUDIO), dest, n)?;
+        ensure!(crc == h.crc, "WavPack DSD checksum mismatch at byte {}", h.index);
+    } else if let (true, Some(done)) = (whole, &b.dsd) {
+        out[..h.frames * n].copy_from_slice(done);
+    }
     if !whole {
         let second = if n == 2 { 1 } else { 0 };
+        let plain = b.dsd.as_ref().unwrap_or(plain);
         for (out, v) in out.chunks_mut(stride).zip(plain.chunks_exact(n)) {
             out[0] = v[0];
             if h.channels() == 2 {
@@ -398,6 +410,9 @@ pub struct Decoder {
     /// Where in the file the next block should be.
     pos: u64,
     pending: Option<Block>,
+    /// Blocks that were read ahead, to decode them with those before them.
+    ahead: VecDeque<Block>,
+    pool: dsd::Pool,
     skip: usize,
     /// Frames at which something was wrong since `damage` was last called.
     damaged: Vec<u64>,
@@ -433,6 +448,8 @@ impl Decoder {
             at: 0,
             pos: 0,
             pending: None,
+            ahead: VecDeque::new(),
+            pool: dsd::Pool::default(),
             skip: 0,
             damaged: Vec::new(),
             storage: 0,
@@ -521,11 +538,55 @@ impl Decoder {
             }
         }
     }
+    /// The block at `pos`, which may have been read ahead.
+    fn block_here(&mut self) -> Result<Option<Block>> {
+        while let Some(b) = self.ahead.pop_front() {
+            if b.start == self.pos {
+                return Ok(Some(b));
+            }
+            // After damage or a seek the next block is elsewhere.
+            if b.start > self.pos {
+                self.ahead.clear();
+            }
+        }
+        self.file.seek(SeekFrom::Start(self.pos))?;
+        Block::read(&mut self.file, self.pos)
+    }
+    /// Decodes a block of DSD together with some that come after it, where that is faster. Whatever
+    /// is wrong with any of them comes out when it is that one's turn.
+    fn unpack_ahead(&mut self, b: &mut Block) {
+        /// Far more than any file's blocks are, in bytes.
+        const MOST: usize = 1 << 19;
+        let n = b.coded();
+        let together = dsd::together(b.field(dsd::AUDIO), n);
+        let fits = |o: &Block| o.dsd.is_none() && o.h.frames > 0 && o.h.frames * o.coded() <= MOST && o.h.flags & DSD != 0;
+        if together == 1 || !fits(b) {
+            return;
+        }
+        let mode = b.field(dsd::AUDIO)[1];
+        let alike = |o: &Block| fits(o) && o.coded() == n && o.field(dsd::AUDIO).get(1) == Some(&mode);
+        // With several streams there are others between them.
+        let most = together * self.fmt.channels as usize;
+        let mut found = self.ahead.iter().filter(|o| alike(o)).count();
+        let mut end = self.ahead.back().map_or(b.end(), Block::end);
+        while found + 1 < together && self.ahead.len() < most {
+            let next = self.file.seek(SeekFrom::Start(end)).ok().and_then(|_| Block::read(&mut self.file, end).ok()?);
+            let Some(next) = next else { break };
+            end = next.end();
+            found += alike(&next) as usize;
+            self.ahead.push_back(next);
+        }
+        let mut blocks: Vec<&mut Block> = std::iter::once(b).chain(self.ahead.iter_mut().filter(|o| alike(o))).take(together).collect();
+        let fields: Vec<(&[u8], usize)> = blocks.iter().map(|b| (b.field(dsd::AUDIO), b.h.frames * n)).collect();
+        let done = dsd::read_together(&fields, n, &mut self.pool).unwrap_or_default();
+        for (b, (data, crc)) in blocks.iter_mut().zip(done) {
+            b.dsd = (crc == b.h.crc).then_some(data);
+        }
+    }
     /// The next block that is whole, wherever it is.
     fn block(&mut self) -> Result<Option<Block>> {
         loop {
-            self.file.seek(SeekFrom::Start(self.pos))?;
-            match Block::read(&mut self.file, self.pos) {
+            match self.block_here() {
                 Ok(b) => {
                     if let Some(b) = &b {
                         self.pos = b.end();
@@ -654,16 +715,19 @@ impl Decoder {
                 "invalid WavPack channel count"
             );
             if self.is_dsd {
+                self.unpack_ahead(&mut b);
                 decode_dsd(&b, &mut self.dsd[offset..], channels, &mut self.plain)?;
+                if let Some(done) = b.dsd.take() {
+                    self.pool.put(done);
+                }
             } else {
                 decode_block(&b, &mut self.data[offset..], channels)?;
             }
-            offset += h.channels();
-            if h.flags & LAST != 0 {
+            offset += b.h.channels();
+            if b.h.flags & LAST != 0 {
                 break;
             }
-            self.file.seek(SeekFrom::Start(self.pos))?;
-            b = Block::read(&mut self.file, self.pos)?.context("truncated WavPack channel group")?;
+            b = self.block_here()?.context("truncated WavPack channel group")?;
             self.pos = b.end();
         }
         ensure!(offset == channels, "missing WavPack channels");
@@ -698,6 +762,7 @@ impl Decoder {
         let target = (seconds.max(0.0) * self.fmt.rate as f64).round() as u64;
         let (mut low, mut high) = (0, self.file.seek(SeekFrom::End(0))?);
         self.pending = None;
+        self.ahead.clear();
         self.data.clear();
         self.dsd.clear();
         while high - low > 1 << 18 {
