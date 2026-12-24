@@ -362,8 +362,9 @@ fn class(m: &[u32; 3], x: u32) -> u32 {
     count
 }
 
+/// The channels, and the memory for what is written: new for every block, it costs time.
 #[derive(Default)]
-pub(super) struct Entropy([Channel; 2]);
+pub(super) struct Entropy([Channel; 2], Vec<u8>);
 impl Entropy {
     pub fn scan(&mut self, samples: &[[i32; 2]], n: usize) {
         let mut medians = [[0; 3]; 2];
@@ -374,7 +375,7 @@ impl Entropy {
                 }
             }
         }
-        *self = Self(medians.map(|median| Channel { median }));
+        self.0 = medians.map(|median| Channel { median });
     }
     pub fn metadata(&mut self, n: usize) -> Vec<u8> {
         let mut data = Vec::new();
@@ -386,6 +387,10 @@ impl Entropy {
             }
         }
         data
+    }
+    /// Gives back what `encode` returned, for the next block.
+    pub fn done_with(&mut self, bytes: Vec<u8>) {
+        self.1 = bytes;
     }
     pub fn encode(&mut self, frames: &[[i32; 2]], n: usize) -> Vec<u8> {
         #[cfg(target_arch = "x86_64")]
@@ -406,21 +411,28 @@ impl Entropy {
         /// Frames, and the bytes they can take: 7 a sample, and 8 are written at a time.
         const PART: usize = 128;
         const ROOM: usize = PART * 2 * 7 + 8;
-        let mut out = Writer {
-            data: Vec::with_capacity(frames.len() * N * 2),
-            ..Writer::default()
-        };
+        let mut data = std::mem::take(&mut self.1);
+        data.clear();
+        data.reserve(frames.len() * N * 2);
+        let mut out = Writer { data, ..Writer::default() };
         let mut medians = M::new([self.0[0].median, self.0[1].median]);
         let mut p = Put::default();
         let mut zeros = 0;
         let mut bytes = [0u8; ROOM];
         for part in frames.chunks(PART) {
-            for frame in part {
-                if let Some(classes) = medians.step(*frame) {
-                    p.word(frame[0], classes[0], &mut out, &mut bytes);
-                    p.word(frame[1], classes[1], &mut out, &mut bytes);
+            let mut done = 0;
+            let mut slow = 0;
+            while done < part.len() {
+                if slow == 0 {
+                    let n = if N == 2 { medians.write(&part[done..], &mut p, &mut bytes) } else { 0 };
+                    done += n;
+                    // Whatever stopped it, and where it is stopped at once, a few frames more.
+                    slow = if n == 0 && p.ones < 8 { 8 } else { 1 };
                     continue;
                 }
+                slow -= 1;
+                let frame = part[done];
+                done += 1;
                 let mut m = medians.get();
                 for c in 0..N {
                     let x = frame[c];
@@ -461,10 +473,10 @@ impl Entropy {
 pub(super) trait Medians: Copy {
     fn new(m: [[u32; 3]; 2]) -> Self;
     fn get(self) -> [[u32; 3]; 2];
-    /// Two samples' classes, each with its lowest value and its highest less that, and the
-    /// medians moved. Or none of it, for one after the other: always so for one channel, and
-    /// where a run of zeros could begin.
-    fn step(&mut self, frame: [i32; 2]) -> Option<[(u32, u32, u32); 2]>;
+    /// Writes frames of two samples up to one it leaves to the caller, and says how many: none for
+    /// one channel. A run of zeros could begin in that frame, or a class is above 3, or two words
+    /// are too long for one go.
+    fn write(&mut self, frames: &[[i32; 2]], p: &mut Put, bytes: &mut [u8]) -> usize;
 }
 impl Medians for [[u32; 3]; 2] {
     #[inline(always)]
@@ -476,8 +488,8 @@ impl Medians for [[u32; 3]; 2] {
         self
     }
     #[inline(always)]
-    fn step(&mut self, _: [i32; 2]) -> Option<[(u32, u32, u32); 2]> {
-        None
+    fn write(&mut self, _: &[[i32; 2]], _: &mut Put, _: &mut [u8]) -> usize {
+        0
     }
 }
 
@@ -487,15 +499,15 @@ impl Medians for [[u32; 3]; 2] {
 ///
 /// Passed by value to what is seldom done, so that the compiler can keep it in registers.
 #[derive(Clone, Copy, Default)]
-struct Put {
+pub(super) struct Put {
     /// Fewer than eight bits, and the bytes before them.
-    bits: u64,
-    used: u32,
-    at: usize,
-    ones: u32,
-    body: u32,
-    len: u32,
-    unary: u32,
+    pub(super) bits: u64,
+    pub(super) used: u32,
+    pub(super) at: usize,
+    pub(super) ones: u32,
+    pub(super) body: u32,
+    pub(super) len: u32,
+    pub(super) unary: u32,
 }
 impl Put {
     /// Writes the last word, and holds `x`'s back.
@@ -557,6 +569,39 @@ impl Put {
         self
     }
 }
+/// The most bits `Medians::write` adds in one go: with up to 7 that wait they fit in 64.
+pub(super) const MOST: u32 = 56;
+/// What the unary codes of two words are, the one held back and the next, when two more samples'
+/// classes are known, none above 3. By the held word's state (0 without a code, else half its ones
+/// and 1), then the classes. The codes' ones, both codes' lengths, and the second sample's state
+/// times 16.
+pub(super) const CODES: [[u8; 8]; 80] = {
+    let mut all = [[0; 8]; 80];
+    let mut i = 0;
+    while i < 80 {
+        let (state, first, second) = (i as u32 / 16, i as u32 / 4 % 4, i as u32 % 4);
+        // As `Put::word` does it.
+        let unary = (state != 0) as u32;
+        let more = (first != 0) as u32 & unary;
+        let n = state.saturating_sub(1) * 2 + more;
+        let start = (n + 1) * unary;
+        let ones = 2 * (first - more);
+        let next = (first != 0) as u32 | (unary ^ 1);
+        let more = (second != 0) as u32 & next;
+        let m = ones + more;
+        let ones = 2 * (second - more);
+        let last = (second != 0) as u32 | (next ^ 1);
+        let code = [(1u32 << n) - 1, (1 << m) - 1, start, (m + 1) * next, last * (ones / 2 + 1) * 16];
+        let mut k = 0;
+        while k < 5 {
+            all[i][k] = code[k] as u8;
+            k += 1;
+        }
+        i += 1;
+    }
+    all
+};
+
 fn flush(bits: &mut Writer, (ones, body, len): (u32, u32, u32), more: bool) {
     let n = ones + more as u32;
     // Most words fit the prefix, terminator, value and sign in one write.
@@ -573,8 +618,52 @@ fn flush(bits: &mut Writer, (ones, body, len): (u32, u32, u32), more: bool) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::{Channel, Entropy, Words, SLACK};
+
+    /// Compares a way of writing two channels with the plain loop: the bytes, and the medians after.
+    pub fn same_words(write: impl Fn(&mut Entropy, &[[i32; 2]]) -> Vec<u8>) {
+        let mut x = 1u32;
+        let mut next = || {
+            x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+            x >> 1
+        };
+        for size in 0..32 {
+            for other in [size, 0, 3, 16] {
+                // How often a sample is `far` bits larger: never, now and then, or half the time.
+                for often in [0, 20, 64] {
+                    let far = next() >> 28;
+                    let frames: Vec<[i32; 2]> = (0..1500)
+                        .map(|i| {
+                            [size, other].map(|size| {
+                                let bits = if next() >> 24 < often { (size + far).min(31) } else { size };
+                                let v = (next() as u64 >> (31 - bits)) as i32;
+                                // stretches of nothing, and the largest there are
+                                match i % 500 {
+                                    400..450 => 0,
+                                    490.. if size == 31 => i32::MIN,
+                                    _ if next() & 1 << 20 == 0 => v,
+                                    _ => !v,
+                                }
+                            })
+                        })
+                        .collect();
+                    let mut plain = Entropy::default();
+                    // From medians too low, and from what fits.
+                    if often != 20 {
+                        plain.scan(&frames, 2);
+                    }
+                    let mut fast = Entropy([0, 1].map(|c| Channel { median: plain.0[c].median }), Vec::new());
+                    for part in frames.chunks(777) {
+                        let want = plain.write::<2, [[u32; 3]; 2]>(part);
+                        assert!(write(&mut fast, part) == want, "{size} and {other} bits, {often} of 128 with {far} more");
+                        assert_eq!(fast.0[0].median, plain.0[0].median);
+                        assert_eq!(fast.0[1].median, plain.0[1].median);
+                    }
+                }
+            }
+        }
+    }
 
     /// Reads back what `Entropy` writes, for sizes from silence to 31 bits.
     #[test]

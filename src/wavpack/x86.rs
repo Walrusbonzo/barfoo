@@ -1,13 +1,13 @@
 //! The predictors' vectors on x86-64, chosen at run time. Written for barfoo.
 use super::predict::Pass;
 use super::wave::{self, Row, State, Vector};
-use super::words::{Entropy, Medians};
+use super::words::{Entropy, Medians, Put, MOST};
 use crate::flac::{
     md5_groups::{f, four, g, h, i, quarter},
     Deferred,
 };
+use std::arch::{asm, x86_64::*};
 use std::mem::{offset_of, size_of};
-use std::arch::x86_64::*;
 
 // The loop of `wave::steps` in assembly. Compiled from Rust it keeps its state in memory, and
 // each step then waits for the last one's stores.
@@ -630,12 +630,16 @@ pub(super) unsafe fn write_one(e: &mut Entropy, frames: &[[i32; 2]]) -> Vec<u8> 
 /// Only with `avx2()`.
 #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
 pub(super) unsafe fn write_two(e: &mut Entropy, frames: &[[i32; 2]]) -> Vec<u8> {
-    e.write::<2, Both>(frames)
+    if avx512() {
+        e.write::<2, Both<true>>(frames)
+    } else {
+        e.write::<2, Both<false>>(frames)
+    }
 }
-/// A channel in each half: its medians, and nothing. Made only by `write_two`.
+/// A channel in each half: its medians, and nothing. Made only by `write_two`; `WIDE` has AVX-512.
 #[derive(Clone, Copy)]
-struct Both(__m256i);
-impl Medians for Both {
+struct Both<const WIDE: bool>(__m256i);
+impl<const WIDE: bool> Medians for Both<WIDE> {
     #[inline(always)]
     fn new([l, r]: [[u32; 3]; 2]) -> Self {
         // SAFETY: only used where there is AVX2, here and below.
@@ -648,51 +652,294 @@ impl Medians for Both {
         [[m[0], m[1], m[2]], [m[4], m[5], m[6]]]
     }
     #[inline(always)]
-    fn step(&mut self, frame: [i32; 2]) -> Option<[(u32, u32, u32); 2]> {
-        #[repr(align(32))]
-        struct Eight([u32; 8]);
-        let (mut lows, mut maxes) = (Eight([0; 8]), Eight([0; 8]));
-        let (reached, x);
+    fn write(&mut self, frames: &[[i32; 2]], p: &mut Put, bytes: &mut [u8]) -> usize {
+        // SAFETY: only used where there is AVX2.
         unsafe {
-            let m = self.0;
-            // A run of zeros needs this median under 2, and the other's.
-            if (_mm256_extract_epi32::<4>(m) as u32) < 2 {
-                return None;
+            if WIDE {
+                write_frames_512(self, frames, p, bytes)
+            } else {
+                write_frames(self, frames, p, bytes)
             }
-            let four = |a, b, c, d| _mm256_setr_epi32(a, b, c, d, a, b, c, d);
-            let max = _mm256_srli_epi32::<4>(m);
-            // The lowest value of classes 0 to 3.
-            let width = _mm256_slli_si256::<4>(_mm256_add_epi32(max, _mm256_set1_epi32(1)));
-            let two = _mm256_add_epi32(width, _mm256_slli_si256::<4>(width));
-            let low = _mm256_add_epi32(two, _mm256_slli_si256::<8>(width));
-            let pair = _mm256_castsi128_si256(_mm_loadl_epi64(frame.as_ptr().cast()));
-            let pair = _mm256_xor_si256(pair, _mm256_srai_epi32::<31>(pair));
-            let each = _mm256_permutevar8x32_epi32(pair, _mm256_setr_epi32(0, 0, 0, 0, 1, 1, 1, 1));
-            let under = _mm256_cmpgt_epi32(low, each);
-            // The medians of classes gone past go up, that of the sample's own class down.
-            let up = _mm256_xor_si256(_mm256_srli_si256::<4>(under), _mm256_set1_epi32(-1));
-            let add = _mm256_add_epi32(four(126, 62, 30, 0), _mm256_and_si256(up, _mm256_set1_epi32(2)));
-            let part = _mm256_srlv_epi32(_mm256_add_epi32(m, add), four(7, 6, 5, 31));
-            let five = _mm256_add_epi32(part, _mm256_slli_epi32::<2>(part));
-            let down = _mm256_sub_epi32(_mm256_setzero_si256(), _mm256_add_epi32(part, part));
-            let by = _mm256_blendv_epi8(down, five, up);
-            self.0 = _mm256_add_epi32(m, _mm256_andnot_si256(under, by));
-            _mm256_store_si256(lows.0.as_mut_ptr().cast(), low);
-            _mm256_store_si256(maxes.0.as_mut_ptr().cast(), max);
-            reached = _mm256_movemask_ps(_mm256_castsi256_ps(under)) as u32;
-            x = _mm_cvtsi128_si64(_mm256_castsi256_si128(pair)) as u64;
         }
-        let one = |c: usize, x: u32| {
-            let count = (reached >> (4 * c) & 15 | 16).trailing_zeros();
-            if count == 4 {
-                // Class 3 or higher: as many more as fit.
-                let (low, max) = (lows.0[4 * c + 2], maxes.0[4 * c + 2]);
-                let more = (x - low) / (max + 1);
-                return (2 + more, low + more * (max + 1), max);
+    }
+}
+
+/// What `write_frames` calculates with.
+#[repr(C, align(32))]
+struct Tables {
+    numbers: [[i32; 8]; 12],
+    codes: [[u8; 8]; 80],
+    /// By the comparisons' signs, a channel's in each half byte: the two classes, for a shuffle
+    /// that takes theirs of eight lanes. It ignores the higher bits, and there both are in one number.
+    pick: [[u32; 2]; 256],
+}
+static TABLES: Tables = Tables {
+    numbers: [
+        // the first medians' bits that mean 4 or more, and 2 or more
+        [-4, 0, 0, 0, -2, 0, 0, 0],
+        // the first sample to the first four lanes, the second to the others
+        [0x0302_0100, 0x0302_0100, 0x0302_0100, 0x0302_0100, 0x0706_0504, 0x0706_0504, 0x0706_0504, 0x0706_0504],
+        [0, 1, 2, 3, 0, 1, 2, 3],
+        // how the medians move: see `MOVES`
+        [128, 64, 32, 0, 128, 64, 32, 0],
+        [126, 62, 30, 0, 126, 62, 30, 0],
+        [7, 6, 5, 0, 7, 6, 5, 0],
+        [1; 8],
+        [(1 << 24) - 1; 8],
+        // a float's exponent, and what makes that the length less one of a short value and its sign
+        [0x7f80_0000; 8],
+        [-125; 8],
+        // the highest bit, and a length less the zeros above the highest value
+        [i32::MIN; 8],
+        [32; 8],
+    ],
+    codes: super::words::CODES,
+    pick: {
+        let mut all = [[0; 2]; 256];
+        let mut i = 0;
+        while i < 16 {
+            let (a, b) = (i as u32 / 4, i as u32 % 4);
+            all[((14u8 << a & 15) | (14u8 << b & 15) << 4) as usize] = [a | (i as u32) << 8, 4 + b];
+            i += 1;
+        }
+        all
+    },
+};
+
+/// `Medians::write` for two channels: a frame's classes, medians, values and lengths are worked out
+/// as vectors, and the word held back and the first of these two are appended in one go.
+///
+/// `value` is how the two samples' `{x}`, the part of a class, and `{max}`, the class's highest, become
+/// words in `{x}` and their lengths in `{lens}`. It leaves by `jnz 5f` where the class is above 3.
+macro_rules! frame_writer {
+    ($name:ident, $features:literal, [$($value:literal)*], [$($mask:tt)*]) => {
+        /// # Safety
+        /// Only where the processor has the features.
+        #[target_feature(enable = $features)]
+        unsafe fn $name<const WIDE: bool>(medians: &mut Both<WIDE>, frames: &[[i32; 2]], p: &mut Put, bytes: &mut [u8]) -> usize {
+            if frames.is_empty() || p.ones > 6 {
+                return 0;
             }
-            let i = 4 * c + count as usize - 1;
-            (count - 1, lows.0[i], maxes.0[i])
-        };
-        Some([one(0, x as u32), one(1, (x >> 32) as u32)])
+            assert!(bytes.len() - p.at >= 7 * frames.len() + 8 && p.used < 8);
+            let mut state = if p.unary == 0 { 0 } else { 16 + 8 * p.ones as u64 };
+            let mut at = bytes.as_mut_ptr().add(p.at);
+            let mut left = -(frames.len() as isize);
+            let mut used = p.used as u64;
+            // Where the second of two samples has them.
+            let held = |x: u32| _mm256_setr_epi32(0, x as i32, 0, 0, 0, 0, 0, 0);
+            let (body, len);
+            // SAFETY: reads the frames there are, and the tables within their bounds: only the 16 pairs of
+            // signs in `pick` can come up, as the lowest values rise. An append is at most MOST bits, which
+            // moves `at` on by at most 7 bytes, and stores 8.
+            asm!(
+                ".p2align 5",
+                "2:",
+                // A run of zeros needs both first medians under 2. It may begin with the second sample,
+                // and the first one can take 2 off its median before that.
+                "vptest {m}, [{k}]",
+                "jz 5f",
+                "vpbroadcastq {x}, qword ptr [{end} + 8 * {left}]",
+                "vpsrld {max}, {m}, 4",
+                "vpsrad {sign}, {x}, 31",
+                "vpxor {x}, {x}, {sign}",
+                "vpshufb {x}, {x}, [{k} + 32]",
+                // {x}: the samples less each class's lowest value
+                "vpslldq {t}, {max}, 4",
+                "vpslldq {u}, {max}, 8",
+                "vpaddd {t}, {t}, {u}",
+                "vpslldq {u}, {max}, 12",
+                "vpaddd {t}, {t}, {u}",
+                "vpsubd {x}, {x}, [{k} + 64]",
+                "vpsubd {x}, {x}, {t}",
+                "vmovmskps {a:e}, {x}",
+                // {u}: the next medians. Those of classes gone past go up, that of the sample's own down.
+                "vpaddd {u}, {m}, [{k} + 96]",
+                "vpaddd {v}, {m}, [{k} + 128]",
+                "vpsrlvd {u}, {u}, [{k} + 160]",
+                "vpsrlvd {v}, {v}, [{k} + 160]",
+                "vpaddd {t}, {u}, {u}",
+                "vpaddd {v}, {v}, {v}",
+                "vpaddd {u}, {u}, {m}",
+                "vpaddd {t}, {t}, {t}",
+                "vpsubd {v}, {m}, {v}",
+                "vpaddd {u}, {u}, {t}",
+                "vpsrldq {t}, {x}, 4",
+                "vblendvps {u}, {u}, {v}, {t}",
+                "vblendvps {u}, {u}, {m}, {x}",
+                // {x}: each sample's part of its class, {max}: the class's highest
+                "vmovq {t:x}, qword ptr [{k} + 8 * {a} + {picks}]",
+                "mov {a:e}, dword ptr [{k} + 8 * {a} + {picks}]",
+                "vpshufd {max}, {max}, 0xa4",
+                "vpermd {x}, {t}, {x}",
+                "vpermd {max}, {t}, {max}",
+                "shr {a:e}, 8",
+                concat!($($value, "\n"),*),
+                // The word held back, and the first of these. {state} is a multiple of 16 but for here.
+                "add {state:e}, {a:e}",
+                "movzx {a:e}, byte ptr [{k} + 8 * {state} + {code} + 2]",
+                "movzx {b:e}, byte ptr [{k} + 8 * {state} + {code} + 3]",
+                "shlx {w}, {body}, {a}",
+                "vmovq {body}, {x:x}",
+                "or {w:l}, byte ptr [{k} + 8 * {state} + {code}]",
+                "add {a:e}, {len:e}",
+                "vmovq {len}, {lens:x}",
+                "mov {c:e}, {body:e}",
+                "shlx {c}, {c}, {b}",
+                "or {c:l}, byte ptr [{k} + 8 * {state} + {code} + 1]",
+                "add {b:e}, {a:e}",
+                "add {b:e}, {len:e}",
+                "shlx {c}, {c}, {a}",
+                "cmp {b:e}, {most}",
+                "ja 5f",
+                "or {w}, {c}",
+                "shlx {w}, {w}, {used}",
+                "or {bits}, {w}",
+                "mov qword ptr [{at}], {bits}",
+                "add {used:e}, {b:e}",
+                "mov {a:e}, {used:e}",
+                "shr {a:e}, 3",
+                "add {at}, {a}",
+                "mov {b:e}, {used:e}",
+                "and {b:e}, 56",
+                "shrx {bits}, {bits}, {b}",
+                "and {used:e}, 7",
+                "movzx {state:e}, byte ptr [{k} + 8 * {state} + {code} + 4]",
+                "shr {body}, 32",
+                "shr {len}, 32",
+                "vmovdqa {m}, {u}",
+                "vmovdqa {held_body:x}, {x:x}",
+                "vmovdqa {held_len:x}, {lens:x}",
+                "inc {left}",
+                "jnz 2b",
+                "5:",
+                $(out($mask) _,)*
+                m = inout(ymm_reg) medians.0,
+                held_body = inout(ymm_reg) held(p.body) => body,
+                held_len = inout(ymm_reg) held(p.len) => len,
+                x = out(ymm_reg) _,
+                max = out(ymm_reg) _,
+                sign = out(ymm_reg) _,
+                power = out(ymm_reg) _,
+                lens = out(ymm_reg) _,
+                t = out(ymm_reg) _,
+                u = out(ymm_reg) _,
+                v = out(ymm_reg) _,
+                k = in(reg) &TABLES,
+                code = const std::mem::offset_of!(Tables, codes),
+                picks = const std::mem::offset_of!(Tables, pick),
+                most = const MOST,
+                end = in(reg) frames.as_ptr().add(frames.len()),
+                left = inout(reg) left,
+                state = inout(reg) state,
+                at = inout(reg) at,
+                bits = inout(reg) p.bits,
+                used = inout(reg) used,
+                body = inout(reg) p.body as u64 => _,
+                len = inout(reg) p.len as u64 => _,
+                a = out(reg) _,
+                b = out(reg) _,
+                c = out(reg) _,
+                w = out(reg) _,
+                options(nostack),
+            );
+            p.at = at.offset_from(bytes.as_ptr()) as usize;
+            p.used = used as u32;
+            p.unary = (state > 15) as u32;
+            p.ones = (state as u32 / 16).saturating_sub(1) * 2;
+            p.body = _mm256_extract_epi32::<1>(body) as u32;
+            p.len = _mm256_extract_epi32::<1>(len) as u32;
+            (frames.len() as isize + left) as usize
+        }
+    };
+}
+frame_writer! {
+    write_frames,
+    "avx2,bmi1,bmi2,lzcnt",
+    [
+        "vpcmpgtd {t:x}, {x:x}, {max:x}"
+        "vpcmpgtd {v:x}, {max:x}, [{k} + 224]"
+        "vpor {t:x}, {t:x}, {v:x}"
+        "vmovq {b}, {t:x}"
+        "test {b}, {b}"
+        "jnz 5f"
+        // {max}: how many values are a bit shorter, {power}: the highest bit of the longest of those
+        "vpor {t:x}, {max:x}, [{k} + 192]"
+        "vcvtdq2ps {t:x}, {t:x}"
+        "vpsrld {v:x}, {t:x}, 23"
+        "vpand {t:x}, {t:x}, [{k} + 256]"
+        "vcvttps2dq {power:x}, {t:x}"
+        "vpaddd {t:x}, {power:x}, {power:x}"
+        "vpsubd {max:x}, {t:x}, {max:x}"
+        "vpsubd {max:x}, {max:x}, [{k} + 192]"
+        // {t}: is it one of them
+        "vpcmpgtd {t:x}, {max:x}, {x:x}"
+        "vpaddd {lens:x}, {v:x}, [{k} + 288]"
+        "vpaddd {lens:x}, {lens:x}, {t:x}"
+        // the others' lowest bit goes last
+        "vpaddd {max:x}, {max:x}, {x:x}"
+        "vpand {v:x}, {max:x}, [{k} + 192]"
+        "vpsrld {max:x}, {max:x}, 1"
+        "vpcmpeqd {v:x}, {v:x}, [{k} + 192]"
+        "vpand {v:x}, {v:x}, {power:x}"
+        "vpor {max:x}, {max:x}, {v:x}"
+        "vpblendvb {x:x}, {max:x}, {x:x}, {t:x}"
+        // and the sign above it all
+        "vpandn {t:x}, {t:x}, {power:x}"
+        "vpaddd {t:x}, {t:x}, {power:x}"
+        "vpand {t:x}, {t:x}, {sign:x}"
+        "vpor {x:x}, {x:x}, {t:x}"
+    ],
+    []
+}
+frame_writer! {
+    write_frames_512,
+    "avx2,bmi1,bmi2,lzcnt,avx512f,avx512vl,avx512cd",
+    [
+        "vpcmpgtd {t:x}, {x:x}, {max:x}"
+        "vmovq {b}, {t:x}"
+        "test {b}, {b}"
+        "jnz 5f"
+        "vpord {t:x}, {max:x}, [{k} + 192]"
+        "vplzcntd {t:x}, {t:x}"
+        "vmovdqa {v:x}, [{k} + 320]"
+        "vpsrlvd {power:x}, {v:x}, {t:x}"
+        "vmovdqa {v:x}, [{k} + 352]"
+        "vpsubd {lens:x}, {v:x}, {t:x}"
+        "vpaddd {t:x}, {power:x}, {power:x}"
+        "vpsubd {max:x}, {t:x}, {max:x}"
+        "vpsubd {max:x}, {max:x}, [{k} + 192]"
+        "vpcmpled k1, {max:x}, {x:x}"
+        "vpaddd {v:x}, {max:x}, {x:x}"
+        "vpaddd {lens:x}{{k1}}, {lens:x}, [{k} + 192]"
+        "vpsrld {x:x}{{k1}}, {v:x}, 1"
+        "vptestmd k2{{k1}}, {v:x}, [{k} + 192]"
+        "vpord {x:x}{{k2}}, {x:x}, {power:x}"
+        "vmovdqa32 {power:x}{{k1}}, {t:x}"
+        "vpternlogd {x:x}, {power:x}, {sign:x}, 0xf8"
+    ],
+    ["k1" "k2"]
+}
+fn avx512() -> bool {
+    std::is_x86_feature_detected!("avx512f")
+        && std::is_x86_feature_detected!("avx512vl")
+        && std::is_x86_feature_detected!("avx512cd")
+}
+
+#[cfg(test)]
+mod tests {
+    /// Both versions, whichever `write_two` takes.
+    #[test]
+    fn words_as_the_loop_writes_them() {
+        if super::avx2() {
+            // SAFETY: AVX2 is there, and AVX-512 where it is asked for.
+            super::super::words::tests::same_words(|e, frames| unsafe { avx2(e, frames) });
+            if super::avx512() {
+                super::super::words::tests::same_words(|e, frames| unsafe { super::write_two(e, frames) });
+            }
+        }
+    }
+    #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
+    unsafe fn avx2(e: &mut super::Entropy, frames: &[[i32; 2]]) -> Vec<u8> {
+        e.write::<2, super::Both<false>>(frames)
     }
 }

@@ -13,6 +13,7 @@
 //! time. They give exactly what the portable kernels give. The compiler vectorises most of
 //! those for NEON well enough; here is what it does not find, or what needs another layout.
 
+use super::super::{straight, woven};
 use std::arch::aarch64::*;
 use std::arch::asm;
 
@@ -678,19 +679,6 @@ struct Rice {
     out: *mut u8,
     acc: u64,
     waiting: u64,
-}
-
-/// The lines of a list of instructions.
-macro_rules! straight {
-    ([$($line:literal)*]) => { concat!($($line, "\n"),*) };
-}
-/// The lines of two lists by turns, and then what is left of the longer one.
-macro_rules! woven {
-    ([$a:literal $($more_a:literal)*] [$b:literal $($more_b:literal)*]) => {
-        concat!($a, "\n", $b, "\n", woven!([$($more_a)*] [$($more_b)*]))
-    };
-    ([$($a:literal)*] []) => { straight!([$($a)*]) };
-    ([] [$($b:literal)*]) => { straight!([$($b)*]) };
 }
 
 /// A function that writes the groups of eight in `vals` and says how many it wrote: it stops at one

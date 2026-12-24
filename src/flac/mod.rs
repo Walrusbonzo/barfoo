@@ -40,4 +40,6 @@ pub use md5::{update_all, Md5, ABREAST};
 pub(crate) use md5::groups as md5_groups;
 #[cfg(target_arch = "aarch64")]
 pub(crate) use cores::in_order;
+#[cfg(target_arch = "aarch64")]
+pub(crate) use cores::{straight, woven, woven_two};
 pub(crate) use md5::Deferred;

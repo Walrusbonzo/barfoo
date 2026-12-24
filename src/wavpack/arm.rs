@@ -6,9 +6,10 @@
 //! doesn't fit sets the processor's saturation flag; then the work is done again by the loops.
 use super::{
     predict::Pass,
-    words::{Entropy, Medians, Words, MOVES},
+    words::{Entropy, Medians, Put, Words, MOST, MOVES},
     wave::{self, Vector},
 };
+use crate::flac::{straight, woven_two};
 use std::arch::{aarch64::*, asm};
 
 #[derive(Clone, Copy)]
@@ -385,68 +386,297 @@ pub(super) fn read_words<const N: usize>(w: &mut Words, mut frames: &mut [[i32; 
     Ok(())
 }
 
-/// `Entropy::write` for two channels, whose classes and medians are worked out as vectors.
+/// `Entropy::write` for two channels, whose classes and medians are worked out together.
 pub(super) fn write_two(e: &mut Entropy, frames: &[[i32; 2]]) -> Vec<u8> {
     e.write::<2, Both>(frames)
 }
-/// Each channel's medians, and nothing.
+/// Each of the three medians, both channels'.
 #[derive(Clone, Copy)]
-struct Both([uint32x4_t; 2]);
+struct Both([uint32x2_t; 3]);
 impl Medians for Both {
     #[inline(always)]
-    fn new(m: [[u32; 3]; 2]) -> Self {
-        // SAFETY: every processor has these vectors, and each load is of four numbers.
-        Self(m.map(|m| unsafe { vld1q_u32([m[0], m[1], m[2], 0].as_ptr()) }))
+    fn new([l, r]: [[u32; 3]; 2]) -> Self {
+        // SAFETY: every processor has these vectors.
+        Self(unsafe { [vcreate_u32(two(l[0], r[0])), vcreate_u32(two(l[1], r[1])), vcreate_u32(two(l[2], r[2]))] })
     }
     #[inline(always)]
     fn get(self) -> [[u32; 3]; 2] {
-        self.0.map(|v| {
-            let mut m = [0u32; 4];
-            // SAFETY: as above.
-            unsafe { vst1q_u32(m.as_mut_ptr(), v) };
-            [m[0], m[1], m[2]]
-        })
+        let [a, b, c] = self.0;
+        // SAFETY: as above.
+        let (a, b, c) = unsafe { (vget_lane_u64::<0>(vreinterpret_u64_u32(a)), vget_lane_u64::<0>(vreinterpret_u64_u32(b)), vget_lane_u64::<0>(vreinterpret_u64_u32(c))) };
+        [[a as u32, b as u32, c as u32], [(a >> 32) as u32, (b >> 32) as u32, (c >> 32) as u32]]
     }
     #[inline(always)]
-    fn step(&mut self, frame: [i32; 2]) -> Option<[(u32, u32, u32); 2]> {
-        // SAFETY: as above.
-        unsafe {
-            // A run of zeros needs this median under 2, and the other's.
-            if vgetq_lane_u32::<0>(self.0[1]) < 2 {
-                return None;
-            }
-            Some([one(&mut self.0[0], frame[0]), one(&mut self.0[1], frame[1])])
-        }
+    fn write(&mut self, frames: &[[i32; 2]], p: &mut Put, bytes: &mut [u8]) -> usize {
+        write_frames(self, frames, p, bytes)
     }
 }
-/// A sample of one channel, for `Both::step`.
-///
-/// # Safety
-/// None needed: it is only that the vectors' functions are declared so.
-#[inline(always)]
-unsafe fn one(medians: &mut uint32x4_t, x: i32) -> (u32, u32, u32) {
-    let m = *medians;
-    let x = (x ^ (x >> 31)) as u32;
-    let (zero, two) = (vdupq_n_u32(0), vld1q_u32([2, 2, 2, 0].as_ptr()));
-    let max = vshrq_n_u32::<4>(m);
-    // The lowest value of classes 0 to 3.
-    let width = vextq_u32::<3>(zero, vaddq_u32(max, vdupq_n_u32(1)));
-    let low = vaddq_u32(vaddq_u32(width, vextq_u32::<3>(zero, width)), vextq_u32::<2>(zero, width));
-    // The medians of classes gone past go up, that of the sample's own class down.
-    let reached = vcgeq_s32(vdupq_n_s32(x as i32), vreinterpretq_s32_u32(low));
-    let past = vextq_u32::<1>(reached, reached);
-    let add = vaddq_u32(vld1q_u32([126, 62, 30, 0].as_ptr()), vandq_u32(past, two));
-    let part = vshlq_u32(vaddq_u32(m, add), vld1q_s32([-7, -6, -5, 0].as_ptr()));
-    let times = vandq_u32(vbslq_u32(past, vdupq_n_u32(5), vdupq_n_u32(2u32.wrapping_neg())), reached);
-    *medians = vmlaq_u32(m, part, times);
-    let (mut lows, mut maxes) = ([0u32; 4], [0u32; 4]);
-    vst1q_u32(lows.as_mut_ptr(), low);
-    vst1q_u32(maxes.as_mut_ptr(), max);
-    let class = (vaddvq_u32(reached).wrapping_neg() - 1) as usize;
-    if class >= 3 {
-        // As many more as fit.
-        let more = (x - lows[2]) / (maxes[2] + 1);
-        return (2 + more, lows[2] + more * (maxes[2] + 1), maxes[2]);
+fn two(l: u32, r: u32) -> u64 {
+    l as u64 | (r as u64) << 32
+}
+
+static CODES: [[u8; 8]; 80] = super::words::CODES;
+
+/// `Medians::write` for two channels. A frame's classes, medians, values and lengths are worked out
+/// in vectors of two, which small cores do two of at a time. Meanwhile the frame before it is
+/// written, the word held back and the first of its two in one go, with one of its instructions
+/// after every two of the others.
+fn write_frames(medians: &mut Both, frames: &[[i32; 2]], p: &mut Put, bytes: &mut [u8]) -> usize {
+    macro_rules! prepare {
+        ($with:ident $($more:tt)*) => {
+            $with!([
+                "ldr {x:d}, [{frame}], #8"
+                "mov {s0:v}.8b, {m0:v}.8b"
+                "ushr {a:v}.2s, {m0:v}.2s, #4"
+                "ushr {b:v}.2s, {m1:v}.2s, #4"
+                "mov {s1:v}.8b, {m1:v}.8b"
+                "cmlt {sign:v}.2s, {x:v}.2s, #0"
+                "ushr {c:v}.2s, {m2:v}.2s, #4"
+                "mov {s2:v}.8b, {m2:v}.8b"
+                "mvn {a:v}.8b, {a:v}.8b"
+                "mvn {b:v}.8b, {b:v}.8b"
+                "eor {x:v}.8b, {x:v}.8b, {sign:v}.8b"
+                "mvn {c:v}.8b, {c:v}.8b"
+                // {x}, {o1} to {o3}: the samples less each class's lowest value
+                "add {o1:v}.2s, {x:v}.2s, {a:v}.2s"
+                "cmhi {z:v}.2s, {few:v}.2s, {m0:v}.2s"
+                "add {t0:v}.2s, {m0:v}.2s, {k0:v}.2s"
+                "add {o2:v}.2s, {o1:v}.2s, {b:v}.2s"
+                "cmge {r1:v}.2s, {o1:v}.2s, #0"
+                "add {t1:v}.2s, {m1:v}.2s, {k1:v}.2s"
+                "add {o3:v}.2s, {o2:v}.2s, {c:v}.2s"
+                "cmge {r2:v}.2s, {o2:v}.2s, #0"
+                "add {t2:v}.2s, {m2:v}.2s, {k2:v}.2s"
+                "umin {x:v}.2s, {x:v}.2s, {o1:v}.2s"
+                "cmge {r3:v}.2s, {o3:v}.2s, #0"
+                "umin {o2:v}.2s, {o2:v}.2s, {o3:v}.2s"
+                "bit {a:v}.8b, {b:v}.8b, {r1:v}.8b"
+                "add {n:v}.2s, {r1:v}.2s, {r2:v}.2s"
+                "sub {t0:v}.2s, {t0:v}.2s, {r1:v}.2s"
+                "umin {x:v}.2s, {x:v}.2s, {o2:v}.2s"
+                "bit {a:v}.8b, {c:v}.8b, {r2:v}.8b"
+                "sub {t1:v}.2s, {t1:v}.2s, {r2:v}.2s"
+                "sub {t2:v}.2s, {t2:v}.2s, {r3:v}.2s"
+                "sub {t0:v}.2s, {t0:v}.2s, {r1:v}.2s"
+                "add {n:v}.2s, {n:v}.2s, {r3:v}.2s"
+                "mvn {b:v}.8b, {a:v}.8b"
+                "sub {t1:v}.2s, {t1:v}.2s, {r2:v}.2s"
+                "sub {t2:v}.2s, {t2:v}.2s, {r3:v}.2s"
+                // {x}: each sample's part of its class, {b}: the class's highest, {a}: its opposite
+                "uminp {z:v}.2s, {z:v}.2s, {z:v}.2s"
+                "cmhi {c:v}.2s, {x:v}.2s, {b:v}.2s"
+                "orr {b:v}.8b, {b:v}.8b, {one:v}.8b"
+                "and {o1:v}.8b, {r1:v}.8b, {seven:v}.8b"
+                "and {o2:v}.8b, {r2:v}.8b, {seven:v}.8b"
+                "clz {b:v}.2s, {b:v}.2s"
+                "and {o3:v}.8b, {r3:v}.8b, {seven:v}.8b"
+                "orr {z:v}.8b, {z:v}.8b, {c:v}.8b"
+                "sub {o1:v}.2s, {o1:v}.2s, {two:v}.2s"
+                "sub {o2:v}.2s, {o2:v}.2s, {two:v}.2s"
+                "sub {b:v}.2s, {top:v}.2s, {b:v}.2s"
+                "sub {o3:v}.2s, {o3:v}.2s, {two:v}.2s"
+                "ushr {t0:v}.2s, {t0:v}.2s, #7"
+                "and {o2:v}.8b, {o2:v}.8b, {r1:v}.8b"
+                "ushl {c:v}.2s, {one:v}.2s, {b:v}.2s"
+                "and {o3:v}.8b, {o3:v}.8b, {r2:v}.8b"
+                "ushr {t1:v}.2s, {t1:v}.2s, #6"
+                "mla {m0:v}.2s, {t0:v}.2s, {o1:v}.2s"
+                "add {t0:v}.2s, {c:v}.2s, {c:v}.2s"
+                "ushr {t2:v}.2s, {t2:v}.2s, #5"
+                "mla {m1:v}.2s, {t1:v}.2s, {o2:v}.2s"
+                // {a}: how many values are a bit shorter, {c}: the highest bit of the longest of those
+                "add {a:v}.2s, {a:v}.2s, {t0:v}.2s"
+                "mla {m2:v}.2s, {t2:v}.2s, {o3:v}.2s"
+                "add {t1:v}.2s, {a:v}.2s, {x:v}.2s"
+                "cmhs {t0:v}.2s, {x:v}.2s, {a:v}.2s"
+                "ushr {sign:v}.2s, {sign:v}.2s, #31"
+                // the others' lowest bit goes last, and the sign above it all
+                "cmtst {t2:v}.2s, {t1:v}.2s, {one:v}.2s"
+                "ushr {t1:v}.2s, {t1:v}.2s, #1"
+                "sub {b:v}.2s, {b:v}.2s, {t0:v}.2s"
+                "and {t2:v}.8b, {t2:v}.8b, {c:v}.8b"
+                "ushl {sign:v}.2s, {sign:v}.2s, {b:v}.2s"
+                "orr {t1:v}.8b, {t1:v}.8b, {t2:v}.8b"
+                "add {b:v}.2s, {b:v}.2s, {one:v}.2s"
+                "bit {x:v}.8b, {t1:v}.8b, {t0:v}.8b"
+                "orr {x:v}.8b, {x:v}.8b, {sign:v}.8b"
+            ] $($more)*)
+        };
     }
-    (class as u32, lows[class], maxes[class])
+    /// Leaves where a run of zeros could begin (which needs both first medians under 2, but the
+    /// first sample can take 2 off its own before the second's turn) or a class is above 3.
+    macro_rules! check {
+        () => {
+            straight!([
+                "fmov {t}, {z:d}"
+                "cbnz {t}, 5f"
+                "fmov {classes}, {n:d}"
+                "fmov {new_body}, {x:d}"
+                "fmov {new_len}, {b:d}"
+            ])
+        };
+    }
+    macro_rules! append {
+        ($with:ident $($before:tt)*) => {
+            $with!($($before)* [
+                // {classes}: both, below zero. {at_codes}: the codes for the state and these
+                "asr {t}, {classes}, #32"
+                "add {t:w}, {t:w}, {classes:w}, lsl #2"
+                "sub {at_codes}, {state}, {t:w}, sxtw #3"
+                "ldrb {la:w}, [{at_codes}, #2]"
+                "mov {second:w}, {new_body:w}"
+                "ldrb {lb:w}, [{at_codes}, #3]"
+                "lsl {first}, {body}, {la}"
+                "ldrb {pa:w}, [{at_codes}]"
+                "add {la:w}, {la:w}, {len:w}"
+                "ldrb {pb:w}, [{at_codes}, #1]"
+                "lsl {second}, {second}, {lb}"
+                "ldrb {state:w}, [{at_codes}, #4]"
+                "orr {first}, {first}, {pa}"
+                "add {lb:w}, {lb:w}, {new_len:w}"
+                "orr {second}, {second}, {pb}"
+                "add {state}, {codes}, {state}, lsl #3"
+                "add {t:w}, {la:w}, {lb:w}"
+                "lsr {body}, {new_body}, #32"
+                "lsr {len}, {new_len}, #32"
+                "cmp {t:w}, #{most}"
+                "b.hi 7f\n 8:"
+                "lsl {second}, {second}, {la}"
+                "orr {first}, {first}, {second}"
+                "lsl {first}, {first}, {used}"
+                "add {used:w}, {used:w}, {t:w}"
+                "orr {bits}, {bits}, {first}"
+                "and {t:w}, {used:w}, #56"
+                "str {bits}, [{at}]"
+                "add {at}, {at}, {used}, lsr #3"
+                "lsr {bits}, {bits}, {t}"
+                "and {used:w}, {used:w}, #7"
+            ])
+        };
+    }
+    /// Two words too long for one go, one after the other.
+    macro_rules! long {
+        () => {
+            straight!([
+                "7:"
+                "lsl {first}, {first}, {used}"
+                "add {used:w}, {used:w}, {la:w}"
+                "orr {bits}, {bits}, {first}"
+                "and {t:w}, {used:w}, #56"
+                "str {bits}, [{at}]"
+                "add {at}, {at}, {used}, lsr #3"
+                "lsr {bits}, {bits}, {t}"
+                "and {used:w}, {used:w}, #7"
+                "mov {first}, {second}"
+                "mov {second}, xzr"
+                "mov {t:w}, {lb:w}"
+                "b 8b"
+            ])
+        };
+    }
+    macro_rules! weave_append {
+        ($prepare:tt) => { append!(woven_two $prepare) };
+    }
+    if frames.is_empty() || p.ones > 6 {
+        return 0;
+    }
+    assert!(bytes.len() - p.at >= 14 * frames.len() + 8 && p.used < 8);
+    let mut left = frames.len();
+    let state = if p.unary == 0 { 0 } else { 1 + p.ones as usize / 2 };
+    let codes = CODES.as_ptr().cast::<u8>();
+    let mut state_codes = CODES[16 * state..].as_ptr().cast::<u8>();
+    let mut at = bytes[p.at..].as_mut_ptr();
+    let (mut used, mut body, mut len) = (p.used as u64, p.body as u64, p.len as u64);
+    // SAFETY: reads the frames there are and a row of `CODES`, as no class above 3 gets to it. A word
+    // is at most 40 bits, and a frame's writing moves `at` on by at most 14 bytes and stores 8.
+    unsafe {
+        asm!(
+            prepare!(straight),
+            check!(),
+            ".p2align 4",
+            "2:",
+            "subs {left}, {left}, #1",
+            "b.eq 4f",
+            prepare!(weave_append),
+            check!(),
+            "b 2b",
+            long!(),
+            "4:",
+            append!(straight),
+            "b 6f",
+            long!(),
+            "5:",
+            "mov {m0:v}.8b, {s0:v}.8b",
+            "mov {m1:v}.8b, {s1:v}.8b",
+            "mov {m2:v}.8b, {s2:v}.8b",
+            "6:",
+            m0 = inout(vreg) medians.0[0],
+            m1 = inout(vreg) medians.0[1],
+            m2 = inout(vreg) medians.0[2],
+            few = in(vreg) vcreate_u32(two(4, 2)),
+            one = in(vreg) vdup_n_u32(1),
+            two = in(vreg) vdup_n_u32(2),
+            seven = in(vreg) vdup_n_u32(7),
+            top = in(vreg) vdup_n_u32(31),
+            k0 = in(vreg) vdup_n_u32(126),
+            k1 = in(vreg) vdup_n_u32(62),
+            k2 = in(vreg) vdup_n_u32(30),
+            s0 = out(vreg) _,
+            s1 = out(vreg) _,
+            s2 = out(vreg) _,
+            a = out(vreg) _,
+            b = out(vreg) _,
+            c = out(vreg) _,
+            x = out(vreg) _,
+            sign = out(vreg) _,
+            o1 = out(vreg) _,
+            o2 = out(vreg) _,
+            o3 = out(vreg) _,
+            z = out(vreg) _,
+            r1 = out(vreg) _,
+            r2 = out(vreg) _,
+            r3 = out(vreg) _,
+            t0 = out(vreg) _,
+            t1 = out(vreg) _,
+            t2 = out(vreg) _,
+            n = out(vreg) _,
+            most = const MOST,
+            left = inout(reg) left,
+            frame = inout(reg) frames.as_ptr() => _,
+            codes = in(reg) codes,
+            state = inout(reg) state_codes,
+            at = inout(reg) at,
+            bits = inout(reg) p.bits,
+            used = inout(reg) used,
+            body = inout(reg) body,
+            len = inout(reg) len,
+            t = out(reg) _,
+            classes = out(reg) _,
+            new_body = out(reg) _,
+            new_len = out(reg) _,
+            at_codes = out(reg) _,
+            first = out(reg) _,
+            second = out(reg) _,
+            la = out(reg) _,
+            lb = out(reg) _,
+            pa = out(reg) _,
+            pb = out(reg) _,
+            options(nostack),
+        );
+    }
+    let state = (state_codes as usize - codes as usize) / 128;
+    p.at = at as usize - bytes.as_ptr() as usize;
+    p.used = used as u32;
+    p.unary = (state != 0) as u32;
+    p.ones = state.saturating_sub(1) as u32 * 2;
+    (p.body, p.len) = (body as u32, len as u32);
+    frames.len() - left
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn words_as_the_loop_writes_them() {
+        super::super::words::tests::same_words(super::write_two);
+    }
 }

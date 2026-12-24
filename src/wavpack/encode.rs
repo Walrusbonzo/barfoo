@@ -86,6 +86,8 @@ struct Stream {
     joint: bool,
     shift: u32,
     mono: bool,
+    /// The last block's memory.
+    block: Vec<u8>,
 }
 
 // Strip redundant low bits, then store any remaining precision above
@@ -202,7 +204,9 @@ impl Stream {
         if self.joint {
             flags |= JOINT;
         }
-        let mut b = header(index, data.len(), flags, crc);
+        let mut b = std::mem::take(&mut self.block);
+        b.clear();
+        b.extend(header(index, data.len(), flags, crc));
         if index == 0 && flags & FIRST != 0 {
             field(&mut b, 40, b"wav");
             field(
@@ -269,7 +273,9 @@ impl Stream {
             }
             field(&mut b, 42, &[]);
         }
-        field(&mut b, 10, &self.entropy.encode(data, n));
+        let words = self.entropy.encode(data, n);
+        field(&mut b, 10, &words);
+        self.entropy.done_with(words);
         if !ext.is_empty() {
             field(&mut b, 12, &ext);
         }
@@ -410,6 +416,7 @@ impl Encoder {
             }
             seal(&mut b, 0);
             self.out.write_all(&b)?;
+            stream.block = b;
             offset += stream.channels;
         }
         self.index += frames as u64;

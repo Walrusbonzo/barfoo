@@ -147,6 +147,18 @@ a narrower set than FFmpeg can decode.
   kept from block to block (new memory costs page faults). With these, encoding takes 6 to 8% less time than
   the figures above and decoding 3%. On an A76 and an A55 encoding
   takes 1 to 4% fewer cycles, and decoding under 1% and 1.5% fewer.
+- The entropy writer for two channels is assembly (`Medians::write`): AVX2 and AVX-512 from one macro (`frame_writer!`), and
+  NEON (`write_frames` in arm.rs). A frame's classes, medians, values and lengths are worked out as vectors; the
+  word held back and the frame's first are appended in one go, their unary codes from a table (`words::CODES`). A class above
+  3 or a possible run of zeros goes to the plain loop, frame by frame. A run can begin with a frame's second sample.
+  `same_words` compares them all with that loop. One channel still takes the plain loop.
+- Time for all of an encode against the version before (2026-12-24, made-up music): Zen 4 23 to 34% less, 20 to 31% with AVX2
+  alone; the writer itself takes less than half. AVX-512 pays there (11% of the writer). On the tablet, with Android's allocator, A76 15 to
+  21% less and A55 19 to 25%. Part of that is keeping the blocks' memory (`Stream::block`, `Entropy::done_with`), which gains little
+  with glibc. The figures above are from before this.
+- On ARM each median's vector holds both channels, so that all fits in 64-bit registers, which the A55 does two of at a time. The frame
+  before is appended meanwhile, one instruction after every two (`woven_two!`). A jump out of such a list must come back
+  right after itself, or it skips the other list's instructions.
 - Extra mode's search: which preset is tried next depends on whether the last one won (about three
   in ten do), so `Step::ahead` picks the likeliest and `Pass::train_abreast` trains up to eight at once.
   Those not needed are dropped: the choice stays WavPack's. A delta of 0 trains on the whole block
