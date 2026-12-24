@@ -88,6 +88,9 @@ pub struct Settings {
     pub smb_logins: Vec<(String, String, String)>,
     /// NFS exports read by barfoo itself (Android): `//server/export`.
     pub nfs_exports: Vec<String>,
+    /// What Dolby Atmos in TrueHD is rendered for, as in `atmos::LAYOUTS`. Empty: it isn't, and the
+    /// stream's ordinary channels are played.
+    pub atmos: String,
 }
 
 impl Settings {
@@ -99,6 +102,7 @@ impl Settings {
                 "library" if !v.is_empty() => s.library.push(v),
                 "device" => s.device = v,
                 "dlna_renderer" => s.dlna_renderer = v,
+                "atmos" if crate::atmos::known(&v) => s.atmos = v,
                 "nfs_export" if !v.is_empty() => s.nfs_exports.push(v),
                 // These end in a field that may be empty or end in a space (a password, a
                 // name): split as written, before anything is trimmed from the end.
@@ -134,6 +138,9 @@ impl Settings {
         }
         if !self.dlna_renderer.is_empty() {
             t += &format!("dlna_renderer = {}\n", self.dlna_renderer);
+        }
+        if !self.atmos.is_empty() {
+            t += &format!("atmos = {}\n", self.atmos);
         }
         // Ids and names come from the network: nothing in them may start a line of its own.
         let pair = |id: &str, name: &str| format!("{id} | {name}").replace(|c: char| c.is_control(), " ");
@@ -183,6 +190,26 @@ pub fn save(s: &Settings) -> std::io::Result<()> {
     std::fs::rename(&tmp, &p)?;
     *SETTINGS.write().unwrap() = Some(s.clone());
     Ok(())
+}
+
+thread_local! {
+    static ATMOS: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// What Atmos is to be rendered for; empty when it isn't.
+pub fn atmos() -> String {
+    if let Some(a) = ATMOS.with_borrow(Clone::clone) {
+        return a;
+    }
+    overridden("BARFOO_ATMOS").filter(|a| a.is_empty() || crate::atmos::known(a)).unwrap_or_else(|| settings().atmos)
+}
+
+/// Do something with this instead of the setting, on this thread.
+pub fn with_atmos<T>(layout: &str, f: impl FnOnce() -> T) -> T {
+    let before = ATMOS.replace(Some(layout.to_string()));
+    let result = f();
+    ATMOS.set(before);
+    result
 }
 
 /// The environment variable overriding a setting, when it is set.
@@ -321,7 +348,7 @@ mod tests {
 
     #[test]
     fn settings_round_trip() {
-        let s = Settings { library: vec!["~/Music".into(), "/mnt/a b #2".into()], device: "hw:0,3".into(), dlna_renderer: "My Amp".into(), dlna_devices: vec![crate::dlna::Device { id: "uuid:1-2".into(), name: "My Amp = big | loud (X1)".into() }], dlna_names: vec![("uuid:1-2".into(), "Den | é = 1".into())], smb_logins: vec![("//nas/music".into(), "me".into(), "p | w = 2".into())], nfs_exports: vec!["//nas/srv/music".into()] };
+        let s = Settings { library: vec!["~/Music".into(), "/mnt/a b #2".into()], device: "hw:0,3".into(), dlna_renderer: "My Amp".into(), dlna_devices: vec![crate::dlna::Device { id: "uuid:1-2".into(), name: "My Amp = big | loud (X1)".into() }], dlna_names: vec![("uuid:1-2".into(), "Den | é = 1".into())], smb_logins: vec![("//nas/music".into(), "me".into(), "p | w = 2".into())], nfs_exports: vec!["//nas/srv/music".into()], atmos: "7.1.4".into() };
         assert_eq!(Settings::from_text(&s.to_text()), s);
         let odd = Settings { dlna_devices: vec![crate::dlna::Device { id: "a".into(), name: "b\ndevice = c".into() }], ..Default::default() };
         assert_eq!(Settings::from_text(&odd.to_text()).device, "");
@@ -335,6 +362,7 @@ mod tests {
         };
         assert_eq!(Settings::from_text(&ends.to_text()), ends);
         assert_eq!(Settings::from_text("library = /mnt/a  \n").library, ["/mnt/a"]);
+        assert_eq!(Settings::from_text("atmos = 9.9\n").atmos, "");
     }
     #[test]
     fn expands_home() {

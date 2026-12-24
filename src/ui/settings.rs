@@ -309,6 +309,17 @@ pub fn open(ui: &Rc<Ui>, log: bool) {
     root.append(&device);
     root.append(&custom);
 
+    // Dolby Atmos.
+    root.append(&heading("Dolby Atmos"));
+    root.append(&note("What Atmos in TrueHD is rendered for, by barfoo's own renderer: on every output, and when converting. Off plays the ordinary 5.1 or 7.1 channels of the same stream, bit for bit. HDMI passthrough leaves Atmos to the receiver either way. A change is used from the next track."));
+    if let Some(n) = override_note("BARFOO_ATMOS") {
+        root.append(&n);
+    }
+    let names: Vec<&str> = std::iter::once("Off").chain(crate::atmos::LAYOUTS.iter().map(|l| l.1)).collect();
+    let atmos = gtk::DropDown::from_strings(&names);
+    atmos.set_selected(crate::atmos::LAYOUTS.iter().position(|l| l.0 == current.atmos).map_or(0, |i| i as u32 + 1));
+    root.append(&atmos);
+
     // DLNA devices.
     root.append(&heading("DLNA devices"));
     root.append(&note("Network amplifiers, streamers and TVs. Search to find them: each one is then offered in the list of outputs. This takes effect at once."));
@@ -393,7 +404,8 @@ pub fn open(ui: &Rc<Ui>, log: bool) {
                 i if i == other_index => custom.text().trim().to_string(),
                 i => ports[i as usize - 1].device.clone(),
             };
-            let s = Settings { library: folders.folders.borrow().clone(), device: dev, ..config::settings() };
+            let layout = (atmos.selected() as usize).checked_sub(1).map_or(String::new(), |i| crate::atmos::LAYOUTS[i].0.to_string());
+            let s = Settings { library: folders.folders.borrow().clone(), device: dev, atmos: layout, ..config::settings() };
             match config::save(&s) {
                 Ok(()) => {
                     iso.save(&ui);

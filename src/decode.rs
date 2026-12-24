@@ -1377,7 +1377,8 @@ pub fn probe_disc(path: &str) -> Result<Vec<Track>> {
 /// decoded frame at the song `subtrack` names. Quiet: a failure here only means the details
 /// stay unknown.
 fn stream_details(path: &str, subtrack: u32) -> Option<(u32, u16, u8, Option<bool>)> {
-    let mut d = Decoder::open_plain(path, subtrack, None, None).ok()?;
+    // What the disc has, not what is made of it.
+    let mut d = crate::config::with_atmos("", || Decoder::open_plain(path, subtrack, None, None)).ok()?;
     let f = &d.fmt;
     let out = (f.rate > 0).then(|| (f.rate, f.channels, f.bits, Some(f.chmap.contains(&3))));
     // What it met getting there isn't a problem with playback.
@@ -1979,6 +1980,41 @@ mod tests {
             assert_eq!(got.len(), samples.len());
             let unit = samples.len() / 4000;
             assert!(got[..1000 * unit] == samples[..1000 * unit] && got[1020 * unit..] == samples[1020 * unit..]);
+        }
+    }
+
+    /// Atmos through the whole decoder: rendered when it is asked for, as long as the ordinary channels
+    /// and sought as exactly; not for a stream without objects.
+    #[test]
+    fn atmos_is_rendered_when_wanted() {
+        use crate::mlp::tests::*;
+        ff::init().unwrap();
+        for (name, rate_code) in [("7.1.4", 0), ("headphones", 1), ("2.0", 0)] {
+            let kind = Kind::atmos(&mut Rng(rate_code as u64 + 7));
+            let units = random_stream(&mut Rng(99), Plan { rate_code, assignment: 0, units: 3000, spare: 0, loud: false, kind });
+            let p = std::env::temp_dir().join(format!("barfoo-atmos-{name}-{}.thd", std::process::id()));
+            std::fs::write(&p, units.concat()).unwrap();
+            let path = p.to_string_lossy();
+            let plain = crate::config::with_atmos("", || Decoder::open(&path, 0)).unwrap().fmt.clone();
+            crate::config::with_atmos(name, || {
+                let mut d = Decoder::open(&path, 0).unwrap();
+                let channels = if name == "7.1.4" { 12 } else { 2 };
+                assert_eq!((d.fmt.channels, d.fmt.bits, d.fmt.chmap.len(), d.fmt.rate), (channels, 24, channels as usize, plain.rate));
+                let (channels, frames) = (channels as usize, 3000 * 40 << rate_code);
+                let all = rest(&mut d);
+                assert_eq!(all.len(), frames * channels);
+                assert!(all.iter().any(|v| *v != 0) && all.iter().all(|v| v & 0xff == 0));
+                for at in [frames / 2 + 1, 3, frames - 5, 0] {
+                    d.seek(at as f64 / d.fmt.rate as f64).unwrap();
+                    let got = rest(&mut d);
+                    assert_eq!(got.len(), (frames - at) * channels, "{name} from {at}");
+                    assert!(at > 0 || got == all);
+                }
+            });
+            std::fs::write(&p, random_stream(&mut Rng(3), Plan { rate_code, assignment: 0, units: 200, spare: 0, loud: false, kind: Kind { objects: 0, substreams: 3, ..kind } }).concat()).unwrap();
+            let [a, b] = ["", name].map(|n| crate::config::with_atmos(n, || rest(&mut Decoder::open(&path, 0).unwrap())));
+            assert!(a == b && !a.is_empty());
+            let _ = std::fs::remove_file(&p);
         }
     }
 

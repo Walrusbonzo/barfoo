@@ -57,7 +57,6 @@ impl<'a> Bits<'a> {
     }
 
     /// Go on from the bit `at`, as counted by `at()`.
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     pub fn go_to(&mut self, at: usize) {
         self.at = at;
     }

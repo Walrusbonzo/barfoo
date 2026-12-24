@@ -1,6 +1,6 @@
 // Ported from the Rust crate truehd 0.9.0 (https://github.com/truehdd/truehdd): its reading of
 // access units, major syncs, substreams, blocks, filters and matrices, and its decoding of them.
-// Changed for barfoo: no 16-channel presentation (Atmos), no diagnostics, damaged data never stops it.
+// Changed for barfoo: no diagnostics, damaged data never stops it.
 //
 // Copyright 2025-2026 Rainbaby
 //
@@ -18,7 +18,7 @@
 //!
 //! TrueHD has up to four substreams and says which of them each set of channels (presentation)
 //! takes: stereo, up to 5.1, and up to 7.1, which barfoo decodes when there is one. The fourth
-//! substream has Atmos's objects and is passed over. From the second substream on another kind of
+//! substream has Atmos's objects and is passed over unless they are asked for (`objects`). From the second substream on another kind of
 //! noise can be added to a matrix's sum, instead of the two channels of it.
 //!
 //! A substream's samples come in blocks: for each channel a residual (Huffman code and low bits),
@@ -26,6 +26,8 @@
 //! matrix replaces a channel by a sum of all of them and of two channels of noise.
 
 mod bits;
+pub mod oamd;
+pub mod objects;
 #[cfg(test)]
 pub mod tests;
 #[cfg(target_arch = "aarch64")]
@@ -48,14 +50,14 @@ pub const SYNC: [u8; 4] = [0xf8, 0x72, 0x6f, 0xbb];
 pub const SYNC_TRUEHD: [u8; 4] = [0xf8, 0x72, 0x6f, 0xba];
 
 /// Most samples per channel in an access unit.
-const MAX_UNIT: usize = 160;
+pub const MAX_UNIT: usize = 160;
 /// Channels at most. A row has room for them and the two of noise that the matrices see.
 const MAX_CHANNELS: usize = 8;
 const ROW: usize = 16;
 /// The most channels a matrix takes, noise included.
 const TERMS: usize = MAX_CHANNELS + 2;
 const MAX_MATRICES: usize = 16;
-/// Substreams that may be decoded: the fourth is Atmos's.
+/// Substreams of up to eight channels: the fourth is Atmos's.
 const MAX_SUBSTREAMS: usize = 3;
 
 /// Samples that decoding may write past the unit's own, for a moment.
@@ -102,6 +104,10 @@ pub struct Format {
     substreams: usize,
     /// The substreams to decode, a bit for each. The last one's matrices make the channels.
     mask: u8,
+    /// The channels are Atmos's: a bed of these speakers, then objects.
+    pub objects: Option<objects::Bed>,
+    /// What follows the substreams can have the objects' metadata.
+    metadata: bool,
 }
 
 /// A major sync as it is read. TrueHD's leaves open which of its sets of channels the substreams
@@ -117,6 +123,9 @@ struct Sync {
     substreams: usize,
     /// The substreams that make each set of channels, a bit for each. 0 for none.
     masks: [u8; 3],
+    /// Those of the set with Atmos's objects, and its bed.
+    objects: Option<(u8, objects::Bed)>,
+    metadata: bool,
     /// Its length in bytes.
     len: usize,
 }
@@ -174,7 +183,7 @@ impl Sync {
         }
         let substreams = (d[16] >> 4) as usize;
         let bits = bits(d[4] & 15).map_or(first, |second| second.max(first));
-        Ok(Sync { truehd: false, rate, bits, assignments: [assignment as u16, 0], side: false, substreams, masks: [(1 << substreams) - 1, 0, 0], len: d.len() })
+        Ok(Sync { truehd: false, rate, bits, assignments: [assignment as u16, 0], side: false, substreams, masks: [(1 << substreams) - 1, 0, 0], objects: None, metadata: false, len: d.len() })
     }
 
     fn truehd(d: &[u8]) -> Result<Sync> {
@@ -189,20 +198,34 @@ impl Sync {
             side: d[10] & 8 != 0,
             substreams: (d[16] >> 4) as usize,
             masks: [1, d[17] >> 2 & 3, d[17] >> 4 & 7],
+            objects: objects::described(d),
+            metadata: d[10] & 0x10 != 0,
             len: d.len(),
         })
     }
 
+    /// The set with Atmos's objects, if the stream has one and it is `wanted`.
+    fn wide(&self, wanted: bool) -> Option<(u8, objects::Bed)> {
+        self.objects.filter(|_| wanted && self.substreams == 4)
+    }
+
     /// The substreams to decode: those of the largest set of channels.
-    fn mask(&self) -> u8 {
+    fn mask(&self, objects: bool) -> u8 {
+        if let Some((mask, _)) = self.wide(objects) {
+            return mask;
+        }
         self.masks.iter().rev().copied().find(|m| *m != 0 && *m < 1 << self.substreams).unwrap_or(1)
     }
 
     /// `last` is the last channel by the restart header of the last substream to decode.
-    fn format(&self, last: usize) -> Result<Format> {
-        let mask = self.mask();
+    fn format(&self, last: usize, objects: bool) -> Result<Format> {
+        let mask = self.mask(objects);
         let mut format =
-            Format { truehd: self.truehd, rate: self.rate, bits: self.bits, order: [0; MAX_CHANNELS], channels: 0, substreams: self.substreams, mask };
+            Format { truehd: self.truehd, rate: self.rate, bits: self.bits, order: [0; MAX_CHANNELS], channels: 0, substreams: self.substreams, mask, objects: None, metadata: self.metadata };
+        if let Some((_, bed)) = self.wide(objects) {
+            (format.channels, format.objects) = (last + 1, Some(bed));
+            return Ok(format);
+        }
         let mut set = |ids: &[u8]| {
             format.channels = ids.len();
             format.order.iter_mut().zip(ids).for_each(|(to, id)| *to = *id);
@@ -258,8 +281,11 @@ impl Format {
         self.channels
     }
 
-    /// The channels' FFmpeg ids, in the order they are given out in.
+    /// The channels' FFmpeg ids, in the order they are given out in. None for objects.
     pub fn chmap(&self) -> Vec<i32> {
+        if self.objects.is_some() {
+            return vec![];
+        }
         let mut ids: Vec<i32> = self.order[..self.channels].iter().map(|id| *id as i32).collect();
         ids.sort();
         ids
@@ -418,6 +444,8 @@ pub struct Decoder {
     slots: [usize; MAX_CHANNELS],
     /// The samples since the restart header before didn't match the check in the last one read.
     mismatch: bool,
+    /// Atmos's substream, when it is wanted.
+    objects: Option<Box<objects::Objects>>,
     /// The way for this processor, when there is one.
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     fast: Option<Box<fast::Fast>>,
@@ -443,11 +471,28 @@ impl Decoder {
             dither: Box::new([0; 256]),
             slots: [0; MAX_CHANNELS],
             mismatch: false,
+            objects: None,
             #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             fast: fast::Fast::new(),
             #[cfg(test)]
             unchecked: false,
         }
+    }
+
+    /// A decoder that gives Atmos's objects where a stream has them: then `decode` adds nothing to
+    /// `out`, and the samples are in `objects`. Other streams are decoded as ever.
+    pub fn with_objects() -> Self {
+        Decoder { objects: Some(Box::new(objects::Objects::new())), ..Self::new() }
+    }
+
+    /// Decode ordinary channels only, from the next major sync on.
+    pub fn without_objects(&mut self) {
+        self.objects = None;
+    }
+
+    /// The last access unit's objects and their metadata.
+    pub fn objects(&self) -> Option<&objects::Objects> {
+        self.objects.as_deref()
     }
 
     /// The format in the last major sync, once there was one.
@@ -458,6 +503,9 @@ impl Decoder {
     /// Forget what came before, for data from elsewhere in the stream.
     pub fn reset(&mut self) {
         self.substreams.iter_mut().for_each(|s| s.ready = false);
+        if let Some(o) = &mut self.objects {
+            o.reset();
+        }
         self.mismatch = false;
     }
 
@@ -489,7 +537,7 @@ impl Decoder {
         let sync = if unit.get(4..7) == Some(&SYNC[..3]) { Sync::read(&unit[4..])? } else { None };
         let at = 4 + sync.as_ref().map_or(0, |s| s.len);
         let (truehd, substreams, mask) = match (&sync, &self.format) {
-            (Some(s), _) => (s.truehd, s.substreams, s.mask()),
+            (Some(s), _) => (s.truehd, s.substreams, s.mask(self.objects.is_some())),
             (None, Some(f)) => (f.truehd, f.substreams, f.mask),
             (None, None) => return Err(Error::Waiting),
         };
@@ -531,13 +579,13 @@ impl Decoder {
                     if !(bits.flag() && bits.flag()) {
                         return Err(Error::Damaged("a restart header is missing"));
                     }
-                    last = Restart::read(&mut bits, MAX_CHANNELS, true)?.last;
+                    last = Restart::read(&mut bits, if top == 3 { ROW } else { MAX_CHANNELS }, true)?.last;
                 }
-                let format = sync.format(last)?;
+                let format = sync.format(last, self.objects.is_some())?;
                 if self.format != Some(format) {
                     self.format = Some(format);
                     self.reset();
-                    let order = &format.order[..format.channels];
+                    let order = &format.order[..if top == 3 { 0 } else { format.channels }];
                     for (slot, id) in self.slots.iter_mut().zip(order) {
                         *slot = order.iter().filter(|other| *other < id).count();
                     }
@@ -547,6 +595,13 @@ impl Decoder {
             (None, Some(f)) => f,
             (None, None) => return Err(Error::Waiting),
         };
+        if top == 3 {
+            for n in (0..3).filter(|n| mask >> n & 1 != 0) {
+                self.segment(n, segment(n)?, parts[n].1, &format, None)?;
+            }
+            let after = if format.metadata { &body[parts[substreams - 1].0..] } else { &[] };
+            return self.wide(segment(3)?, parts[3].1, &format, after);
+        }
         let channels = format.channels();
         let mut ending = End::default();
         let start = out.len();
@@ -560,20 +615,49 @@ impl Decoder {
         Ok(kept)
     }
 
+    /// A substream's data without its checksum, which has to be right.
+    fn checked<'a>(&self, data: &'a [u8]) -> Result<&'a [u8]> {
+        let (body, stored) = data.split_at_checked(data.len().wrapping_sub(2)).ok_or(Error::Damaged("a substream is cut short"))?;
+        let (parity, crc) = sums(body);
+        #[cfg(test)]
+        let stored = if self.unchecked { &[parity ^ 0xa9, crc] } else { stored };
+        if [parity ^ 0xa9, crc] != *stored {
+            return Err(Error::Damaged("a substream's checksum"));
+        }
+        Ok(body)
+    }
+
+    /// Decode Atmos's substream, once those below it are, and read what is `after` it.
+    fn wide(&mut self, data: &[u8], checked: bool, format: &Format, after: &[u8]) -> Result<usize> {
+        let data = if checked { self.checked(data)? } else { data };
+        let Some(objects) = &mut self.objects else { return Err(Error::Waiting) };
+        objects.metadata.clear();
+        let unit = format.unit();
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        if let Some(fast) = &self.fast {
+            // The substreams below left their channels there.
+            for (n, s) in self.substreams.iter().enumerate().filter(|(n, _)| format.mask >> n & 1 != 0) {
+                debug_assert!(s.ready, "substream {n}");
+                for c in s.min..s.max + 1 {
+                    for (row, v) in self.rows[..unit].iter_mut().zip(&fast.columns[c]) {
+                        row[c] = *v;
+                    }
+                }
+            }
+        }
+        let (ending, wrong) = objects.segment(data, unit, &mut self.rows, &mut self.past, &mut self.dither)?;
+        self.mismatch |= wrong;
+        if ending.again {
+            return Ok(0);
+        }
+        objects.metadata.extend(objects::payloads(after).iter().filter_map(|(at, payload)| oamd::read(payload, *at)));
+        Ok(unit - ending.spare.min(unit))
+    }
+
     /// Decode a substream's part of an access unit. The last substream has the matrices, and
     /// gives the `output`.
     fn segment(&mut self, n: usize, data: &[u8], checked: bool, format: &Format, mut output: Option<&mut [i32]>) -> Result<End> {
-        let mut data = data;
-        if checked {
-            let (body, stored) = data.split_at_checked(data.len().wrapping_sub(2)).ok_or(Error::Damaged("a substream is cut short"))?;
-            let (parity, crc) = sums(body);
-            #[cfg(test)]
-            let stored = if self.unchecked { &[parity ^ 0xa9, crc] } else { stored };
-            if [parity ^ 0xa9, crc] != *stored {
-                return Err(Error::Damaged("a substream's checksum"));
-            }
-            data = body;
-        }
+        let data = if checked { self.checked(data)? } else { data };
         let s = &mut self.substreams[n];
         let mut bits = Bits::new(data);
         let mut done = 0;
@@ -589,7 +673,7 @@ impl Decoder {
             if bits.flag() {
                 if bits.flag() {
                     let (ready, due) = (s.ready, s.time);
-                    let mut wrong = s.restart(&Restart::read(&mut bits, format.channels(), format.truehd)?);
+                    let mut wrong = s.restart(&Restart::read(&mut bits, format.channels().min(MAX_CHANNELS), format.truehd)?);
                     if format.truehd {
                         // Where another stream was joined on, the check is of samples that were cut.
                         wrong &= s.time == due.wrapping_add(done as u16);
@@ -666,16 +750,22 @@ impl Decoder {
         if done != format.unit() {
             return Err(Error::Damaged("an access unit lacks samples"));
         }
-        // At the end of a stream there is a mark, with the number of samples too many.
-        bits.align16();
-        if bits.left() >= 32 && bits.peek(18) == 0x348d3 {
-            bits.skip(18);
-            if bits.flag() {
-                end.spare = bits.get(13) as usize;
-            }
-        }
+        end.spare = spare(&mut bits);
         Ok(end)
     }
+}
+
+/// At the end of a stream there is a mark after a substream's blocks, with the number of samples too
+/// many.
+fn spare(bits: &mut Bits) -> usize {
+    bits.align16();
+    if bits.left() >= 32 && bits.peek(18) == 0x348d3 {
+        bits.skip(18);
+        if bits.flag() {
+            return bits.get(13) as usize;
+        }
+    }
+    0
 }
 
 /// What is to be known of an access unit once a substream's part of it was decoded.
@@ -699,20 +789,23 @@ struct Restart {
     seed: u32,
     protected: bool,
     check: u32,
-    places: [usize; MAX_CHANNELS],
+    places: [usize; ROW],
+    /// It is Atmos's substream.
+    wide: bool,
 }
 
 impl Restart {
     /// Read the restart header of a substream, in a stream of so many `channels`.
     fn read(bits: &mut Bits, channels: usize, truehd: bool) -> Result<Restart> {
         let start = bits.at();
-        let second = match bits.get(14) {
-            0x31ea => false,
-            0x31eb if truehd => true,
+        let (second, wide) = match bits.get(14) {
+            0x31ea => (false, false),
+            0x31eb if truehd => (true, false),
+            0x31ec if truehd && channels == ROW => (true, true),
             _ => return Err(Error::Damaged("a restart header's mark")),
         };
         let time = bits.get(16) as u16;
-        let mut new = Restart { min: bits.get(4) as usize, max: bits.get(4) as usize, last: bits.get(4) as usize, second, time, ..Default::default() };
+        let mut new = Restart { min: bits.get(4) as usize, max: bits.get(4) as usize, last: bits.get(4) as usize, second, time, wide, ..Default::default() };
         // One past the last channel is the first of none: a substream may have matrices alone.
         if new.min > new.max + 1 || new.max > new.last || new.last >= channels {
             return Err(Error::Damaged("a restart header's channels"));
@@ -724,7 +817,7 @@ impl Restart {
         new.protected = bits.flag();
         new.check = bits.get(8);
         bits.skip(16);
-        let mut taken = 0u8;
+        let mut taken = 0u16;
         for place in &mut new.places[..=new.last] {
             *place = bits.get(6) as usize;
             if *place >= if truehd { new.last + 1 } else { channels } || taken >> *place & 1 != 0 {
@@ -751,7 +844,8 @@ impl Substream {
         (self.min, self.max, self.last) = (r.min, r.max, r.last);
         (self.noise_shift, self.seed) = (r.noise_shift, r.seed);
         (self.second, self.drawn, self.time) = (r.second, false, r.time);
-        (self.protected, self.places) = (r.protected, r.places);
+        self.protected = r.protected;
+        self.places.copy_from_slice(&r.places[..MAX_CHANNELS]);
         (self.guards, self.block) = (0xff, 8);
         (self.output_shift, self.quantiser) = ([0; MAX_CHANNELS], [0; MAX_CHANNELS]);
         self.channels[r.min..=r.max].fill(Channel::default());
@@ -820,7 +914,7 @@ impl Substream {
         }
         for c in &mut self.channels[self.min..=self.max] {
             if bits.flag() {
-                c.header(bits, self.guards)?;
+                c.header(bits, self.guards, 24)?;
             }
         }
         Ok(())
@@ -1058,14 +1152,15 @@ impl Matrix {
 }
 
 impl Channel {
-    fn header(&mut self, bits: &mut Bits, guards: u8) -> Result<()> {
+    /// Read a channel's parameters; its residuals may have `most` low bits.
+    fn header(&mut self, bits: &mut Bits, guards: u8, most: u32) -> Result<()> {
         const BAD: Error = Error::Damaged("a prediction filter");
-        for (n, guard, most) in [(0, guard::FILTER_A, 8), (1, guard::FILTER_B, 4)] {
+        for (n, guard, longest) in [(0, guard::FILTER_A, 8), (1, guard::FILTER_B, 4)] {
             if guards & guard == 0 || !bits.flag() {
                 continue;
             }
             let order = bits.get(4) as usize;
-            if order > most {
+            if order > longest {
                 return Err(BAD);
             }
             let mut coeffs = [0; 8];
@@ -1106,7 +1201,7 @@ impl Channel {
         }
         self.huffman = bits.get(2) as usize;
         self.lsbs = bits.get(5);
-        if self.lsbs > 24 {
+        if self.lsbs > most {
             return Err(Error::Damaged("a residual's size"));
         }
         Ok(())

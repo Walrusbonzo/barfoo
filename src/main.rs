@@ -1,3 +1,4 @@
+mod atmos;
 mod art;
 mod bluray;
 mod columns;

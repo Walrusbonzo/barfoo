@@ -1,0 +1,431 @@
+// Ported from the Rust crate truehd 0.9.0 (https://github.com/truehdd/truehdd): the 16-channel
+// presentation's substream (restart mark 0x31EC), its description in the major sync, and the extra
+// data and Evolution frames that carry the objects' metadata.
+//
+// Copyright 2025-2026 Rainbaby
+//
+// Licensed under the Apache License, Version 2.0: see COPYING.truehd at the root of this
+// repository for the full text.
+
+//! TrueHD's fourth substream: Dolby Atmos. It has up to 16 channels, first those of a bed, which
+//! belong to speakers, and then objects, each a sound of its own. Where the objects are is told by
+//! metadata after the substreams of an access unit (see `oamd`).
+//!
+//! The substream differs from the others in its matrices, which can change evenly over an access
+//! unit, and in taking residuals of more bits. There is only this portable way of decoding it; the
+//! substreams it builds on go through `fast` as ever.
+
+use super::*;
+
+/// The channels of a bed, a bit for each of the speakers numbered in `oamd`.
+pub type Bed = u32;
+
+/// What a major sync says of the fourth substream: which substreams make the set of channels, and
+/// the bed. None when there is no such set, or one with sound fields in it, of which nothing is known.
+pub fn described(d: &[u8]) -> Option<(u8, Bed)> {
+    if d[17] >> 7 == 0 {
+        return None;
+    }
+    let mask = 8 | (7 ^ 7 >> (d[16] & 3));
+    if d[25] & 1 == 0 {
+        return Some((mask, 0));
+    }
+    let mut bits = Bits::new(&d[26..d.len() - 2]);
+    // Its length, dialogue level, mixing level and number of channels.
+    bits.skip(4 + 5 + 6 + 5);
+    const LFE: Bed = 1 << 3;
+    let mut bed = 0;
+    if bits.flag() {
+        // Objects only, and perhaps an LFE.
+        bed = if bits.flag() { LFE } else { 0 };
+    } else {
+        let content = bits.get(4);
+        if content & 1 != 0 {
+            bits.skip(2);
+            bed = if bits.flag() {
+                LFE
+            } else {
+                bits.skip(1);
+                oamd::standard_bed(bits.get(10))
+            };
+        }
+        if content & 2 != 0 {
+            return None;
+        }
+    }
+    Some((mask, if bits.overran() { 0 } else { bed }))
+}
+
+/// The objects' metadata in the extra data after an access unit's last substream: each payload with
+/// the number of samples into the unit that it counts from.
+pub fn payloads(d: &[u8]) -> Vec<(usize, Vec<u8>)> {
+    let mut found = Vec::new();
+    let Some(&[a, b]) = d.first_chunk::<2>() else { return found };
+    let nibbles = a ^ b;
+    if (nibbles ^ nibbles >> 4) & 15 != 15 {
+        // All zeros is padding.
+        return found;
+    }
+    let len = 2 * ((a as usize & 15) << 8 | b as usize);
+    let Some(d) = d.get(2..2 + len).filter(|d| d.len() >= 3) else { return found };
+    let (body, parity) = d.split_at(len - 1);
+    // The four bits before the frame's length count as if they stood in the other half of their byte.
+    let first = body[0] >> 4;
+    if body.iter().fold(0xa9 ^ first << 4 ^ first, |p, b| p ^ b) != parity[0] {
+        return found;
+    }
+    let len = (body[0] as usize & 15) << 8 | body[1] as usize;
+    let Some(frame) = body.get(2..2 + len) else { return found };
+    let mut bits = Bits::new(frame);
+    if bits.get(2) == 3 {
+        variable(&mut bits, 2, 16);
+    }
+    if bits.get(3) == 7 {
+        variable(&mut bits, 3, 10);
+    }
+    while !bits.overran() {
+        let id = bits.get(5);
+        if id == 0 {
+            break;
+        }
+        let offset = if bits.flag() { Some(variable(&mut bits, 11, 2)) } else { None };
+        if bits.flag() {
+            variable(&mut bits, 11, 2);
+        }
+        if bits.flag() {
+            variable(&mut bits, 2, 16);
+        }
+        if bits.flag() {
+            bits.skip(8);
+        }
+        if !bits.flag() {
+            // What to do with the payload when the stream is made into another kind.
+            let aligned = offset.is_none() && bits.flag();
+            bits.skip(if aligned { 2 } else { 0 } + if aligned || offset.is_some() { 7 } else { 0 });
+        }
+        let size = variable(&mut bits, 8, 4) as usize;
+        if size * 8 > bits.left() {
+            break;
+        }
+        let payload = (0..size).map(|_| bits.get(8) as u8).collect();
+        if id == 11 {
+            found.push((offset.unwrap_or(0) as usize, payload));
+        }
+    }
+    found
+}
+
+/// A number of `n` bits that goes on for as long as a flag after them says, `most` times at most.
+pub fn variable(bits: &mut Bits, n: u32, most: u32) -> u32 {
+    let mut v = 0u32;
+    for _ in 0..most {
+        v = v.wrapping_add(bits.get(n));
+        if !bits.flag() {
+            break;
+        }
+        v = v.wrapping_add(1).wrapping_shl(n);
+    }
+    v
+}
+
+/// A matrix as `Matrix`, but in 1/262144, for any number of channels, and with what is added to
+/// its numbers over an access unit.
+#[derive(Clone, Copy, Default)]
+struct Wide {
+    dest: usize,
+    fraction: u32,
+    /// How far its numbers are shifted to the left beyond their fraction, plus one.
+    shift: u32,
+    /// How many bits of the stream it takes.
+    bypass: u32,
+    dither: u32,
+    /// The channels it has numbers for.
+    mask: u32,
+    coeffs: [i32; ROW],
+    delta_bits: u32,
+    delta_precision: u32,
+    deltas: [i32; ROW],
+}
+
+/// The fourth substream's state between blocks.
+pub struct Objects {
+    /// What it has in common with the other substreams: the channels' numbers, guards, the size of a
+    /// block, noise and time. Its arrays for eight channels aren't used.
+    base: Substream,
+    places: [usize; ROW],
+    channels: [Channel; ROW],
+    quantiser: [u32; ROW],
+    output_shift: [i32; ROW],
+    matrices: [Wide; MAX_MATRICES],
+    count: usize,
+    bypassed: Box<[[u8; MAX_MATRICES]; MAX_UNIT]>,
+    /// The access unit's samples, 24 bits each, a column for each channel.
+    pub samples: Box<[[i32; MAX_UNIT]; ROW]>,
+    /// The metadata that came with the access unit.
+    pub metadata: Vec<oamd::Metadata>,
+}
+
+impl Objects {
+    pub fn new() -> Self {
+        Objects {
+            base: Substream::default(),
+            places: [0; ROW],
+            channels: [Channel::default(); ROW],
+            quantiser: [0; ROW],
+            output_shift: [0; ROW],
+            matrices: [Wide::default(); MAX_MATRICES],
+            count: 0,
+            bypassed: Box::new([[0; MAX_MATRICES]; MAX_UNIT]),
+            samples: Box::new([[0; MAX_UNIT]; ROW]),
+            metadata: Vec::new(),
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.base.ready = false;
+    }
+
+    /// Decode the substream's part of an access unit of `unit` samples. `rows` have the channels of
+    /// the substreams below. Also says whether the encoder's check failed.
+    pub(super) fn segment(&mut self, data: &[u8], unit: usize, rows: &mut Rows, past: &mut Past, dither: &mut Dither) -> Result<(End, bool)> {
+        let mut bits = Bits::new(data);
+        let mut end = End::default();
+        let (mut done, mut mismatch) = (0, false);
+        self.base.next_unit(unit);
+        loop {
+            if bits.flag() {
+                if bits.flag() {
+                    let (ready, due) = (self.base.ready, self.base.time);
+                    let restart = Restart::read(&mut bits, ROW, true)?;
+                    let mut wrong = self.restart(&restart)?;
+                    let time = self.base.time;
+                    wrong &= time == due.wrapping_add(done as u16);
+                    end.again |= ready && done == 0 && time == due.wrapping_sub(unit as u16);
+                    self.base.time = time.wrapping_sub(done as u16);
+                    mismatch |= wrong;
+                }
+                if !self.base.ready {
+                    return Err(Error::Waiting);
+                }
+                self.header(&mut bits)?;
+            }
+            if !self.base.ready {
+                return Err(Error::Waiting);
+            }
+            let to = done + self.base.block;
+            if to > unit {
+                return Err(Error::Damaged("a block runs past its access unit"));
+            }
+            if self.base.protected {
+                bits.skip(16);
+            }
+            self.residuals(&mut bits, &mut rows[done..to])?;
+            if self.base.protected {
+                bits.skip(8);
+            }
+            if bits.overran() {
+                return Err(Error::Damaged("a substream ends too early"));
+            }
+            for c in self.base.min..=self.base.max {
+                let channel = &mut self.channels[c];
+                match channel.orders {
+                    [0, 0] => channel.unpredicted(&rows[done..to], c),
+                    _ => predict::<1>([channel], &mut rows[done..to], c, [self.quantiser[c]], past),
+                }
+            }
+            self.rematrix(&mut rows[done..to], done, unit, dither);
+            self.deliver(&rows[done..to], done);
+            done = to;
+            if bits.flag() {
+                break;
+            }
+        }
+        if done != unit {
+            return Err(Error::Damaged("an access unit lacks samples"));
+        }
+        end.spare = spare(&mut bits);
+        Ok((end, mismatch))
+    }
+
+    fn restart(&mut self, r: &Restart) -> Result<bool> {
+        if !r.wide {
+            return Err(Error::Damaged("a restart header's mark"));
+        }
+        let folded = self.base.check ^ self.base.check >> 16;
+        let wrong = self.base.ready && (folded ^ folded >> 8) & 0xff != r.check;
+        self.base = Substream {
+            ready: true,
+            min: r.min,
+            max: r.max,
+            last: r.last,
+            seed: r.seed,
+            second: true,
+            time: r.time,
+            protected: r.protected,
+            ..Default::default()
+        };
+        self.places = r.places;
+        self.channels = [Channel::default(); ROW];
+        (self.quantiser, self.output_shift) = ([0; ROW], [0; ROW]);
+        (self.matrices, self.count) = ([Wide::default(); MAX_MATRICES], 0);
+        Ok(wrong)
+    }
+
+    fn header(&mut self, bits: &mut Bits) -> Result<()> {
+        let base = &mut self.base;
+        if base.guards & guard::GUARDS != 0 && bits.flag() {
+            base.guards = bits.get(8) as u8;
+        }
+        if base.guards & guard::BLOCK_SIZE != 0 && bits.flag() {
+            base.block = bits.get(9) as usize;
+            if !(8..=MAX_UNIT).contains(&base.block) {
+                return Err(Error::Damaged("a block's size"));
+            }
+        }
+        let guards = base.guards;
+        if guards & guard::MATRICES != 0 && bits.flag() {
+            self.matrices(bits)?;
+        }
+        if guards & guard::SHIFT != 0 && bits.flag() {
+            for s in &mut self.output_shift[..=self.base.last] {
+                *s = bits.signed(4);
+            }
+        }
+        if guards & guard::QUANTISER != 0 && bits.flag() {
+            for q in &mut self.quantiser[..=self.base.max] {
+                *q = bits.get(4);
+            }
+        }
+        for c in &mut self.channels[self.base.min..=self.base.max] {
+            if bits.flag() {
+                c.header(bits, guards, 31)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn matrices(&mut self, bits: &mut Bits) -> Result<()> {
+        let last = self.base.last;
+        if bits.flag() {
+            if bits.flag() {
+                self.count = bits.get(4) as usize + 1;
+                for m in &mut self.matrices[..self.count] {
+                    // The last changes' sizes stay.
+                    *m = Wide { delta_bits: m.delta_bits, delta_precision: m.delta_precision, deltas: m.deltas, ..Default::default() };
+                    (m.dest, m.fraction, m.shift) = (bits.get(4) as usize, bits.get(4), bits.get(3));
+                    (m.bypass, m.dither) = (bits.get(2), bits.get(4));
+                    m.mask = bits.get(last as u32 + 1);
+                    if m.dest > last || m.fraction > 14 {
+                        self.count = 0;
+                        return Err(Error::Damaged("a matrix"));
+                    }
+                }
+                self.base.noisy = self.matrices[..self.count].iter().any(|m| m.dither > 0);
+            }
+            for m in &mut self.matrices[..self.count] {
+                for (c, to) in m.coeffs[..=last].iter_mut().enumerate() {
+                    *to = if m.mask >> c & 1 != 0 { bits.signed(m.fraction + 2) << (17 + m.shift - m.fraction) } else { 0 };
+                }
+            }
+        }
+        if !bits.flag() {
+            self.matrices[..self.count].iter_mut().for_each(|m| m.deltas = [0; ROW]);
+        } else if bits.flag() {
+            if bits.flag() {
+                for m in &mut self.matrices[..self.count] {
+                    (m.delta_bits, m.delta_precision) = (bits.get(4), bits.get(2));
+                }
+            }
+            for m in &mut self.matrices[..self.count] {
+                for (c, to) in m.deltas[..=last].iter_mut().enumerate() {
+                    let given = m.delta_bits > 0 && m.mask >> c & 1 != 0;
+                    *to = if given { bits.signed(m.delta_bits + 1) << (17 + m.shift - m.fraction - m.delta_precision) } else { 0 };
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Read a block's residuals into the rows, and the bits that go past the matrices.
+    fn residuals(&mut self, bits: &mut Bits, rows: &mut [[i32; ROW]]) -> Result<()> {
+        let (min, max) = (self.base.min, self.base.max);
+        // Each channel's codes, low bits, what is added, and its quantiser.
+        let mut readings = [(bits::table(0), 0, 0, 0); ROW];
+        for c in min..=max {
+            let (ch, quantiser) = (&self.channels[c], self.quantiser[c]);
+            let low = ch.lsbs.checked_sub(quantiser).ok_or(Error::Damaged("a residual's size"))?;
+            let middle = match (ch.huffman, low) {
+                (0, 0) => 0,
+                (0, _) => 1 << (low - 1),
+                (kind, _) => ((4i64 << low) >> kind) as i32,
+            };
+            readings[c] = (bits::table(ch.huffman), low, ch.offset.wrapping_sub(middle), quantiser);
+        }
+        let readings = &readings[min..max + 1];
+        let matrices = &self.matrices[..self.count];
+        for (row, bypassed) in rows.iter_mut().zip(self.bypassed.iter_mut()) {
+            for (to, m) in bypassed.iter_mut().zip(matrices) {
+                *to = bits.get(m.bypass) as u8;
+            }
+            for (to, (table, low, add, quantiser)) in row[min..max + 1].iter_mut().zip(readings) {
+                let entry = table[bits.peek(9) as usize];
+                bits.skip((entry & 63) as usize);
+                let v = ((entry as i32 >> 8) << low).wrapping_add(bits.get(*low) as i32);
+                *to = v.wrapping_add(*add) << quantiser;
+            }
+        }
+        Ok(())
+    }
+
+    fn rematrix(&mut self, rows: &mut [[i32; ROW]], done: usize, unit: usize, dither: &mut Dither) {
+        self.base.draw(unit, dither);
+        for (n, m) in self.matrices[..self.count].iter().enumerate() {
+            let mask = -1i32 << self.quantiser[m.dest];
+            let moving = m.deltas != [0; ROW];
+            let mut noise = [0i64; MAX_UNIT];
+            if m.dither > 0 {
+                for (to, v) in noise.iter_mut().zip(dithered(dither, self.count - n, done, unit)) {
+                    *to = (v as i64) << (11 + m.dither);
+                }
+            }
+            // The channels with a number, side by side.
+            let (mut from, mut coeffs, mut deltas, mut terms) = ([0; ROW], [0i64; ROW], [0i64; ROW], 0);
+            for c in (0..=self.base.last).filter(|c| m.coeffs[*c] != 0 || m.deltas[*c] != 0) {
+                (from[terms], coeffs[terms], deltas[terms]) = (c, m.coeffs[c] as i64, m.deltas[c] as i64);
+                terms += 1;
+            }
+            let step = (65536 / unit as i64) << 2;
+            for (i, (row, bypassed)) in rows.iter_mut().zip(self.bypassed.iter()).enumerate() {
+                let mut sum = noise[i];
+                for (c, k) in from[..terms].iter().zip(&coeffs) {
+                    sum += row[*c % ROW] as i64 * k;
+                }
+                if moving {
+                    let change: i64 = from[..terms].iter().zip(&deltas).map(|(c, k)| row[*c % ROW] as i64 * k).sum();
+                    sum = sum.wrapping_add((change >> 18).wrapping_mul((done + i) as i64 * step));
+                }
+                row[m.dest % ROW] = ((sum >> 18) as i32 & mask).wrapping_add(bypassed[n] as i32);
+            }
+        }
+        if done + rows.len() == unit {
+            for m in &mut self.matrices[..self.count] {
+                for (c, d) in m.coeffs.iter_mut().zip(&m.deltas) {
+                    *c = c.wrapping_add(*d);
+                }
+            }
+        }
+    }
+
+    fn deliver(&mut self, rows: &[[i32; ROW]], done: usize) {
+        for c in 0..=self.base.last {
+            let (left, right) = (self.output_shift[c].max(0), (-self.output_shift[c]).max(0));
+            let mut fold = 0;
+            for (row, to) in rows.iter().zip(&mut self.samples[self.places[c]][done..]) {
+                let v = row[c] << left >> right;
+                fold ^= v;
+                *to = v.clamp(-1 << 23, (1 << 23) - 1);
+            }
+            self.base.check ^= (fold as u32 & 0xff_ffff) << (c & 7);
+        }
+    }
+}

@@ -2,6 +2,7 @@ package org.barfoo.remote
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -18,6 +19,8 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -32,6 +35,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -105,6 +109,27 @@ fun SettingsScreen(remote: Remote, sources: () -> Unit, iso: () -> Unit, test: (
         note?.let { Text(it, Modifier.padding(top = 8.dp), style = MaterialTheme.typography.bodySmall) }
 
         Spacer(Modifier.size(24.dp))
+        HorizontalDivider()
+        val context = LocalContext.current
+        var atmos by remember { mutableStateOf(Engine.atmos(context)) }
+        var choosing by remember { mutableStateOf(false) }
+        Column(Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
+            Box {
+                TextButton(onClick = { choosing = true }) {
+                    Text("Dolby Atmos: " + (Engine.atmosLayouts.find { it.first == atmos } ?: Engine.atmosLayouts[0]).second, style = MaterialTheme.typography.titleMedium)
+                }
+                DropdownMenu(expanded = choosing, onDismissRequest = { choosing = false }) {
+                    Engine.atmosLayouts.forEach { (layout, label) ->
+                        DropdownMenuItem(text = { Text(label) }, onClick = {
+                            choosing = false
+                            atmos = layout
+                            Engine.saveAtmos(context, layout)
+                        })
+                    }
+                }
+            }
+            Text("What Atmos in TrueHD is rendered for, from the next track. On this device, headphones or stereo.", Modifier.padding(start = 12.dp), style = MaterialTheme.typography.bodySmall)
+        }
         HorizontalDivider()
         listOf(
             Triple("Music sources…", "SMB and NFS shares, and folders on this device", sources),

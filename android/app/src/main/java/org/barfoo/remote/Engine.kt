@@ -64,20 +64,36 @@ object Engine {
      * only when it doesn't answer is it restarted.
      */
     fun saveSources(context: Context, s: Sources) {
-        val f = configFile(context)
-        f.parentFile?.mkdirs()
-        val kept = (if (f.exists()) f.readLines() else listOf()).filter { l ->
-            val k = l.substringBefore('=').trim().lowercase()
-            k != "library" && k != "smb_login" && k != "nfs_export"
-        }
         // Nothing typed may start a line of its own.
         fun clean(v: String) = v.replace(Regex("[\\r\\n]"), " ")
-        val text = buildString {
-            kept.forEach { appendLine(it) }
-            s.folders.forEach { appendLine("library = ${clean(it)}") }
-            s.logins.forEach { appendLine("smb_login = ${clean(it.share)} | ${clean(it.user)} | ${clean(it.password)}") }
-            s.exports.forEach { appendLine("nfs_export = ${clean(it)}") }
-        }
+        replace(
+            context, setOf("library", "smb_login", "nfs_export"),
+            s.folders.map { "library = ${clean(it)}" } +
+                s.logins.map { "smb_login = ${clean(it.share)} | ${clean(it.user)} | ${clean(it.password)}" } +
+                s.exports.map { "nfs_export = ${clean(it)}" },
+        )
+    }
+
+    /** What Dolby Atmos is rendered for, by the names in barfoo's settings and as shown; "" is off. */
+    val atmosLayouts = listOf(
+        "" to "Off", "headphones" to "Headphones", "2.0" to "Stereo", "5.1" to "5.1", "7.1" to "7.1",
+        "5.1.2" to "5.1.2", "5.1.4" to "5.1.4", "7.1.2" to "7.1.2", "7.1.4" to "7.1.4",
+    )
+
+    fun atmos(context: Context): String =
+        (configFile(context).takeIf { it.exists() }?.readLines() ?: listOf())
+            .lastOrNull { it.substringBefore('=').trim().equals("atmos", ignoreCase = true) }
+            ?.substringAfter('=', "")?.trim() ?: ""
+
+    fun saveAtmos(context: Context, layout: String) =
+        replace(context, setOf("atmos"), if (layout.isEmpty()) listOf() else listOf("atmos = $layout"))
+
+    /** Put lines in the place of those with these keys, and have the engine read the settings again. */
+    private fun replace(context: Context, keys: Set<String>, lines: List<String>) {
+        val f = configFile(context)
+        f.parentFile?.mkdirs()
+        val kept = (if (f.exists()) f.readLines() else listOf()).filter { it.substringBefore('=').trim().lowercase() !in keys }
+        val text = (kept + lines).joinToString("") { it + "\n" }
         val tmp = File(f.path + ".tmp")
         tmp.writeText(text)
         tmp.renameTo(f)

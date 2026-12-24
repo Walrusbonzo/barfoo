@@ -90,6 +90,10 @@ barfoo is developed and tested against a Sony TA-AN1000 integrated amplifier.
 
 - **Exclusive ALSA output.** barfoo opens the device directly, with no resampling, mixing or
   software volume. It picks the HDMI output whose ELD advertises the most capability.
+- **Dolby Atmos without a receiver.** barfoo can render the Atmos objects in TrueHD itself, for
+  headphones, stereo, 5.1, 7.1 or layouts with two or four height speakers up to 7.1.4, on every
+  output and when converting. It is barfoo's own renderer, not Dolby's. Off by default: Settings >
+  Outputs.
 - **Bitstream passthrough.** Dolby TrueHD and Atmos, E-AC-3, AC-3, DTS and DTS-HD go to the
   receiver as IEC 61937 bitstreams whenever the sink supports them. Otherwise they're decoded
   to PCM.
@@ -233,7 +237,8 @@ barfoo's SACD support stands on earlier open work:
 
 The MLP and TrueHD decoder ([`src/mlp`](src/mlp/mod.rs)) is a port of the Rust crate
 [truehd](https://github.com/truehdd/truehdd) by Rainbaby, under the Apache License 2.0
-([`COPYING.truehd`](COPYING.truehd)).
+([`COPYING.truehd`](COPYING.truehd)). Its reading of Atmos metadata comes from
+the crate [oamd](https://github.com/truehdd/oamd) by the same author, under the same licence.
 
 The DTS-HD Master Audio decoder ([`src/dts`](src/dts/mod.rs)) is a port of the one in the Rust
 crates [karbon-audio](https://crates.io/crates/karbon-audio) and karbon-audio-lgpl by LaRevueGeeK,

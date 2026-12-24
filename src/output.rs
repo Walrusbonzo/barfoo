@@ -80,6 +80,11 @@ impl DeviceOut {
         if fmt.channels > 2 && fmt.spdif.is_none() && pcm.set_chmap(&Chmap::from(&want[..])).is_err() {
             if let Ok(dev) = pcm.get_chmap() {
                 let dev: Vec<ChmapPosition> = (&dev).into();
+                // Speakers above aren't to be left out, nor to be mistaken for others.
+                let above = [ChmapPosition::TFL, ChmapPosition::TFR, ChmapPosition::TRL, ChmapPosition::TRR];
+                if !dev.contains(&ChmapPosition::Unknown) && above.iter().any(|p| want.contains(p) && !dev.contains(p)) {
+                    return Err(anyhow!("{device} has no height speakers: choose another layout for Dolby Atmos in Settings > Outputs"));
+                }
                 let find = |p: ChmapPosition| want.iter().position(|w| *w == p);
                 let map: Vec<Option<usize>> = dev
                     .iter()

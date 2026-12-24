@@ -1,7 +1,9 @@
 //! MLP and TrueHD for the decoder: the access units of a DVD-Audio track, a Blu-ray playlist or a
 //! file, decoded by barfoo's own decoder (`mlp`). FFmpeg only cuts a playlist, a `.mlp` or `.thd`
-//! file or another container into the units.
+//! file or another container into the units. Dolby Atmos is rendered here for the speakers the
+//! settings name (`atmos`).
 
+use crate::atmos;
 use crate::decode::PcmFormat;
 use crate::dvda;
 use crate::mlp;
@@ -48,6 +50,11 @@ pub struct Mlp {
     damage: Vec<f64>,
     /// What went wrong after `data`, for the next `read`.
     failed: Option<anyhow::Error>,
+    /// What Atmos is to be rendered for, and how, once it has come; then `data` is at a quarter of its
+    /// level until the limiter has seen it.
+    wanted: String,
+    renderer: Option<Box<atmos::Renderer>>,
+    limiter: atmos::Limiter,
 }
 
 /// Take the first access unit off a packet, which may hold several, and leave the others in `rest`.
@@ -101,9 +108,13 @@ impl Mlp {
     }
 
     fn new(units: Units) -> Self {
+        let wanted = crate::config::atmos();
         Mlp {
             units,
-            decoder: mlp::Decoder::new(),
+            decoder: if wanted.is_empty() { mlp::Decoder::new() } else { mlp::Decoder::with_objects() },
+            wanted,
+            renderer: None,
+            limiter: Default::default(),
             format: None,
             fmt: PcmFormat { rate: 0, channels: 0, bits: 0, chmap: vec![], spdif: None },
             lead: 0,
@@ -155,16 +166,27 @@ impl Mlp {
         if let Some(e) = self.failed.take() {
             return Err(e);
         }
-        let enough = AT_ONCE * self.fmt.channels.max(1) as usize;
-        while self.data.len() < enough {
+        let mut last = false;
+        // The first unit tells how many channels there are.
+        while self.data.len() < AT_ONCE * self.fmt.channels.max(1) as usize {
             match self.read_unit() {
                 Ok(true) => {}
-                Ok(false) => break,
-                Err(e) if self.data.is_empty() => return Err(e),
-                Err(e) => {
-                    self.failed = Some(e);
+                Ok(false) => {
+                    last = true;
                     break;
                 }
+                Err(e) if self.data.is_empty() && self.renderer.is_none() => return Err(e),
+                Err(e) => {
+                    self.failed = Some(e);
+                    last = true;
+                    break;
+                }
+            }
+        }
+        if self.renderer.is_some() {
+            self.at = self.limiter.run(&mut self.data, self.at, self.fmt.channels as usize, self.fmt.rate, last);
+            if let Some(e) = self.failed.take_if(|_| self.data.is_empty()) {
+                return Err(e);
             }
         }
         Ok(!self.data.is_empty())
@@ -183,10 +205,19 @@ impl Mlp {
             if let Some(now) = self.decoder.format() {
                 match self.format {
                     None => {
-                        let bits = if now.bits == 16 { 16 } else { 24 };
-                        self.fmt = PcmFormat { rate: now.rate, channels: now.channels() as u16, bits, chmap: now.chmap(), spdif: None };
+                        self.renderer = now.objects.and_then(|_| atmos::Renderer::new(&self.wanted, now.rate)).map(Box::new);
+                        let bits = if now.bits == 16 && self.renderer.is_none() { 16 } else { 24 };
+                        let chmap = self.renderer.as_ref().map_or_else(|| now.chmap(), |r| r.chmap());
+                        let channels = if self.renderer.is_some() { chmap.len() } else { now.channels() };
+                        self.fmt = PcmFormat { rate: now.rate, channels: channels as u16, bits, chmap, spdif: None };
                         self.format = Some(now);
+                        if self.renderer.is_none() {
+                            // Objects that begin later would come in the middle of a track.
+                            self.decoder.without_objects();
+                        }
                     }
+                    // The renderer takes all there is.
+                    Some(f) if self.renderer.is_some() && f.rate == now.rate => {}
                     // Which substreams the channels are made of doesn't matter.
                     Some(f) if (f.rate, f.chmap()) != (now.rate, now.chmap()) => bail!("the stream's format changes at {at:.1} s"),
                     _ => {}
@@ -196,6 +227,13 @@ impl Mlp {
                 self.damage.push(at);
             }
             let whole = self.format.map_or(0, |f| f.unit());
+            if let (Some(r), Some(now), Ok(samples)) = (&mut self.renderer, self.decoder.format(), &got) {
+                match (now.objects, self.decoder.objects()) {
+                    (Some(bed), Some(o)) if *samples > 0 => r.render(&o.samples[..now.channels()], bed, &o.metadata, whole, *samples, &mut self.data),
+                    (None, _) => r.channels(&now.chmap(), &mut self.data, before),
+                    _ => {}
+                }
+            }
             let samples = match got {
                 Ok(n) => n,
                 Err(e @ mlp::Error::Unsupported(_)) => return Err(e.into()),
@@ -204,6 +242,9 @@ impl Mlp {
                         // Silence for its length, so that what follows keeps its time.
                         self.damage.push(at);
                         self.data.resize(before + whole * self.fmt.channels as usize, 0);
+                        if let Some(r) = &mut self.renderer {
+                            r.pass(whole);
+                        }
                     }
                     whole
                 }
@@ -278,6 +319,8 @@ impl Mlp {
 
     /// Go to a place near `secs`, as a rule before it: `at` tells where, after the next `read`.
     pub fn seek(&mut self, secs: f64) -> Result<()> {
+        // Objects are silent until it is told where they are, a few times a second.
+        let secs = if self.renderer.is_some() { (secs - 0.25).max(0.0) } else { secs };
         self.go(secs)?;
         // The sync point found may come after the place asked for.
         if self.look_ahead()?.is_some_and(|t| t > secs + 1e-6) && secs > 0.0 {
@@ -310,6 +353,10 @@ impl Mlp {
         self.settled = false;
         self.failed = None;
         self.decoder.reset();
+        self.limiter.reset();
+        if let Some(r) = &mut self.renderer {
+            r.reset();
+        }
         Ok(())
     }
 }

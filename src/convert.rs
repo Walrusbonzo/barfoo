@@ -286,6 +286,11 @@ fn plan(fmt: &PcmFormat, s: &Settings) -> Plan {
         Some(i) => LAYOUTS[i].1.to_vec(),
         None => source_layout(&fmt.chmap),
     };
+    // Atmos can be rendered for more speakers than these hold.
+    if matches!(s.codec, Codec::Flac | Codec::Aac) && (layout.len() > 8 || s.codec == Codec::Aac && layout.contains(&12)) {
+        layout = LAYOUTS[4].1.to_vec();
+        notes.push(format!("{} can't hold these height speakers: mixed to 7.1", if s.codec == Codec::Flac { "FLAC" } else { "AAC" }));
+    }
     let mut rate = s.rate.unwrap_or(fmt.rate);
     let mut bits = s.bits.unwrap_or(fmt.bits).clamp(16, 32);
     match s.codec {
@@ -373,7 +378,7 @@ pub fn fold(input: &[i32], output: &[i32], foobar: bool) -> Vec<Vec<f64>> {
             put(&mut m, id, i, 1.0);
             continue;
         }
-        let left = matches!(id, 0 | 4 | 6 | 9);
+        let left = matches!(id, 0 | 4 | 6 | 9 | 12 | 15);
         let pair = |l: i32, r: i32| if left { l } else { r };
         match id {
             3 if foobar && has(0) => {
@@ -398,6 +403,14 @@ pub fn fold(input: &[i32], output: &[i32], foobar: bool) -> Vec<Vec<f64>> {
                     put(&mut m, pair(0, 1), i, H);
                 } else {
                     put(&mut m, 2, i, 1.0);
+                }
+            }
+            // Speakers above: into the other ones above, else those below them.
+            12 | 14 | 15 | 17 if has(0) => {
+                let (near, far) = if id < 15 { (pair(12, 14), pair(15, 17)) } else { (pair(15, 17), pair(12, 14)) };
+                let below = if id < 15 { [pair(0, 1); 3] } else { [pair(4, 5), pair(9, 10), pair(0, 1)] };
+                if let Some(to) = [near, far].iter().chain(&below).find(|t| has(**t)) {
+                    put(&mut m, *to, i, H);
                 }
             }
             0 | 1 | 6 | 7 if has(0) => put(&mut m, pair(0, 1), i, 1.0),
@@ -911,6 +924,22 @@ fn convert(t: &Track, s: &Settings, taken: &std::sync::Mutex<HashSet<PathBuf>>, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Speakers above that aren't there go to others above, or to those below them.
+    #[test]
+    fn heights_are_folded_down() {
+        let all = [0, 1, 2, 3, 4, 5, 9, 10, 12, 14, 15, 17];
+        let to = |output: &[i32], id: i32| {
+            let m = matrix(&all, output);
+            let i = all.iter().position(|a| *a == id).unwrap();
+            output.iter().zip(&m).filter(|(_, row)| row[i] > 0.0).map(|(o, _)| *o).collect::<Vec<_>>()
+        };
+        let (eight, six, two) = (LAYOUTS[4].1, LAYOUTS[3].1, LAYOUTS[1].1);
+        for (id, down, stereo) in [(12, 0, 0), (14, 1, 1), (15, 4, 0), (17, 5, 1)] {
+            assert_eq!((to(eight, id), to(six, id), to(two, id)), (vec![down], vec![down], vec![stereo]));
+        }
+        assert_eq!(to(&[0, 1, 2, 3, 4, 5, 12, 14], 17), [14]);
+    }
 
     #[test]
     fn preserve_unlabelled_channels() {

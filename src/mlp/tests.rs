@@ -51,15 +51,20 @@ struct State {
     max: usize,
     guards: u8,
     block: usize,
-    matrices: Vec<bool>,
-    quantiser: [u32; MAX_CHANNELS],
-    kinds: [(usize, u32); MAX_CHANNELS],
+    /// How many bits each matrix takes from the stream.
+    matrices: Vec<u32>,
+    quantiser: [u32; ROW],
+    kinds: [(usize, u32); ROW],
     protected: bool,
     loud: bool,
     /// The restart header's mark for the second kind of noise.
     second: bool,
     /// The access unit's time, for the restart header.
     time: u16,
+    /// Atmos's substream: each matrix's fraction, channels and bits of its changes.
+    wide: bool,
+    long: bool,
+    config: Vec<(u32, u32, u32)>,
 }
 
 /// How to make a stream up.
@@ -93,9 +98,11 @@ pub struct Kind {
     pub alone: bool,
     /// Every substream has the first kind of noise.
     pub first: bool,
+    /// The fourth substream has so many channels with Atmos's objects.
+    pub objects: usize,
 }
 
-pub const MLP: Kind = Kind { truehd: false, six: 0, eight: 0, side: false, substreams: 0, apart: false, alone: false, first: false };
+pub const MLP: Kind = Kind { truehd: false, six: 0, eight: 0, side: false, substreams: 0, apart: false, alone: false, first: false, objects: 0 };
 
 /// How many channels an assignment has.
 fn count(assignment: u16) -> usize {
@@ -116,7 +123,7 @@ impl Kind {
             let six = if substreams == 1 { rng.from(1, 2) as u16 } else { six };
             // Up to two substreams the set of eight is that of six.
             let eight = if substreams < 3 { six } else { eight };
-            return Kind { truehd: true, six, eight, side, substreams, apart: false, alone: false, first: false };
+            return Kind { truehd: true, six, eight, side, substreams, apart: false, alone: false, first: false, objects: 0 };
         }
     }
 
@@ -125,6 +132,23 @@ impl Kind {
         self.first = rng.one_in(3);
         self.alone = self.substreams > 2 && rng.one_in(3);
         self
+    }
+
+    /// With objects in the fourth substream.
+    pub fn atmos(rng: &mut Rng) -> Kind {
+        loop {
+            let kind = Kind::random(rng);
+            if kind.substreams == 4 {
+                let alone = rng.one_in(2);
+                let objects = rng.from((count(kind.eight) as i64 + 1).max(7), 16) as usize;
+                return Kind { alone, objects, ..kind };
+            }
+        }
+    }
+
+    /// Which of the others the fourth substream builds on, as the major sync has it: all, or the third.
+    fn below(&self) -> u8 {
+        if self.alone { 1 } else { 3 }
     }
 
     /// Each substream's channels.
@@ -136,7 +160,7 @@ impl Kind {
             (_, 1) => vec![(0, six - 1)],
             _ => vec![(0, 1), (2, six - 1), (six, eight - 1)],
         };
-        ranges.push((0, 15));
+        ranges.push(if self.objects > 0 { (count(self.eight), self.objects - 1) } else { (0, 15) });
         ranges.truncate(self.substreams);
         ranges
     }
@@ -161,9 +185,29 @@ impl Kind {
         if self.substreams == 4 {
             d[17] |= 0x80;
             d[25] |= 1;
-            let words = rng.from(0, 15) as u8;
-            d.push(words << 4);
-            d.extend((0..2 * words + 1).map(|_| rng.next() as u8));
+            if self.objects > 0 {
+                d[10] |= 0x10;
+                d[16] |= self.below();
+                let mut w = Writer::default();
+                // Two words more than this one; levels, and the number of channels.
+                w.put(4, 2);
+                w.put(11, 0);
+                w.put(5, self.objects as u32 - 1);
+                // A bed of 5.1 and objects.
+                w.put(5, 5);
+                w.put(4, 1);
+                w.put(10, 0xf);
+                w.put(5, 0);
+                while w.len < 48 {
+                    w.put(1, 0);
+                }
+                // The first byte of these stands where the sync's checksum would be otherwise.
+                d.extend(w.data);
+            } else {
+                let words = rng.from(0, 15) as u8;
+                d.push(words << 4);
+                d.extend((0..2 * words + 1).map(|_| rng.next() as u8));
+            }
         }
         let crc = crc16(&d).to_be_bytes();
         d.extend(crc);
@@ -183,7 +227,7 @@ pub fn random_stream(rng: &mut Rng, plan: Plan) -> Vec<Vec<u8>> {
     let mut states: Vec<State> = ranges
         .iter()
         .enumerate()
-        .map(|(n, r)| State { second: plan.kind.truehd && n > 0 && !plan.kind.first, time: 0, min: r.0, max: r.1, guards: 255, block: 8, matrices: vec![], quantiser: [0; MAX_CHANNELS], kinds: [(0, 24); MAX_CHANNELS], protected: false, loud: plan.loud })
+        .map(|(n, r)| State { wide: n == 3, long: plan.rate_code & 7 > 0, config: vec![], second: plan.kind.truehd && n > 0 && !plan.kind.first, time: 0, min: r.0, max: r.1, guards: 255, block: 8, matrices: vec![], quantiser: [0; ROW], kinds: [(0, 24); ROW], protected: false, loud: plan.loud && (n == 3 || plan.kind.objects == 0) })
         .collect();
     let mut until_sync = 0;
     let mut units = Vec::new();
@@ -195,7 +239,7 @@ pub fn random_stream(rng: &mut Rng, plan: Plan) -> Vec<Vec<u8>> {
         until_sync -= 1;
         let mut segments = Vec::new();
         for (i, s) in states.iter_mut().enumerate() {
-            if i == 3 {
+            if i == 3 && plan.kind.objects == 0 {
                 // Objects, which only the decoders that know of them look at.
                 segments.push((0..2 * rng.from(1, 100)).map(|_| rng.next() as u8).collect());
                 continue;
@@ -204,7 +248,7 @@ pub fn random_stream(rng: &mut Rng, plan: Plan) -> Vec<Vec<u8>> {
             s.time = if plan.kind.truehd { (n * samples) as u16 } else { 0 };
             // Filters can change once per unit. Matrices, shifts and quantisers do so in its first
             // block only: FFmpeg applies a unit's last ones to all of it, barfoo goes by blocks.
-            let mut filters = [true; MAX_CHANNELS];
+            let mut filters = [true; ROW];
             let mut done = 0;
             let mut blocks = 0;
             while done < samples {
@@ -258,7 +302,13 @@ pub fn random_stream(rng: &mut Rng, plan: Plan) -> Vec<Vec<u8>> {
                 directory.extend((rng.next() as u16).to_be_bytes());
             }
         }
-        if plan.kind.truehd && rng.one_in(3) {
+        if plan.kind.objects > 0 {
+            if rng.one_in(3) {
+                let extra = evolution(rng, plan.kind.objects);
+                end += extra.len() / 2;
+                segments.push(extra);
+            }
+        } else if plan.kind.truehd && rng.one_in(3) {
             // Something after the substreams, which has a length of its own.
             let len = rng.from(1, 20) as u16;
             let parity = [len, len >> 4, len >> 8].iter().fold(15, |p, n| p ^ n & 15);
@@ -295,7 +345,7 @@ fn write_sync(plan: Plan, channels: usize, substreams: usize) -> Vec<u8> {
 
 fn write_restart(w: &mut Writer, rng: &mut Rng, s: &mut State) {
     let start = w.len;
-    w.put(14, 0x31ea + s.second as u32);
+    w.put(14, if s.wide { 0x31ec } else { 0x31ea + s.second as u32 });
     w.put(16, s.time as u32);
     for v in [s.min, s.max, s.max] {
         w.put(4, v as u32);
@@ -303,9 +353,10 @@ fn write_restart(w: &mut Writer, rng: &mut Rng, s: &mut State) {
     w.put(4, rng.from(0, 6) as u32);
     w.put(23, rng.from(0, 0x7f_ffff) as u32);
     w.put(4, 4);
-    w.put(5, 24);
+    w.put(5, if s.wide { 31 } else { 24 });
     w.put(10, 24 << 5 | 24);
-    s.protected = rng.one_in(3);
+    // A protected block has a greatest size, which many channels could go beyond in long units.
+    s.protected = rng.one_in(3) && !(s.wide && (s.loud || s.long));
     w.put(1, s.protected as u32);
     w.put(8, 0);
     w.put(16, 0);
@@ -319,7 +370,8 @@ fn write_restart(w: &mut Writer, rng: &mut Rng, s: &mut State) {
     s.guards = 255;
     s.block = 8;
     s.matrices.clear();
-    s.quantiser = [0; MAX_CHANNELS];
+    s.config.clear();
+    s.quantiser = [0; ROW];
 }
 
 /// A number whose size is up to `most`, in units of `1 << shift`, and the bits it takes.
@@ -328,7 +380,7 @@ fn small(rng: &mut Rng, most: i64, shift: u32) -> (i32, u32) {
     (v, 33 - if v < 0 { !v } else { v }.leading_zeros())
 }
 
-fn write_header(w: &mut Writer, rng: &mut Rng, s: &mut State, restart: bool, first: bool, size: usize, filters: &mut [bool; MAX_CHANNELS]) {
+fn write_header(w: &mut Writer, rng: &mut Rng, s: &mut State, restart: bool, first: bool, size: usize, filters: &mut [bool; ROW]) {
     if s.guards & guard::GUARDS != 0 {
         let new = !s.loud && rng.one_in(6);
         w.put(1, new as u32);
@@ -347,7 +399,9 @@ fn write_header(w: &mut Writer, rng: &mut Rng, s: &mut State, restart: bool, fir
     if s.guards & guard::MATRICES != 0 {
         let new = first && rng.one_in(2);
         w.put(1, new as u32);
-        if new {
+        if new && s.wide {
+            write_wide_matrices(w, rng, s);
+        } else if new {
             s.matrices.clear();
             let count = rng.from(0, 6);
             w.put(4, count as u32);
@@ -355,8 +409,8 @@ fn write_header(w: &mut Writer, rng: &mut Rng, s: &mut State, restart: bool, fir
                 w.put(4, rng.from(0, s.max as i64) as u32);
                 let fraction = rng.from(0, 14) as u32;
                 w.put(4, fraction);
-                s.matrices.push(rng.one_in(2));
-                w.put(1, s.matrices[s.matrices.len() - 1] as u32);
+                s.matrices.push(rng.one_in(2) as u32);
+                w.put(1, s.matrices[s.matrices.len() - 1]);
                 // The sum of their sizes stays at one or under.
                 let mut left = 1i64 << fraction;
                 for _ in 0..s.max + if s.second { 1 } else { 3 } {
@@ -444,12 +498,267 @@ fn write_header(w: &mut Writer, rng: &mut Rng, s: &mut State, restart: bool, fir
             }
         }
         let kind = rng.from(0, 3) as usize;
-        let most = if s.loud { 24 } else if kind == 0 { 14 } else { 11 };
+        let most = if s.loud { if s.wide { 28 } else { 24 } } else if kind == 0 { 14 } else { 11 };
         let lsbs = q + rng.from(0, most - q as i64) as u32;
         w.put(2, kind as u32);
         w.put(5, lsbs);
         s.kinds[c] = (kind, lsbs);
     }
+}
+
+/// Matrices as Atmos's substream has them.
+fn write_wide_matrices(w: &mut Writer, rng: &mut Rng, s: &mut State) {
+    let new = s.config.is_empty() || rng.one_in(2);
+    w.put(1, new as u32);
+    let mut shifts = vec![0; s.config.len()];
+    if new {
+        let config = s.config.is_empty() || rng.one_in(2);
+        w.put(1, config as u32);
+        if config {
+            s.matrices.clear();
+            s.config.clear();
+            let count = rng.from(1, 16) as usize;
+            w.put(4, count as u32 - 1);
+            for _ in 0..count {
+                let fraction = rng.from(0, 14) as u32;
+                let shift = if rng.one_in(4) { rng.from(0, 2) } else { 1 } as u32;
+                w.put(4, rng.from(0, s.max as i64) as u32);
+                w.put(4, fraction);
+                w.put(3, shift);
+                let bypass = rng.from(0, 3) as u32;
+                w.put(2, bypass);
+                w.put(4, if rng.one_in(2) { rng.from(1, 15) as u32 } else { 0 });
+                let mask = (rng.next() & rng.next()) as u32 & ((1 << (s.max + 1)) - 1);
+                w.put(s.max as u32 + 1, mask);
+                s.matrices.push(bypass);
+                s.config.push((fraction, mask, 0));
+                shifts.push(shift);
+            }
+        }
+        for (n, (fraction, mask, _)) in s.config.iter().enumerate() {
+            let mut left = 1i64 << fraction >> shifts.get(n).copied().unwrap_or(1).saturating_sub(1);
+            for _ in 0..mask.count_ones() {
+                let v = small(rng, left, 0).0;
+                left -= v.unsigned_abs() as i64;
+                w.put(fraction + 2, v as u32);
+            }
+        }
+    }
+    let moving = rng.one_in(2);
+    w.put(1, moving as u32);
+    if moving {
+        let new = rng.one_in(2);
+        w.put(1, new as u32);
+        if new {
+            // With the changes' sizes at first, too.
+            let config = rng.one_in(2) || s.config.iter().all(|c| c.2 == 0);
+            w.put(1, config as u32);
+            if config {
+                for c in &mut s.config {
+                    c.2 = rng.from(0, 7) as u32;
+                    w.put(4, c.2);
+                    w.put(2, rng.from(0, 3) as u32);
+                }
+            }
+            for (_, mask, bits) in s.config.iter().filter(|c| c.2 > 0) {
+                (0..mask.count_ones()).for_each(|_| w.put(bits + 1, rng.next() as u32));
+            }
+        }
+    }
+}
+
+/// The extra data after an access unit with metadata for so many channels, the first six a bed.
+pub fn evolution(rng: &mut Rng, channels: usize) -> Vec<u8> {
+    let mut frame = Writer::default();
+    frame.put(5, 0);
+    for other in [true, false] {
+        if other && rng.one_in(2) {
+            // Of another kind.
+            frame.put(5, rng.from(1, 10) as u32);
+            frame.put(5, 1);
+            frame.put(9, 3 << 1);
+            frame.put(24, rng.next() as u32);
+        }
+        if !other {
+            frame.put(5, 11);
+            let offset = rng.one_in(2);
+            frame.put(1, offset as u32);
+            if offset {
+                frame.put(12, (rng.from(0, 39) as u32) << 1);
+            }
+            frame.put(4, if offset { 0 } else { 1 });
+            if offset {
+                frame.put(7, 0);
+            }
+            let payload = random_metadata(rng, channels);
+            // Numbers of eight bits that go on.
+            let len = payload.len() as u32;
+            if len >= 256 {
+                frame.put(8, (len >> 8) - 1);
+                frame.put(1, 1);
+            }
+            frame.put(8, len & 255);
+            frame.put(1, 0);
+            payload.iter().for_each(|b| frame.put(8, *b as u32));
+        }
+    }
+    // No more, and no protection.
+    frame.put(9, 0);
+    let mut d = vec![(frame.data.len() >> 8) as u8, frame.data.len() as u8];
+    d.extend(frame.data);
+    if d.len() % 2 == 0 {
+        d.push(0);
+    }
+    d.push(d.iter().fold(0xa9, |p, b| p ^ b));
+    let len = d.len() as u16 / 2;
+    let parity = [len, len >> 4, len >> 8].iter().fold(15, |p, n| p ^ n & 15);
+    [&(parity << 12 | len).to_be_bytes()[..], &d].concat()
+}
+
+/// Object audio metadata that uses all there is, for a bed of 5.1 and objects.
+fn random_metadata(rng: &mut Rng, channels: usize) -> Vec<u8> {
+    let mut w = Writer::default();
+    let mut any = |w: &mut Writer, bits: u32| {
+        let v = rng.next() as u32 & ((1u64 << bits) - 1) as u32;
+        w.put(bits, v);
+        v
+    };
+    w.put(2, 0);
+    w.put(5, channels as u32 - 1);
+    w.put(5, 5);
+    // One bed, of the usual kind.
+    w.put(4, 1);
+    w.put(10, 0xf);
+    w.put(5, channels as u32 - 7);
+    w.put(1, 0);
+    w.put(4, 4);
+    let element = |w: &mut Writer, id: u32, e: Writer| {
+        w.put(4, id);
+        // Its flag, and up to whole bytes.
+        let size = (e.len + 1).div_ceil(8);
+        let mut v = vec![size - 1];
+        while v[0] >= 16 {
+            let rest = v[0];
+            v[0] = (rest >> 4) - 1;
+            v.insert(1, rest & 15);
+        }
+        for (i, n) in v.iter().enumerate() {
+            w.put(4, *n as u32);
+            w.put(1, (i + 1 < v.len()) as u32);
+        }
+        w.put(1, 0);
+        for i in 0..size * 8 - 1 {
+            w.put(1, if i < e.len { (e.data[i / 8] >> (7 - i % 8) & 1) as u32 } else { 0 });
+        }
+    };
+    // An element that barfoo passes over.
+    let mut e = Writer::default();
+    any(&mut e, 21);
+    element(&mut w, 9, e);
+    let mut e = Writer::default();
+    any(&mut e, 4);
+    e.put(3, 0);
+    element(&mut w, 2, e);
+    let mut e = Writer::default();
+    match any(&mut e, 1) {
+        // The first bit of two for the offset.
+        0 => {
+            if any(&mut e, 1) == 1 {
+                any(&mut e, 2);
+            }
+        }
+        _ => {
+            e.put(1, 0);
+            any(&mut e, 5);
+        }
+    }
+    let updates = any(&mut e, 3) + 1;
+    for _ in 0..updates {
+        any(&mut e, 6);
+        if any(&mut e, 2) == 3 {
+            match any(&mut e, 1) {
+                1 => any(&mut e, 4),
+                _ => any(&mut e, 11),
+            };
+        }
+    }
+    if any(&mut e, 1) == 0 {
+        any(&mut e, 5);
+    }
+    let mut active = vec![];
+    for n in 0..channels {
+        for update in 0..updates {
+            let silent = any(&mut e, 1) == 1;
+            if n >= 6 {
+                active.push(!silent);
+            }
+            let kind = if silent { 0 } else if update == 0 { 1 } else { any(&mut e, 2) };
+            if kind & 1 != 0 {
+                let which = if kind == 1 { 3 } else { any(&mut e, 2) };
+                if which & 1 != 0 && any(&mut e, 2) == 2 {
+                    any(&mut e, 6);
+                }
+                if which & 2 != 0 && any(&mut e, 1) == 0 {
+                    any(&mut e, 5);
+                }
+            }
+            let kind = if silent || n < 6 { 0 } else if update == 0 { 1 } else { any(&mut e, 2) };
+            if kind & 1 != 0 {
+                let which = if kind == 1 { 15 } else { any(&mut e, 4) };
+                if which & 1 != 0 {
+                    if update > 0 && any(&mut e, 1) == 1 {
+                        any(&mut e, 9);
+                    } else {
+                        any(&mut e, 17);
+                    }
+                    if any(&mut e, 1) == 1 && any(&mut e, 1) == 0 {
+                        any(&mut e, 4);
+                    }
+                }
+                if which & 2 != 0 {
+                    any(&mut e, 4);
+                }
+                if which & 4 != 0 {
+                    match any(&mut e, 2) {
+                        1 => any(&mut e, 5),
+                        2 => any(&mut e, 15),
+                        _ => 0,
+                    };
+                }
+                if which & 8 != 0 && any(&mut e, 1) == 1 {
+                    any(&mut e, 5);
+                }
+                any(&mut e, 1);
+            }
+            if any(&mut e, 1) == 1 {
+                let more = any(&mut e, 4) + 1;
+                (0..more).for_each(|_| _ = any(&mut e, 8));
+            }
+        }
+    }
+    element(&mut w, 1, e);
+    let mut e = Writer::default();
+    if any(&mut e, 1) == 1 {
+        for _ in active.iter().filter(|a| **a) {
+            if any(&mut e, 1) == 1 {
+                match any(&mut e, 2) {
+                    0 => any(&mut e, 2),
+                    1 => 0,
+                    _ => any(&mut e, 6),
+                };
+            }
+        }
+    }
+    if any(&mut e, 1) == 1 {
+        for _ in active.iter().filter(|a| **a) {
+            if any(&mut e, 1) == 1 {
+                let which = any(&mut e, 3);
+                any(&mut e, 2 * which.count_ones());
+            }
+        }
+    }
+    element(&mut w, 5, e);
+    w.data
 }
 
 fn write_samples(w: &mut Writer, rng: &mut Rng, s: &State) {
@@ -458,8 +767,8 @@ fn write_samples(w: &mut Writer, rng: &mut Rng, s: &State) {
         w.put(16, 0);
     }
     for _ in 0..s.block {
-        for _ in s.matrices.iter().filter(|m| **m) {
-            w.put(1, rng.next() as u32);
+        for bits in &s.matrices {
+            w.put(*bits, rng.next() as u32);
         }
         for c in s.min..=s.max {
             let (kind, lsbs) = s.kinds[c];
@@ -473,7 +782,8 @@ fn write_samples(w: &mut Writer, rng: &mut Rng, s: &State) {
         }
     }
     if s.protected {
-        let len = (w.len - head - 16) as u16;
+        // The longest that is allowed.
+        let len = (w.len - head - 16).min(16000) as u16;
         for (i, bit) in (0..16).rev().enumerate() {
             let at = head + i;
             w.data[at / 8] |= ((len >> bit & 1) as u8) << (7 - at % 8);
@@ -711,7 +1021,7 @@ fn noise_is_no_stream() {
             }
             // MLP's six channels through the assembly, then TrueHD's eight through the plain loops.
             let channels = last + 1;
-            d.format = Some(Format { truehd, rate: 48000, bits: 24, order: [0, 1, 2, 3, 4, 5, 6, 7], channels, substreams: 2, mask: 3 });
+            d.format = Some(Format { truehd, rate: 48000, bits: 24, order: [0, 1, 2, 3, 4, 5, 6, 7], channels, substreams: 2, mask: 3, objects: None, metadata: false });
             d.substreams = std::array::from_fn(|_| s.clone());
             let format = d.format.unwrap();
             let _ = d.segment(0, &noise[noise.len() / 2..], false, &format, None);
@@ -847,5 +1157,88 @@ fn substreams_of_another_set_are_passed_over() {
             d.decode(&u, &mut out).unwrap();
         }
         assert!(out == expected);
+    }
+}
+
+/// Streams with objects, against a checksum of samples and metadata that the crate they were ported
+/// from gave too, compared one by one outside the repository.
+#[test]
+fn objects_as_truehd_has_them() {
+    let mut rng = Rng(0xa7305);
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    let mut add = |v: u64| hash = (hash ^ v).wrapping_mul(0x100_0000_01b3).rotate_left(23);
+    for round in 0..300 {
+        let kind = Kind::atmos(&mut rng);
+        let rate_code = [0, 1, 8, 9, 0, 1][round % 6];
+        let spare = if round % 5 == 0 { 7 } else { 0 };
+        let units = random_stream(&mut rng, Plan { rate_code, assignment: 0, units: 30, spare, loud: round % 4 == 3, kind });
+        let mut d = Decoder::with_objects();
+        for (n, u) in units.iter().enumerate() {
+            let mut out = vec![];
+            let got = d.decode(u, &mut out).unwrap_or_else(|e| panic!("round {round}, unit {n}: {e}"));
+            let format = d.format().unwrap();
+            assert!(out.is_empty() && format.channels() == kind.objects && format.objects == Some(0x3f));
+            assert_eq!(got, format.unit() - if n == 29 { spare } else { 0 });
+            let o = d.objects().unwrap();
+            o.samples[..kind.objects].iter().flat_map(|c| &c[..format.unit()]).for_each(|v| add(*v as u64));
+            for m in &o.metadata {
+                assert_eq!((&m.bed[..], m.updates.is_empty()), (&[0, 1, 2, 3, 4, 5][..], false));
+                add(m.warp as u64);
+                for u in &m.updates {
+                    add((u.at << 16 | u.ramp) as u64);
+                    for o in &u.objects {
+                        [o.gain, o.divergence].iter().chain(&o.place).chain(&o.size).for_each(|v| add((v * 1e4).round() as i64 as u64));
+                        add(o.zones as u64 | (o.above as u64) << 8 | (o.snap as u64) << 9 | (o.outside as u64) << 10);
+                    }
+                }
+            }
+        }
+        // A decoder that isn't asked for them gives the ordinary channels, as if there were none.
+        let mut d = Decoder::new();
+        units.iter().for_each(|u| _ = d.decode(u, &mut vec![]).unwrap());
+        assert_eq!((d.format().unwrap().channels(), d.format().unwrap().objects), (count(kind.eight), None));
+    }
+    assert_eq!(hash, 0x5e_31cf_72ba_e48c, "{hash:#x}");
+}
+
+/// Damage that the checksums let through never stops the decoder or the renderer.
+#[test]
+fn damaged_objects_are_survived() {
+    let mut rng = Rng(0xbad);
+    let mut errors = 0;
+    for round in 0..400 {
+        let kind = Kind::atmos(&mut rng);
+        let mut units = random_stream(&mut rng, Plan { rate_code: 0, assignment: 0, units: 12, spare: 0, loud: round % 3 == 0, kind });
+        for u in &mut units[1..] {
+            let len = u.len() as i64;
+            for _ in 0..rng.from(1, 3) {
+                u[rng.from(8, len - 1) as usize] ^= 1 << rng.from(0, 7);
+            }
+        }
+        let mut d = Decoder::with_objects();
+        d.unchecked = true;
+        let mut renderer = crate::atmos::Renderer::new(crate::atmos::LAYOUTS[round % 8].0, 48000).unwrap();
+        for u in &units {
+            let mut out = vec![];
+            match d.decode(u, &mut out) {
+                Ok(n) if n > 0 => {
+                    let (f, o) = (d.format().unwrap(), d.objects().unwrap());
+                    renderer.render(&o.samples[..f.channels()], f.objects.unwrap_or(0), &o.metadata, f.unit(), n, &mut out);
+                }
+                Ok(_) => {}
+                Err(_) => errors += 1,
+            }
+        }
+    }
+    assert!(errors > 50, "{errors}");
+    // Metadata by itself, bits turned at random.
+    for _ in 0..20_000 {
+        let mut d = evolution(&mut rng, 14);
+        for _ in 0..rng.from(0, 6) {
+            let at = rng.from(0, d.len() as i64 - 1) as usize;
+            d[at] ^= 1 << rng.from(0, 7);
+        }
+        objects::payloads(&d).iter().for_each(|(at, p)| _ = oamd::read(p, *at));
+        oamd::read(&d[rng.from(0, 20) as usize..], 0);
     }
 }

@@ -33,6 +33,7 @@ barfoo's own code covers what FFmpeg doesn't:
 | DST | Own decoder ported from libdstdec, the default ([src/dst.rs](src/dst.rs)) | Its `dst` decoder exists but isn't used by default |
 | DVD-Audio ISO | ISO 9660, ATS title tables, AOB demux ([src/dvda.rs](src/dvda.rs)) | PCM decoding |
 | MLP, TrueHD | Decoder ([src/mlp](src/mlp/mod.rs), [src/mlpsrc.rs](src/mlpsrc.rs)) | Cuts files and Blu-ray streams into access units |
+| Dolby Atmos in TrueHD | Objects, metadata and renderer ([src/mlp/objects.rs](src/mlp/objects.rs), [src/atmos](src/atmos/mod.rs)) | None |
 | DTS-HD Master Audio | Decoder ([src/dts](src/dts/mod.rs), [src/dtssrc.rs](src/dtssrc.rs)) | Takes the packets out; decodes DTS without the lossless part, and kinds barfoo doesn't have |
 | Blu-ray | Playlists, chapters, streams via libbluray ([src/bluray.rs](src/bluray.rs)) | Demux through `bluray:` and decode |
 | Native DSD over DLNA | DSF packaging on the fly, 5.0 padded to 5.1 ([src/dsdpad.rs](src/dsdpad.rs)) | None |
@@ -299,7 +300,7 @@ a narrower set than FFmpeg can decode.
 
 ### TrueHD (2026-12-24)
 
-- The largest set of channels is decoded, up to 7.1. The fourth substream (Atmos's objects) is passed over, and the gain for
+- The largest set of channels is decoded, up to 7.1. The fourth substream (Atmos's objects) is passed over unless Atmos is rendered (see below), and the gain for
   quiet listening isn't applied. Passthrough ([src/spdif.rs](src/spdif.rs)) has no part in this and stays FFmpeg's.
 - Every substream of up to six channels (`fast::CHANNELS`) goes through MLP's assembly, however many the stream has: 7.1 is
   2, 4 and 2 as a rule. A larger one is read by the plain loops and put into the columns (`Fast::take`). The output takes
@@ -334,6 +335,34 @@ a narrower set than FFmpeg can decode.
 - Against MLP alone before TrueHD (cycles): within 2% but for stereo without noise, which takes 2 to 5% more.
 - `zip(array)` moves the whole array first: `zip(&array)` in anything that runs for every block.
 - Not tried on a real disc, a real TrueHD file, the phone or Windows.
+
+## Dolby Atmos ([src/atmos](src/atmos/mod.rs))
+
+- Only in TrueHD, and only when the setting `atmos` (Settings > Outputs, the app's Player settings, `BARFOO_ATMOS`) names a
+  layout of `atmos::LAYOUTS`: headphones, 2.0, 5.1, 7.1, 5.1.2, 5.1.4, 7.1.2, 7.1.4. Off is the default and stays bit for bit
+  the ordinary channels, through MLP's fast paths. It counts for every output and for the converter. Passthrough has no part in it.
+- [src/mlp/objects.rs](src/mlp/objects.rs) (from the crate `truehd`) decodes the fourth substream's up to 16 channels, a bed and
+  objects; [src/mlp/oamd.rs](src/mlp/oamd.rs) (from the crate `oamd` 0.1.3, Apache 2.0 as well, credited in `COPYING.truehd`) reads
+  where they are. Both came out the same as the crates on 1,500 made-up streams with every matrix feature, compared outside the
+  repository (2026-12-24); `objects_as_truehd_has_them` holds a checksum of the first 300. Samples beyond 24 bits are clipped here.
+- The renderer is barfoo's own: Dolby's isn't published. It goes by ETSI TS 103 420 for the metadata and ITU-R BS.2127-1 (7.3.10,
+  7.3.11) for the panner, but for how a large object's inside and walls are joined: as the standard has it, far walls made jumps.
+- Its own choices, as no source tells: surrounds 3 dB down in stereo and heights 3 dB down where there are no height speakers;
+  divergence moves half a room's width; gains change over 32 samples at least; an object from outside the room is at its wall.
+- Read but not used: the streams' own levels for smaller layouts (which layout each is for isn't stated), the screen's size, and
+  the headphones' near and far modes. A stream with sound fields (ISF) plays its ordinary channels.
+- Headphones ([src/atmos/ears.rs](src/atmos/ears.rs)): 16 speakers around a ball for a head (Brown and Duda), equalised so that the
+  front stays as it is, one short filter for each speaker and ear. No measured heads, no room. Only judged by tests, not by ear.
+- `Renderer::render` works at a quarter of the level, for headroom; `Limiter` in `Mlp::read` brings it back and turns it down around
+  peaks. It holds 4 ms back, so a read must give more than that. Without peaks, a bed for the very speakers there are is exact.
+- Seeks begin 0.25 s earlier, as objects are silent until their first metadata.
+- `config::with_atmos` sets the choice for a thread: the disc probe turns it off, as ISO Track Loading must see the disc's channels.
+- FLAC and AAC hold 8 channels: more, and heights in AAC, are mixed to 7.1. `convert::fold` knows the height channels. ALSA refuses
+  a layout with heights when the device's own map has none, rather than play them elsewhere.
+- Portable Rust only for the fourth substream and the renderer. Zen 4, one thread, 16 channels at 48 kHz, made up, multiples of real
+  time (2026-12-24): ordinary 7.1 326, objects 96, rendered to 2.0 84, 5.1 77, 7.1.4 70, headphones 50.
+- Not tried: a real Atmos stream (none at hand), a real disc, speakers with heights, listening, running on ARM or Windows (the
+  Android engine builds, and the app's code compiles; its new menu wasn't looked at).
 
 ## DTS-HD Master Audio ([src/dts](src/dts/mod.rs))
 
