@@ -159,52 +159,6 @@ impl Pass {
     pub fn cleared(&self) -> Self {
         Self { term: self.term, delta: self.delta, ..Self::default() }
     }
-    /// What frame `i` of a hybrid block is predicted from. Such files are only made without -1 and -2.
-    #[inline(always)]
-    fn from(&self, c: usize, i: usize) -> i32 {
-        let h = &self.history[c];
-        match self.term {
-            17 => h[0].wrapping_mul(2).wrapping_sub(h[1]),
-            18 => h[0].wrapping_mul(3).wrapping_sub(h[1]) >> 1,
-            1..=8 => h[i & 7],
-            _ => h[0],
-        }
-    }
-    /// Takes the prediction from frame `i` of a hybrid block, and gives it back.
-    #[inline(always)]
-    pub fn ahead<const N: usize>(&self, x: &mut [i32; 2], i: usize) -> [i32; 2] {
-        let mut taken = [0; 2];
-        for c in 0..N {
-            taken[c] = apply(self.w[c], self.from(c, i));
-            x[c] = x[c].wrapping_sub(taken[c]);
-        }
-        taken
-    }
-    /// Once it is known what became of frame `i`: adapts to that, and adds what was taken from it.
-    #[inline(always)]
-    pub fn learn<const N: usize>(&mut self, x: &mut [i32; 2], taken: [i32; 2], i: usize) {
-        for c in 0..N {
-            let pred = self.from(c, i);
-            let sign = (x[c] ^ pred) >> 31;
-            let w = &mut self.w[c];
-            *w += if (x[c] != 0) & (pred != 0) { (self.delta ^ sign) - sign } else { 0 };
-            if self.term < 0 {
-                *w = (*w).clamp(-1024, 1024);
-            }
-            x[c] = x[c].wrapping_add(taken[c]);
-            let h = &mut self.history[c];
-            if self.term > 8 {
-                h[1] = h[0];
-                h[0] = x[c];
-            } else if self.term > 0 {
-                h[(i + self.term as usize) & 7] = x[c];
-            }
-        }
-        if self.term < 0 {
-            (self.history[0][0], self.history[1][0]) = (x[1], x[0]);
-        }
-    }
-
     /// The vectors' multiplications hold for weights under 2^20, which one moves towards by its
     /// delta a frame.
     fn steady(passes: &[Self], frames: usize) -> bool {

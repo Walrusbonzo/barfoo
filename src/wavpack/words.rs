@@ -43,6 +43,11 @@ pub(super) fn log(x: u32) -> u32 {
     let n = 32 - x.leading_zeros();
     (n << 8) + LOG2[(((x as u64) << 9 >> n) & 255) as usize] as u32
 }
+/// What `exp` shifts, by a 256th of `n` less 9.
+#[inline(always)]
+pub(super) fn exp_part(n: u32) -> u64 {
+    256 + EXP2[n as usize & 255] as u64
+}
 pub(super) fn exp(log: i32) -> i32 {
     let n = log.unsigned_abs();
     let v = 256 + EXP2[n as usize & 255] as u32;
@@ -156,7 +161,7 @@ pub(super) fn step(m: &mut [u32; 3], count: u32) -> (u32, u32) {
     (low, max)
 }
 #[inline(always)]
-fn select(which: bool, a: u32, b: u32) -> u32 {
+pub(super) fn select(which: bool, a: u32, b: u32) -> u32 {
     std::hint::select_unpredictable(which, a, b)
 }
 
@@ -173,7 +178,7 @@ pub(super) struct Words<'a> {
     pub(super) medians: [[u32; 3]; 2],
     // A unary code carries one bit of the following code as well.
     pub(super) held: Option<u32>,
-    zeros: u32,
+    pub(super) zeros: u32,
 }
 impl<'a> Words<'a> {
     pub fn new(n: usize, mut entropy: &[u8], bytes: &'a [u8]) -> Result<Self> {
@@ -182,12 +187,13 @@ impl<'a> Words<'a> {
             *m = exp(short(&mut entropy)? as i32) as u32;
         }
         ensure!(entropy.is_empty(), "invalid WavPack entropy metadata");
+        const _: () = assert!(SLACK >= 8);
         ensure!(bytes.len() >= SLACK, "truncated WavPack bitstream");
         Ok(Self { bytes, at: 0, cache: 0, left: 0, medians, held: None, zeros: 0 })
     }
     /// A run length: unary for its bits, then all of them but the first.
     #[cold]
-    fn run(&mut self) -> Result<u32> {
+    pub(super) fn run(&mut self) -> Result<u32> {
         self.refill();
         let n = self.cache.trailing_ones();
         ensure!(n <= 32, "invalid WavPack unary code");
@@ -205,7 +211,8 @@ impl<'a> Words<'a> {
     #[inline(always)]
     pub(super) fn refill(&mut self) {
         let at = self.at.min(self.bytes.len() - 8);
-        let word = u64::from_le_bytes(self.bytes[at..at + 8].try_into().unwrap());
+        // SAFETY: `new` made sure of eight bytes, and these are the last ones or some before.
+        let word = u64::from_le(unsafe { self.bytes.as_ptr().add(at).cast::<u64>().read_unaligned() });
         self.cache |= word << self.left;
         self.at += ((63 - self.left) >> 3) as usize;
         self.left |= 56;
@@ -222,27 +229,6 @@ impl<'a> Words<'a> {
             "truncated WavPack bitstream"
         );
         Ok(())
-    }
-
-    /// The class of the next sample, one at a time: for hybrid blocks.
-    #[inline(always)]
-    pub(super) fn class(&mut self) -> Result<u32> {
-        if self.held == Some(0) {
-            self.held = None;
-            return Ok(0);
-        }
-        let mut ones = (!self.cache).trailing_zeros();
-        if ones >= 16 {
-            ensure!(ones == 16, "invalid WavPack unary code");
-            self.consume(17);
-            ones = self.run()?.wrapping_add(16);
-            self.refill();
-        } else {
-            self.consume(ones + 1);
-        }
-        let count = (ones >> 1).wrapping_add(self.held.unwrap_or(0));
-        self.held = Some(ones & 1);
-        Ok(count)
     }
 
     /// The next frames' residuals, for `N` channels.
@@ -383,6 +369,27 @@ pub(super) fn class(m: &[u32; 3], x: u32) -> u32 {
     count
 }
 
+compiled! {
+    fn scan_1(medians: &mut [[u32; 3]; 2], samples: &[[i32; 2]]) as scan::<1>
+}
+compiled! {
+    fn scan_2(medians: &mut [[u32; 3]; 2], samples: &[[i32; 2]]) as scan::<2>
+}
+/// The medians after the samples, seen from the end.
+#[inline(always)]
+fn scan<const N: usize>(medians: &mut [[u32; 3]; 2], samples: &[[i32; 2]]) {
+    let [mut one, mut two] = *medians;
+    for frame in samples.iter().rev() {
+        let count = class(&one, frame[0].unsigned_abs());
+        step(&mut one, count);
+        if N == 2 {
+            let count = class(&two, frame[1].unsigned_abs());
+            step(&mut two, count);
+        }
+    }
+    *medians = [one, two];
+}
+
 /// The channels, and the memory for what is written: new for every block, it costs time.
 #[derive(Default)]
 pub(super) struct Entropy([Channel; 2], Vec<u8>);
@@ -390,11 +397,7 @@ impl Entropy {
     pub fn scan(&mut self, samples: &[[i32; 2]], n: usize) {
         let mut medians = [[0; 3]; 2];
         for _ in 0..2048usize.div_ceil(samples.len()) {
-            for frame in samples.iter().rev() {
-                for (m, x) in medians.iter_mut().zip(&frame[..n]) {
-                    step(m, class(m, x.unsigned_abs()));
-                }
-            }
+            if n == 1 { scan_1(&mut medians, samples) } else { scan_2(&mut medians, samples) }
         }
         self.0 = medians.map(|median| Channel { median });
     }
@@ -482,8 +485,7 @@ impl Entropy {
                 }
                 medians = M::new(m);
             }
-            out.data.extend_from_slice(&bytes[..p.at]);
-            p.at = 0;
+            p.save(&mut out, &bytes);
         }
         p.end(&mut out, &bytes);
         if zeros != 0 {
@@ -540,6 +542,18 @@ impl Put {
     /// Writes the last word, and holds `x`'s back.
     #[inline(always)]
     fn word(&mut self, x: i32, (count, low, max): (u32, u32, u32), out: &mut Writer, bytes: &mut [u8]) {
+        // `short` bits, or one more for the higher values.
+        let code = ((x ^ (x >> 31)) as u32).wrapping_sub(low);
+        let short = 31 - (max | 1).leading_zeros();
+        let extra = (2u32 << short).wrapping_sub(max + 1);
+        let long = (code >= extra) as u32;
+        let far = code.wrapping_add(extra);
+        let value = select(long != 0, (far >> 1) | (far & 1) << short, code);
+        self.push(count, value | (x as u32 >> 31) << (short + long), short + long + 1, out, bytes);
+    }
+    /// The same with the value and the sign as they are to be written: `len` bits.
+    #[inline(always)]
+    pub(super) fn push(&mut self, count: u32, body: u32, len: u32, out: &mut Writer, bytes: &mut [u8]) {
         let some = (count != 0) as u32;
         let more = some & self.unary;
         let n = self.ones + more;
@@ -555,17 +569,16 @@ impl Put {
         } else {
             *self = self.long(more, out, bytes);
         }
-        // `short` bits, or one more for the higher values.
-        let code = ((x ^ (x >> 31)) as u32).wrapping_sub(low);
-        let short = 31 - (max | 1).leading_zeros();
-        let extra = (2u32 << short).wrapping_sub(max + 1);
-        let long = (code >= extra) as u32;
-        let far = code.wrapping_add(extra);
-        let value = select(long != 0, (far >> 1) | (far & 1) << short, code);
         self.ones = 2 * (count - more);
-        self.len = short + long + 1;
-        self.body = value | (x as u32 >> 31) << (short + long);
+        self.len = len;
+        self.body = body;
         self.unary = some | (self.unary ^ 1);
+    }
+    /// The bytes so far to `out`, without the last word.
+    #[inline(always)]
+    pub(super) fn save(&mut self, out: &mut Writer, bytes: &[u8]) {
+        out.data.extend_from_slice(&bytes[..self.at]);
+        self.at = 0;
     }
     /// The last word, when its unary code is a long one.
     #[cold]
@@ -579,7 +592,7 @@ impl Put {
     /// Everything so far to `out`, the last word too.
     #[cold]
     #[inline(never)]
-    fn end(self, out: &mut Writer, bytes: &[u8]) -> Self {
+    pub(super) fn end(self, out: &mut Writer, bytes: &[u8]) -> Self {
         out.data.extend_from_slice(&bytes[..self.at]);
         (out.bits, out.used) = (self.bits, self.used);
         if self.unary != 0 {
@@ -590,7 +603,7 @@ impl Put {
         Self::default()
     }
     /// From where `out` is.
-    fn go_on(mut self, out: &mut Writer) -> Self {
+    pub(super) fn go_on(mut self, out: &mut Writer) -> Self {
         out.settle();
         (self.bits, self.used, self.at) = (out.bits, out.used, 0);
         self

@@ -13,7 +13,72 @@ use crate::flac::{straight, woven_two};
 use std::arch::{aarch64::*, asm};
 
 #[derive(Clone, Copy)]
-struct Neon(int32x4_t);
+pub(super) struct Neon(int32x4_t);
+impl super::hybrid::Lanes for Neon {
+    const PAIRS: usize = 2;
+    #[inline(always)]
+    unsafe fn load(p: *const i32) -> Self {
+        Self(vld1q_s32(p))
+    }
+    #[inline(always)]
+    unsafe fn store(self, p: *mut i32) {
+        vst1q_s32(p, self.0)
+    }
+    #[inline(always)]
+    unsafe fn pairs(a: i32, b: i32) -> Self {
+        Self(vreinterpretq_s32_u64(vdupq_n_u64(a as u32 as u64 | (b as u32 as u64) << 32)))
+    }
+    #[inline(always)]
+    unsafe fn first(self) -> (i32, i32) {
+        let x = vgetq_lane_s64::<0>(vreinterpretq_s64_s32(self.0));
+        (x as i32, (x >> 32) as i32)
+    }
+    #[inline(always)]
+    unsafe fn add(self, o: Self) -> Self {
+        Self(vaddq_s32(self.0, o.0))
+    }
+    #[inline(always)]
+    unsafe fn sub(self, o: Self) -> Self {
+        Self(vsubq_s32(self.0, o.0))
+    }
+    #[inline(always)]
+    unsafe fn and(self, o: Self) -> Self {
+        Self(vandq_s32(self.0, o.0))
+    }
+    #[inline(always)]
+    unsafe fn or(self, o: Self) -> Self {
+        Self(vorrq_s32(self.0, o.0))
+    }
+    #[inline(always)]
+    unsafe fn halve(self, mask: Self) -> Self {
+        // A shift by the mask: -1 is one to the right.
+        Self(vshlq_s32(self.0, mask.0))
+    }
+    #[inline(always)]
+    unsafe fn swap(self, mask: Self) -> Self {
+        Self(vbslq_s32(vreinterpretq_u32_s32(mask.0), vrev64q_s32(self.0), self.0))
+    }
+    #[inline(always)]
+    unsafe fn apply(self, weight: Self) -> Self {
+        let low = vmulq_s32(vandq_s32(self.0, vdupq_n_s32(1023)), weight.0);
+        Self(vmlaq_s32(vrshrq_n_s32::<10>(low), vshrq_n_s32::<10>(self.0), weight.0))
+    }
+    #[inline(always)]
+    unsafe fn signed(self, a: Self, b: Self) -> Self {
+        let sign = vshrq_n_s32::<31>(veorq_s32(a.0, b.0));
+        let some = vandq_u32(vtstq_s32(a.0, a.0), vtstq_s32(b.0, b.0));
+        Self(vandq_s32(vsubq_s32(veorq_s32(self.0, sign), sign), vreinterpretq_s32_u32(some)))
+    }
+    #[inline(always)]
+    unsafe fn clamp(self, most: Self) -> Self {
+        Self(vmaxq_s32(vminq_s32(self.0, most.0), vnegq_s32(most.0)))
+    }
+    #[inline(always)]
+    unsafe fn sums(self, after: Self) -> Self {
+        let x = vaddq_s32(self.0, vextq_s32::<2>(self.0, vdupq_n_s32(0)));
+        Self(vaddq_s32(x, vreinterpretq_s32_s64(vdupq_laneq_s64::<0>(vreinterpretq_s64_s32(after.0)))))
+    }
+}
 impl Vector for Neon {
     const PAIRS: usize = 2;
     #[inline(always)]

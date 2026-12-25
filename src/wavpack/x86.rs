@@ -236,7 +236,72 @@ macro_rules! dense {
 }
 
 #[derive(Clone, Copy)]
-struct Avx2(__m256i);
+pub(super) struct Avx2(__m256i);
+impl super::hybrid::Lanes for Avx2 {
+    const PAIRS: usize = 4;
+    #[inline(always)]
+    unsafe fn load(p: *const i32) -> Self {
+        Self(_mm256_loadu_si256(p.cast()))
+    }
+    #[inline(always)]
+    unsafe fn store(self, p: *mut i32) {
+        _mm256_storeu_si256(p.cast(), self.0)
+    }
+    #[inline(always)]
+    unsafe fn pairs(a: i32, b: i32) -> Self {
+        Self(_mm256_set1_epi64x((a as u32 as u64 | (b as u32 as u64) << 32) as i64))
+    }
+    #[inline(always)]
+    unsafe fn first(self) -> (i32, i32) {
+        let x = _mm_cvtsi128_si64(_mm256_castsi256_si128(self.0));
+        (x as i32, (x >> 32) as i32)
+    }
+    #[inline(always)]
+    unsafe fn add(self, o: Self) -> Self {
+        Self(_mm256_add_epi32(self.0, o.0))
+    }
+    #[inline(always)]
+    unsafe fn sub(self, o: Self) -> Self {
+        Self(_mm256_sub_epi32(self.0, o.0))
+    }
+    #[inline(always)]
+    unsafe fn and(self, o: Self) -> Self {
+        Self(_mm256_and_si256(self.0, o.0))
+    }
+    #[inline(always)]
+    unsafe fn or(self, o: Self) -> Self {
+        Self(_mm256_or_si256(self.0, o.0))
+    }
+    #[inline(always)]
+    unsafe fn halve(self, mask: Self) -> Self {
+        Self(_mm256_blendv_epi8(self.0, _mm256_srai_epi32::<1>(self.0), mask.0))
+    }
+    #[inline(always)]
+    unsafe fn swap(self, mask: Self) -> Self {
+        Self(_mm256_blendv_epi8(self.0, _mm256_shuffle_epi32::<0xb1>(self.0), mask.0))
+    }
+    #[inline(always)]
+    unsafe fn apply(self, weight: Self) -> Self {
+        <Self as Vector>::apply(self, weight)
+    }
+    #[inline(always)]
+    unsafe fn signed(self, a: Self, b: Self) -> Self {
+        <Self as Vector>::signed(self, a, b)
+    }
+    #[inline(always)]
+    unsafe fn clamp(self, most: Self) -> Self {
+        let least = _mm256_sub_epi32(_mm256_setzero_si256(), most.0);
+        Self(_mm256_max_epi32(_mm256_min_epi32(self.0, most.0), least))
+    }
+    #[inline(always)]
+    unsafe fn sums(self, after: Self) -> Self {
+        // Within the halves, then the upper one's to the lower one.
+        let x = _mm256_add_epi32(self.0, _mm256_srli_si256::<8>(self.0));
+        let upper = _mm256_permute2x128_si256::<0x81>(x, x);
+        let x = _mm256_add_epi32(x, _mm256_unpacklo_epi64(upper, upper));
+        Self(_mm256_add_epi32(x, _mm256_broadcastq_epi64(_mm256_castsi256_si128(after.0))))
+    }
+}
 impl Vector for Avx2 {
     const PAIRS: usize = 4;
     #[inline(always)]

@@ -1,5 +1,24 @@
 //! Native codec for integer PCM and DSD, based on WavPack 5.9.0, open_utils.c and unpack.c.
 //! Copyright (c) 1998 - 2025 David Bryant. See COPYING.WavPack.
+/// Compiles a function a second time for processors with AVX2.
+macro_rules! compiled {
+    ($(#[$doc:meta])* fn $name:ident($($arg:ident: $ty:ty),*) $(-> $ret:ty)? as $plain:ident $(::<$n:literal>)?) => {
+        $(#[$doc])*
+        fn $name($($arg: $ty),*) $(-> $ret)? {
+            #[cfg(target_arch = "x86_64")]
+            if crate::wavpack::x86::avx2() {
+                #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
+                unsafe fn fast($($arg: $ty),*) $(-> $ret)? {
+                    $plain$(::<$n>)?($($arg),*)
+                }
+                // SAFETY: the processor has what it is compiled for.
+                return unsafe { fast($($arg),*) };
+            }
+            $plain$(::<$n>)?($($arg),*)
+        }
+    };
+}
+
 mod dsd;
 mod encode;
 mod hybrid;
