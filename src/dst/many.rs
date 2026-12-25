@@ -21,8 +21,6 @@ use std::arch::x86_64::*;
 pub(super) const LANES: usize = 8;
 /// Bits in a group: a byte.
 const GROUP: usize = 8;
-/// How many predictions the sums take before what is left of them is moved to the start.
-const WINDOW: usize = 64;
 /// The lanes of the 16-bit vectors that are in the first and the second 64-bit vector. In this
 /// order it takes the fewest instructions to go from the one kind to the other.
 const ORDER: [[usize; 4]; 2] = [[0, 1, 4, 5], [2, 3, 6, 7]];
@@ -60,8 +58,8 @@ struct Work {
     /// The probability tables in use, shifted up by 24. One extra entry lets
     /// `from_four!` read eight bytes even at the last index.
     p: [[[u32; AC_HISMAX + 1]; LANES]; MAX_CHANNELS],
-    /// The predictions, as far as the groups before the last make them up.
-    sums: [[[i16; WINDOW + LAGS]; LANES]; MAX_CHANNELS],
+    /// Predictions from the groups before the last. The first eight are due now.
+    sums: [[[i16; LAGS]; LANES]; MAX_CHANNELS],
     /// `[channel][distance]`: the coefficients for the bits up to seven back.
     near: [[[i16; LANES]; GROUP]; MAX_CHANNELS],
     rows: [[*const Rows; LANES]; MAX_CHANNELS],
@@ -187,13 +185,13 @@ impl Many {
 }
 
 impl Work {
-    /// Puts the tables in place that each lane needs from byte `byte` of the frame on, at which
-    /// the sums are at `at`. Gives the next byte at which some may change.
+    /// Puts the tables in place that each lane needs from byte `byte` of the frame on.
+    /// Gives the next byte at which some may change.
     ///
     /// # Safety
     /// The bytes before that one are in `out`.
     #[inline(never)]
-    unsafe fn set_tables(&mut self, rows: &[Vec<Rows>], decoders: &[&DstDecoder; LANES], out: &[*mut u8; LANES], byte: usize, at: usize) -> usize {
+    unsafe fn set_tables(&mut self, rows: &[Vec<Rows>], decoders: &[&DstDecoder; LANES], out: &[*mut u8; LANES], byte: usize) -> usize {
         let mut next = usize::MAX;
         for (lane, dst) in decoders.iter().enumerate() {
             let channels = dst.channels;
@@ -224,7 +222,7 @@ impl Work {
                     }
                     // The predictions from the 128 bits before, which start as 0, 1, 0, 1...
                     // back from the newest. The last eight are still to be added.
-                    let sums = &mut self.sums[ch][lane][at..at + LAGS];
+                    let sums = &mut self.sums[ch][lane];
                     sums.fill(0);
                     for back in 1..LAGS / 8 {
                         let bits = if back < byte { unsafe { *out[lane].add((byte - 1 - back) * channels + ch) } } else { 0xaa } as usize;
@@ -276,9 +274,8 @@ struct State {
 
 /// A byte of every channel in every lane while it is decoded.
 struct Group<const C: usize> {
-    /// Its number in the frame, and where its predictions are in the sums.
+    /// Its number in the frame.
     byte: usize,
-    at: usize,
     /// What its bits are predicted from, with the bits so far.
     predictions: [[__m128i; GROUP]; C],
     bits: [__m128i; C],
@@ -312,44 +309,35 @@ unsafe fn run<const C: usize, const WIDE: bool>(work: &mut Work, rows: &[Vec<Row
     let mut s = State { a: in_order!(&lanes.a), v: in_order!(&lanes.v), valid: in_order!(&lanes.valid), next: in_order!(&lanes.next), last: in_order!(&lanes.last) };
     let even = work.even[..C].iter().flatten().max().unwrap().div_ceil(GROUP);
     work.last = [[0xaa; LANES]; MAX_CHANNELS];
-    let mut at = 0;
     let mut change = 0;
     for byte in 0..decoders[0].frame_len {
         unsafe {
             if byte == change {
-                change = work.set_tables(rows, decoders, &lanes.out, byte, at);
+                change = work.set_tables(rows, decoders, &lanes.out, byte);
             }
             // In mono the very next bit needs this prediction. Select the
             // constant-table loop here to keep the test out of each bit.
             if byte < even {
-                group::<C, true, WIDE, false>(work, &mut s, &lanes.out, byte, at);
+                group::<C, true, WIDE, false>(work, &mut s, &lanes.out, byte);
             } else if C == 1 && work.constant[0] {
-                group::<C, false, WIDE, true>(work, &mut s, &lanes.out, byte, at);
+                group::<C, false, WIDE, true>(work, &mut s, &lanes.out, byte);
             } else {
-                group::<C, false, WIDE, false>(work, &mut s, &lanes.out, byte, at);
+                group::<C, false, WIDE, false>(work, &mut s, &lanes.out, byte);
             }
-        }
-        at += GROUP;
-        if at == WINDOW {
-            for sums in work.sums[..C].iter_mut().flatten() {
-                sums.copy_within(WINDOW.., 0);
-            }
-            at = 0;
         }
     }
 }
 
-/// Decodes byte `byte` of every channel in every lane, whose predictions are at `at`
-/// of the sums. `EVEN` handles the half-probability lead-in. `FIXED` is
+/// Decodes byte `byte` of every channel in every lane.
+/// `EVEN` handles the half-probability lead-in. `FIXED` is
 /// the mono loop with a constant probability in each lane.
 ///
 /// # Safety
-/// As for `run`. `at` is a multiple of `GROUP` below `WINDOW`, and `byte` below the
-/// frame's length.
+/// As for `run`, with `byte` below the frame's length.
 #[inline(always)]
-unsafe fn group<const C: usize, const EVEN: bool, const WIDE: bool, const FIXED: bool>(work: &mut Work, s: &mut State, out: &[*mut u8; LANES], byte: usize, at: usize) {
+unsafe fn group<const C: usize, const EVEN: bool, const WIDE: bool, const FIXED: bool>(work: &mut Work, s: &mut State, out: &[*mut u8; LANES], byte: usize) {
     let zero = _mm_setzero_si128();
-    let mut g = Group::<C> { byte, at, predictions: [[zero; GROUP]; C], bits: [zero; C], rows: [[[std::ptr::null(); 2]; LANES]; C] };
+    let mut g = Group::<C> { byte, predictions: [[zero; GROUP]; C], bits: [zero; C], rows: [[[std::ptr::null(); 2]; LANES]; C] };
     for ch in 0..C {
         let mut lanes = [zero; LANES];
         for lane in 0..LANES {
@@ -360,7 +348,7 @@ unsafe fn group<const C: usize, const EVEN: bool, const WIDE: bool, const FIXED:
                 let all = work.rows[ch][lane];
                 let rows = [(&raw const (*all).0[bits & 15]).cast::<i16>(), (&raw const (*all).0[bits >> 4]).cast::<i16>()];
                 g.rows[ch][lane] = rows;
-                let sum = _mm_loadu_si128(work.sums[ch][lane].as_ptr().add(at).cast());
+                let sum = _mm_loadu_si128(work.sums[ch][lane].as_ptr().cast());
                 lanes[lane] = _mm_add_epi16(_mm_add_epi16(sum, _mm_load_si128(rows[0].cast())), _mm_loadu_si128(rows[1].add(4).cast()));
             }
         }
@@ -442,21 +430,24 @@ unsafe fn step<const C: usize, const EVEN: bool, const K: usize, const WIDE: boo
             let near = unsafe { _mm_load_si128(work.near[ch][later - K].as_ptr().cast()) };
             g.predictions[ch][later] = _mm_add_epi16(g.predictions[ch][later], _mm_sign_epi16(near, sample));
         }
-        // Safety: the rows are those of the last group, and `at` is below `WINDOW`.
+        // Safety: the two rows for this lane are from the active filter.
         unsafe {
             // Coefficients past the filter order are zero. Each filter change
             // rebuilds the sums, so shorter filters can leave the tail alone.
-            let sums = &mut work.sums[ch][K];
-            let rows = g.rows[ch][K];
+            // The lanes are independent. Updating them in reverse order is
+            // faster in the AVX2 mono loop on Zen 4.
+            let lane = if C == 1 && !WIDE { LANES - 1 - K } else { K };
+            let sums = &mut work.sums[ch][lane];
+            let rows = g.rows[ch][lane];
             // Mono is faster without the length test. Keep the same extent
             // when probabilities change, as only a filter change resets sums.
-            let order = if C == 1 { LAGS } else { work.order[ch][K] };
+            let order = if C == 1 { LAGS } else { work.order[ch][lane] };
             match order {
-                1..=16 => add_rows::<WIDE, 16>(sums, rows, g.at + GROUP),
-                17..=32 => add_rows::<WIDE, 32>(sums, rows, g.at + GROUP),
-                33..=64 => add_rows::<WIDE, 64>(sums, rows, g.at + GROUP),
-                65..=96 => add_rows::<WIDE, 96>(sums, rows, g.at + GROUP),
-                _ => add_rows::<WIDE, LAGS>(sums, rows, g.at + GROUP),
+                1..=16 => add_rows::<WIDE, 16>(sums, rows),
+                17..=32 => add_rows::<WIDE, 32>(sums, rows),
+                33..=64 => add_rows::<WIDE, 64>(sums, rows),
+                65..=96 => add_rows::<WIDE, 96>(sums, rows),
+                _ => add_rows::<WIDE, LAGS>(sums, rows),
             }
         }
     }
@@ -552,28 +543,32 @@ unsafe fn bit_256<const WIDE: bool>(s: &mut State, p: [__m256i; 2]) -> __m128i {
     _mm_packs_epi32(_mm256_castsi256_si128(ones), _mm256_extracti128_si256(ones, 1))
 }
 
-/// Adds the last group's rows to a lane's sums from `at` on.
+/// Add the last group's rows and advance the sums by one byte of DSD.
+/// The first eight sums have already been consumed. Read eight places ahead
+/// of each store, working forwards so no store overwrites a later load.
 ///
 /// # Safety
-/// The rows have `LAGS` numbers and are aligned. `at` is no higher than `WINDOW`.
+/// The rows have `LAGS` numbers and are 16-byte aligned. The CPU has AVX2
+/// and, for `WIDE`, AVX-512F and AVX-512BW.
 #[inline(always)]
-unsafe fn add_rows<const WIDE: bool, const LENGTH: usize>(sums: &mut [i16; WINDOW + LAGS], [newer, older]: [*const i16; 2], at: usize) {
-    const { assert!(LENGTH >= 16 && LENGTH <= LAGS && LENGTH % 16 == 0) };
+unsafe fn add_rows<const WIDE: bool, const LENGTH: usize>(sums: &mut [i16; LAGS], [newer, older]: [*const i16; 2]) {
+    const { assert!(GROUP == 8 && LENGTH >= 16 && LENGTH <= LAGS && LENGTH % 16 == 0) };
     unsafe {
-        let sums = sums.as_mut_ptr().add(at);
+        let sums = sums.as_mut_ptr();
+        let remaining = sums.add(GROUP);
         // The older bits' row is due four places further on.
         let (newer, older) = (newer.add(GROUP), older.add(GROUP + 4));
         let mut i = 0;
         if WIDE {
             while i + 32 <= LENGTH - 16 {
                 let both = _mm512_add_epi16(_mm512_loadu_si512(newer.add(i).cast()), _mm512_loadu_si512(older.add(i).cast()));
-                _mm512_storeu_si512(sums.add(i).cast(), _mm512_add_epi16(both, _mm512_loadu_si512(sums.add(i).cast())));
+                _mm512_storeu_si512(sums.add(i).cast(), _mm512_add_epi16(both, _mm512_loadu_si512(remaining.add(i).cast())));
                 i += 32;
             }
         }
         while i < LENGTH - 16 {
             let both = _mm256_add_epi16(_mm256_loadu_si256(newer.add(i).cast()), _mm256_loadu_si256(older.add(i).cast()));
-            _mm256_storeu_si256(sums.add(i).cast(), _mm256_add_epi16(both, _mm256_loadu_si256(sums.add(i).cast())));
+            _mm256_storeu_si256(sums.add(i).cast(), _mm256_add_epi16(both, _mm256_loadu_si256(remaining.add(i).cast())));
             i += 16;
         }
         // Nothing has been added to the last eight yet, and the older bits' row ends
@@ -602,4 +597,43 @@ unsafe fn transpose(x: [__m128i; 8]) -> [__m128i; 8] {
     let (p0, p1, p2, p3) = four!(a0, b0, c0, d0);
     let (p4, p5, p6, p7) = four!(a1, b1, c1, d1);
     [p0, p1, p2, p3, p4, p5, p6, p7]
+}
+
+/// Compare the overlapping vector updates with a separate copy of the old sums.
+#[test]
+fn advance_sums_in_place() {
+    fn check<const LENGTH: usize>(wide: bool) {
+        let mut rows = Rows([[0; LAGS]; 16]);
+        rows.fill(&std::array::from_fn(|i| if i < LENGTH { (i * 79 % 511) as i16 - 255 } else { 0 }));
+        let (newer, older) = (&rows.0[3], &rows.0[9]);
+        let before = std::array::from_fn(|i| (i as i16).wrapping_mul(4093));
+        for use_wide in [false, true] {
+            if use_wide && !wide {
+                continue;
+            }
+            let mut sums = before;
+            let pair = [newer.as_ptr(), older.as_ptr()];
+            // Safety: Many::new checked the CPU, and both rows are aligned and complete.
+            unsafe {
+                if use_wide {
+                    add_rows::<true, LENGTH>(&mut sums, pair);
+                } else {
+                    add_rows::<false, LENGTH>(&mut sums, pair);
+                }
+            }
+            for i in 0..LENGTH - GROUP {
+                let j = i + GROUP;
+                let old = if j < LENGTH - GROUP { before[j] } else { 0 };
+                let want = old.wrapping_add(newer[j]).wrapping_add(older.get(j + 4).copied().unwrap_or(0));
+                assert_eq!(sums[i], want, "length {LENGTH}, index {i}, wide {use_wide}");
+            }
+        }
+    }
+    if let Some(many) = Many::new() {
+        check::<16>(many.wide);
+        check::<32>(many.wide);
+        check::<64>(many.wide);
+        check::<96>(many.wide);
+        check::<128>(many.wide);
+    }
 }

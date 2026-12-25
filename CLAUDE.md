@@ -275,6 +275,7 @@ Official `wavpack` with its assembly, Zen 4, 16-bit: encode 664 / 553 / 437 / 33
 - A change of filter replays the last 128 bits from the output, leaving the newest four for the bit loop. No separate sample history.
 - On x86-64 the bit loop rounds filter lengths up to 16, 64 or 128 taps and skips the rest. Eight frames at once also have 32- and 96-tap paths.
   Mono batches update all 128 taps and keep that length across probability changes.
+- In eight-frame batches, `add_rows` advances the predictions in place. Each vector reads eight sums ahead of where it writes.
 - Mono and stereo assembly keep constant probabilities in registers. For eight frames, each channel skips lookups when all its lanes have
   constant tables. The other lookups read two 32-bit entries at once and the multiplication uses only the first.
 - Ported from libdstdec. `DstFrames` is what playback, the converter and the DSF stream use.

@@ -1434,7 +1434,7 @@ pub(crate) mod tests {
     }
 
     /// Switching only the probability table must leave the filter's sums valid
-    /// even after the short filter has wrapped the window twice.
+    /// even when a short filter reuses the previous frame's storage.
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn probability_change_with_short_filter() {
