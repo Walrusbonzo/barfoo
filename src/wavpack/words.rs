@@ -143,7 +143,7 @@ pub(super) const MOVES: [[(u32, u32); 3]; 4] = {
 /// The medians' next values for a sample of class `count`, the class's lowest value and its
 /// highest less that. Without branches: which class comes next can't be predicted.
 #[inline(always)]
-fn step(m: &mut [u32; 3], count: u32) -> (u32, u32) {
+pub(super) fn step(m: &mut [u32; 3], count: u32) -> (u32, u32) {
     let [a, b, c] = m.map(|m| m >> 4);
     let class = count.min(2);
     let max = select(class > 1, c, select(class > 0, b, a));
@@ -203,7 +203,7 @@ impl<'a> Words<'a> {
     /// Tops the cache up to 56 bits or more. Past the end it repeats the last bytes: `check`
     /// finds that out.
     #[inline(always)]
-    fn refill(&mut self) {
+    pub(super) fn refill(&mut self) {
         let at = self.at.min(self.bytes.len() - 8);
         let word = u64::from_le_bytes(self.bytes[at..at + 8].try_into().unwrap());
         self.cache |= word << self.left;
@@ -211,17 +211,38 @@ impl<'a> Words<'a> {
         self.left |= 56;
     }
     #[inline(always)]
-    fn consume(&mut self, n: u32) {
+    pub(super) fn consume(&mut self, n: u32) {
         self.cache >>= n;
         self.left -= n;
     }
     /// Whether everything used so far was in the bitstream.
-    fn check(&self) -> Result<()> {
+    pub(super) fn check(&self) -> Result<()> {
         ensure!(
             self.at * 8 - self.left as usize <= (self.bytes.len() - SLACK) * 8,
             "truncated WavPack bitstream"
         );
         Ok(())
+    }
+
+    /// The class of the next sample, one at a time: for hybrid blocks.
+    #[inline(always)]
+    pub(super) fn class(&mut self) -> Result<u32> {
+        if self.held == Some(0) {
+            self.held = None;
+            return Ok(0);
+        }
+        let mut ones = (!self.cache).trailing_zeros();
+        if ones >= 16 {
+            ensure!(ones == 16, "invalid WavPack unary code");
+            self.consume(17);
+            ones = self.run()?.wrapping_add(16);
+            self.refill();
+        } else {
+            self.consume(ones + 1);
+        }
+        let count = (ones >> 1).wrapping_add(self.held.unwrap_or(0));
+        self.held = Some(ones & 1);
+        Ok(count)
     }
 
     /// The next frames' residuals, for `N` channels.
@@ -294,7 +315,7 @@ impl<'a> Words<'a> {
     /// With both channels' first medians at the bottom, zeros come in runs. Whether this
     /// sample is one.
     #[cold]
-    fn silent(&mut self) -> Result<bool> {
+    pub(super) fn silent(&mut self) -> Result<bool> {
         if self.zeros != 0 {
             self.zeros -= 1;
         } else {
@@ -327,7 +348,7 @@ impl Writer {
             self.bits >>= 32;
         }
     }
-    fn run(&mut self, x: u32) {
+    pub fn run(&mut self, x: u32) {
         let n = 32 - x.leading_zeros();
         self.put(!0, n);
         self.put(0, 1);
@@ -352,7 +373,7 @@ impl Writer {
 /// The class `x` is in with these medians. Only the higher classes, two or three in a hundred,
 /// take a branch.
 #[inline(always)]
-fn class(m: &[u32; 3], x: u32) -> u32 {
+pub(super) fn class(m: &[u32; 3], x: u32) -> u32 {
     let [a, b, c] = m.map(|v| (v >> 4) + 1);
     let high = a.wrapping_add(b);
     let count = (x >= a) as u32 + (x >= high) as u32;
@@ -375,6 +396,12 @@ impl Entropy {
                 }
             }
         }
+        self.0 = medians.map(|median| Channel { median });
+    }
+    pub fn medians(&self) -> [[u32; 3]; 2] {
+        [self.0[0].median, self.0[1].median]
+    }
+    pub fn set_medians(&mut self, medians: [[u32; 3]; 2]) {
         self.0 = medians.map(|median| Channel { median });
     }
     pub fn metadata(&mut self, n: usize) -> Vec<u8> {

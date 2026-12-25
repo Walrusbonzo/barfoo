@@ -2,7 +2,9 @@
 //! Copyright (c) 1998 - 2025 David Bryant. See COPYING.WavPack.
 mod dsd;
 mod encode;
+mod hybrid;
 mod search;
+mod shaping;
 mod specs;
 pub use dsd::Encoder as DsdEncoder;
 pub use encode::Encoder;
@@ -27,6 +29,7 @@ const RATES: [u32; 15] = [
 const MONO: u32 = 4;
 const HYBRID: u32 = 8;
 const JOINT: u32 = 16;
+const CROSS: u32 = 32;
 
 const FLOAT: u32 = 128;
 const INT32: u32 = 256;
@@ -95,6 +98,29 @@ struct Header {
     flags: u32,
     crc: u32,
 }
+/// Where the first block mark in `file` is from `from` on, or without one before `end` how far it
+/// was looked for, and whether there is one.
+fn mark(file: &mut File, from: u64, end: u64) -> Result<(u64, bool)> {
+    let mut at = from;
+    file.seek(SeekFrom::Start(from))?;
+    let mut window = Vec::with_capacity(1 << 16);
+    while at < end {
+        // The last three bytes stay: a mark may lie across two reads.
+        let kept = window.len();
+        if file.take((1 << 16) - kept as u64).read_to_end(&mut window)? == 0 {
+            return Ok((at + kept as u64, false));
+        }
+        if let Some(i) = window.windows(4).position(|w| w == b"wvpk") {
+            at += i as u64;
+            return Ok((at, at < end));
+        }
+        let done = window.len().saturating_sub(3);
+        at += done as u64;
+        window.drain(..done);
+    }
+    Ok((at, false))
+}
+
 impl Header {
     /// The header at the file's position; None at the end of the audio.
     fn read(file: &mut File) -> Result<Option<Self>> {
@@ -176,6 +202,11 @@ impl Block {
         let (at, len) = self.fields[id];
         &self.data[at as usize..(at + len) as usize]
     }
+    /// A field that is a bitstream, with the bytes that must be readable after it.
+    fn bits(&self, id: usize) -> &[u8] {
+        let (at, len) = self.fields[id];
+        &self.data[at as usize..(at + len) as usize + words::SLACK]
+    }
     fn parse(h: &Header, data: &[u8]) -> Result<[(u32, u32); 64]> {
         let mut fields = [(0, 0); 64];
         let mut rest = data;
@@ -247,33 +278,62 @@ fn unpack<const N: usize>(
     Ok(crc)
 }
 
-fn decode_block(main: &Block, out: &mut [i32], stride: usize) -> Result<()> {
+/// Decodes a block of PCM into its channels' places in `out`. A hybrid one needs `rest`, its block
+/// of the correction file, to be lossless.
+fn decode_block(main: &Block, rest: Option<&Block>, out: &mut [i32], stride: usize) -> Result<()> {
     let h = &main.h;
     let f = h.flags;
     let n = main.coded();
-    let fields: [&[u8]; 64] = std::array::from_fn(|i| main.field(i));
+    let mut fields: [&[u8]; 64] = std::array::from_fn(|i| main.field(i));
+    let mut errors = [0; 2];
+    if f & HYBRID != 0 && h.raw[8..10] == [2, 4] {
+        // The first version had the noise shaping's state here.
+        for e in &mut errors[..n] {
+            *e = words::sample(&mut fields[4])?;
+        }
+    }
     let mut passes = Pass::parse(n, fields[2], fields[3], fields[4])?;
-    let mut words = {
-        let (at, len) = main.fields[10];
-        Words::new(n, fields[5], &main.data[at as usize..(at + len) as usize + words::SLACK])?
-    };
-    let crc = if n == 1 {
+    let mut words = Words::new(n, fields[5], main.bits(10))?;
+    let crc = if f & HYBRID != 0 {
+        let mut rate = hybrid::Rate::read(n, f, fields[6])?;
+        let rest = rest
+            .map(|b| {
+                fields[12] = b.field(12);
+                fields[44] = b.field(44);
+                anyhow::Ok(hybrid::Rest {
+                    words: if b.field(11).is_empty() { None } else { Some(Words::new(0, &[], b.bits(11))?) },
+                    shape: if f & hybrid::SHAPED != 0 { hybrid::Shape::read(n, b.field(7), errors)? } else { Default::default() },
+                })
+            })
+            .transpose()?;
+        let unpack = if n == 1 { hybrid::unpack::<1> } else { hybrid::unpack::<2> };
+        unpack(&mut words, &mut rate, rest, &mut passes, f, h.frames, out, stride)?
+    } else if n == 1 {
         unpack::<1>(&mut words, &mut passes, h, out, stride)?
     } else {
         unpack::<2>(&mut words, &mut passes, h, out, stride)?
     };
     ensure!(
-        crc == h.crc,
+        crc == rest.map_or(h.crc, |b| b.h.crc),
         "WavPack PCM checksum mismatch at sample {}",
         h.index
     );
     let shift = (f >> 13) & 31;
     let bits = ((f & 3) + 1) * 8;
-    let [sent, zeros, ones, dups] = if f & INT32 != 0 {
+    let info = if f & INT32 != 0 {
         <[u8; 4]>::try_from(fields[9])?.map(|x| (x & 31) as u32)
     } else {
         [0; 4]
     };
+    if f & HYBRID != 0 && rest.is_none() {
+        let out = &mut out[..h.frames * stride - (stride - h.channels())];
+        hybrid::finish(out, n, stride, bits / 8, shift, info);
+        if f & FALSE_STEREO != 0 {
+            out.chunks_mut(stride).for_each(|v| v[1] = v[0]);
+        }
+        return Ok(());
+    }
+    let [sent, zeros, ones, dups] = info;
     let new = !fields[44].is_empty();
     let mut ext = fields[if new { 44 } else { 12 }];
     let expected = if ext.is_empty() {
@@ -387,6 +447,92 @@ fn decode_dsd(b: &Block, out: &mut [u8], stride: usize, plain: &mut Vec<u8>) -> 
     Ok(())
 }
 
+/// Where a file's correction file would be: beside it, with a `c` more to its name.
+pub fn correction(path: &str) -> String {
+    format!("{path}{}", if path.ends_with('V') { 'C' } else { 'c' })
+}
+
+/// The correction file beside a .wv file, where there is one.
+pub fn existing_correction(path: &str) -> Option<String> {
+    path.to_ascii_lowercase().ends_with(".wv").then(|| correction(path)).filter(|c| crate::vfs::exists(c))
+}
+
+/// A correction file being read, along with its .wv file.
+struct Correction {
+    file: File,
+    /// Where its next block should be.
+    pos: u64,
+    /// A block that was read, for one still to come.
+    held: Option<Block>,
+}
+impl Correction {
+    fn open(path: &str) -> Option<Self> {
+        let file = File::open(correction(path)).ok()?;
+        Some(Self { file, pos: 0, held: None })
+    }
+    /// The block that goes with the one that has the header `h`.
+    fn matching(&mut self, h: &Header) -> Option<Block> {
+        // Several streams' blocks have the same number: they come in order, the first and the
+        // last of them marked.
+        let order = |h: &Header| (h.flags & LAST != 0) as i32 - (h.flags & FIRST != 0) as i32;
+        loop {
+            let b = match self.held.take() {
+                Some(b) => b,
+                None => {
+                    let read = self.file.seek(SeekFrom::Start(self.pos)).map_err(Into::into).and_then(|_| Block::read(&mut self.file, self.pos));
+                    match read {
+                        Ok(b) => b?,
+                        Err(_) => {
+                            let found;
+                            (self.pos, found) = mark(&mut self.file, self.pos + 4, u64::MAX).ok()?;
+                            if !found {
+                                return None;
+                            }
+                            continue;
+                        }
+                    }
+                }
+            };
+            self.pos = b.end();
+            if b.h.frames == 0 || b.h.index < h.index {
+                continue;
+            }
+            let same = b.h.index == h.index && b.h.frames == h.frames;
+            if same && b.h.flags == h.flags {
+                return Some(b);
+            }
+            if !(same && order(&b.h) < order(h)) {
+                self.held = Some(b);
+                return None;
+            }
+        }
+    }
+    /// Goes to somewhere before the blocks with the number `index`.
+    fn seek(&mut self, index: u64) -> Result<()> {
+        self.held = None;
+        let (mut low, mut high) = (0, self.file.seek(SeekFrom::End(0))?);
+        while high - low > 1 << 18 {
+            let middle = low + (high - low) / 2;
+            // Its first block from there on that has any audio.
+            let mut at = middle;
+            let found = loop {
+                let (start, true) = mark(&mut self.file, at, high)? else { break None };
+                self.file.seek(SeekFrom::Start(start))?;
+                match Header::read(&mut self.file) {
+                    Ok(Some(h)) if h.frames != 0 => break Some((start, h.index)),
+                    _ => at = start + 4,
+                }
+            };
+            match found {
+                Some((start, number)) if number < index => low = start,
+                _ => high = middle,
+            }
+        }
+        self.pos = low;
+        Ok(())
+    }
+}
+
 /// Silence for lost audio is given in pieces of at most this many frames.
 const SILENCE: u64 = 65_536;
 
@@ -418,10 +564,13 @@ pub struct Decoder {
     /// Frames at which something was wrong since `damage` was last called.
     damaged: Vec<u64>,
     pub(super) storage: u32,
+    /// Whether the audio is lossy, but for what the correction file gives back.
+    hybrid: bool,
+    correction: Option<Correction>,
 }
 
 impl Decoder {
-    /// None for what this decoder doesn't do (hybrid, floating point, older versions).
+    /// None for what this decoder doesn't do (floating point, versions before 4).
     pub fn open(path: &str) -> Result<Option<Self>> {
         let mut file = File::open(path)?;
         let mut magic = [0; 4];
@@ -454,11 +603,13 @@ impl Decoder {
             skip: 0,
             damaged: Vec::new(),
             storage: 0,
+            hybrid: false,
+            correction: None,
         };
         // Whatever comes first says what the file is.
         let block = loop {
             let b = d.block()?.context("no WavPack audio")?;
-            if b.h.flags & (FLOAT | HYBRID) != 0 {
+            if b.h.flags & FLOAT != 0 {
                 return Ok(None);
             }
             if b.h.frames != 0 && b.h.flags & FIRST != 0 {
@@ -498,6 +649,15 @@ impl Decoder {
         let named = (0..32).filter(|i| mask >> i & 1 != 0);
         d.fmt.chmap = named.chain(std::iter::repeat(-1)).take(channels).collect();
         d.fmt.channels = channels as u16;
+        d.hybrid = h.flags & HYBRID != 0 && !d.is_dsd;
+        if d.hybrid {
+            // One that doesn't belong to this file is as good as none.
+            d.correction = Correction::open(path).and_then(|mut c| {
+                let b = c.matching(h)?;
+                c.held = Some(b);
+                Some(c)
+            });
+        }
         d.storage = (h.flags & 3) + 1;
         d.fmt.bits = if d.is_dsd { 1 } else { (d.storage.max(2) * 8) as u8 };
         d.total = h.total().filter(|_| h.index == 0);
@@ -510,6 +670,10 @@ impl Decoder {
     }
     pub fn duration(&self) -> Option<f64> {
         self.total.map(|n| n as f64 / self.fmt.rate as f64)
+    }
+    /// Whether this is what was encoded: not for hybrid files without their correction file.
+    pub fn is_lossless(&self) -> bool {
+        !self.hybrid || self.correction.is_some()
     }
     /// All frames of the file, when it says.
     pub fn frames(&self) -> Option<u64> {
@@ -605,25 +769,9 @@ impl Decoder {
     }
     /// Moves `pos` to the first block mark from `from` on. False when there is none before `end`.
     fn resync(&mut self, from: u64, end: u64) -> Result<bool> {
-        self.pos = from;
-        self.file.seek(SeekFrom::Start(from))?;
-        let mut window = Vec::with_capacity(1 << 16);
-        while self.pos < end {
-            // The last three bytes stay: a mark may lie across two reads.
-            let kept = window.len();
-            if (&mut self.file).take((1 << 16) - kept as u64).read_to_end(&mut window)? == 0 {
-                self.pos += window.len() as u64;
-                return Ok(false);
-            }
-            if let Some(i) = window.windows(4).position(|w| w == b"wvpk") {
-                self.pos += i as u64;
-                return Ok(self.pos < end);
-            }
-            let done = window.len().saturating_sub(3);
-            self.pos += done as u64;
-            window.drain(..done);
-        }
-        Ok(false)
+        let found;
+        (self.pos, found) = mark(&mut self.file, from, end)?;
+        Ok(found)
     }
 
     pub fn read(&mut self) -> Result<bool> {
@@ -712,7 +860,8 @@ impl Decoder {
                 "misaligned WavPack block"
             );
             ensure!(
-                h.flags & (HYBRID | FLOAT) == 0
+                h.flags & FLOAT == 0
+                    && (h.flags & HYBRID != 0) == self.hybrid
                     && (h.flags & DSD != 0) == self.is_dsd
                     && (h.flags & 3) + 1 == self.storage,
                 "WavPack format changed"
@@ -729,7 +878,16 @@ impl Decoder {
                     self.pool.put(done);
                 }
             } else {
-                decode_block(&b, &mut self.data[offset..], channels)?;
+                let out = &mut self.data[offset..];
+                let rest = self.correction.as_mut().map(|c| c.matching(&b.h));
+                let exact = matches!(&rest, Some(Some(rest)) if decode_block(&b, Some(rest), out, channels).is_ok());
+                if !exact {
+                    // Without its corrections it is still there, if only as the .wv file has it.
+                    decode_block(&b, None, out, channels)?;
+                    if rest.is_some() {
+                        self.damaged.push(self.next);
+                    }
+                }
             }
             offset += b.h.channels();
             if b.h.flags & LAST != 0 {
@@ -795,6 +953,9 @@ impl Decoder {
             }
             from = self.pos + 32 + h.size as u64;
         }
+        if let Some(c) = &mut self.correction {
+            c.seek(self.first + self.next)?;
+        }
         Ok(())
     }
 }
@@ -815,9 +976,12 @@ pub enum Order {
     Dsf { msb: bool },
 }
 
-/// None without an MD5, or for a file this decoder doesn't take.
+/// None without an MD5, for a file this decoder doesn't take, and for one that is lossy.
 pub fn stored_md5(path: &str) -> Option<StoredMd5> {
     let d = Decoder::open(path).ok()??;
+    if !d.is_lossless() {
+        return None;
+    }
     let mut order = if d.is_dsd { Order::Dff } else { Order::Pcm(d.storage as u8 * 8) };
     let mut file = File::open(path).ok()?;
     let mut at = 0;

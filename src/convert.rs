@@ -78,6 +78,17 @@ pub const LAYOUTS: [(&str, &[i32]); 5] = [
 pub const RATES: [u32; 8] = [44100, 48000, 88200, 96000, 176400, 192000, 352800, 384000];
 pub const BITS: [u8; 3] = [16, 24, 32];
 
+/// WavPack's hybrid mode: a lossy file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Hybrid {
+    /// For two channels.
+    pub kbps: u32,
+    /// Also a correction file (.wvc), which makes it lossless.
+    pub correction: bool,
+}
+/// The bitrates offered for it.
+pub const HYBRID_KBPS: [u32; 6] = [196, 256, 320, 384, 512, 1024];
+
 /// ReplayGain applied to the audio before it reaches the encoder, from the source's tags.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum InputGain {
@@ -103,6 +114,8 @@ pub enum OutputScan {
 pub struct Settings {
     pub codec: Codec,
     pub quality: usize,
+    /// For WavPack. None: lossless.
+    pub hybrid: Option<Hybrid>,
     /// None: as the source.
     pub bits: Option<u8>,
     pub rate: Option<u32>,
@@ -723,7 +736,7 @@ impl StreamKind {
         };
         let rate = Self::rate(fmt.rate);
         Settings {
-            codec, quality, bits: Some(16), rate, layout: Some(1), foobar_downmix: false, folder: None,
+            codec, quality, hybrid: None, bits: Some(16), rate, layout: Some(1), foobar_downmix: false, folder: None,
             pattern: String::new(), overwrite: false, input_gain: InputGain::Off, prevent_clipping: true,
             scan_output: OutputScan::Off,
         }
@@ -795,9 +808,21 @@ fn encode_wavpack(dec: &mut Decoder, pump: &mut Pump, s: &Settings, fields: &Fie
         _ => &pump.layout,
     };
     let mut enc = crate::wavpack::Encoder::new(file, layout, channel_mask(layout), bits, pump.rate, s.quality)?;
+    if let Some(h) = s.hybrid {
+        let exact = correction(tmp);
+        let exact = h.correction.then(|| std::fs::File::create(&exact).with_context(|| format!("create {}", exact.display()))).transpose()?;
+        enc = enc.hybrid(h.kbps * layout.len() as u32 / 2, exact);
+    }
     pump.run(dec, &mut |samples| enc.write(samples), cancel, progress)?;
     enc.finish()?;
     tag_wavpack(fields, tmp)
+}
+
+/// The correction file that goes with a .wv file.
+fn correction(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push("c");
+    name.into()
 }
 
 fn tag_wavpack(fields: &Fields, tmp: &Path) -> Result<()> {
@@ -810,7 +835,7 @@ fn tag_wavpack(fields: &Fields, tmp: &Path) -> Result<()> {
 
 /// Whether the settings leave the audio as it is.
 fn unchanged(s: &Settings) -> bool {
-    s.bits.is_none() && s.rate.is_none() && s.layout.is_none() && s.input_gain == InputGain::Off
+    s.hybrid.is_none() && s.bits.is_none() && s.rate.is_none() && s.layout.is_none() && s.input_gain == InputGain::Off
 }
 
 /// Write a track's DSD to the file `tmp` as DSD in WavPack. `progress` gets the seconds done.
@@ -851,6 +876,11 @@ fn convert(t: &Track, s: &Settings, taken: &std::sync::Mutex<HashSet<PathBuf>>, 
     if out.exists() && !s.overwrite {
         bail!("{} already exists (skipped)", out.display());
     }
+    let wavpack = s.codec == Codec::WavPack;
+    let exact = wavpack && s.hybrid.is_some_and(|h| h.correction);
+    if exact && correction(&out).exists() && !s.overwrite {
+        bail!("{} already exists (skipped)", correction(&out).display());
+    }
     let dir = out.parent().context("no output folder")?;
     std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
     // Numbered, so that no two conversions running at once ever write the same one.
@@ -868,8 +898,22 @@ fn convert(t: &Track, s: &Settings, taken: &std::sync::Mutex<HashSet<PathBuf>>, 
         }
     };
     let place = |made: Result<()>| -> Result<()> {
+        // The correction file first: the other one is good without it, but not the other way round.
+        let made = made.and_then(|()| {
+            if exact {
+                let to = correction(&out);
+                std::fs::rename(correction(&tmp), &to).with_context(|| format!("move into place: {}", to.display()))?;
+            } else if wavpack && out.exists() {
+                // Of the file that is replaced.
+                let _ = std::fs::remove_file(correction(&out));
+            }
+            Ok(())
+        });
         if let Err(e) = made {
             let _ = std::fs::remove_file(&tmp);
+            if exact {
+                let _ = std::fs::remove_file(correction(&tmp));
+            }
             return Err(e);
         }
         if let Err(e) = std::fs::rename(&tmp, &out) {
@@ -879,7 +923,7 @@ fn convert(t: &Track, s: &Settings, taken: &std::sync::Mutex<HashSet<PathBuf>>, 
         progress(1.0);
         Ok(())
     };
-    if s.codec == Codec::WavPack && unchanged(s) {
+    if wavpack && unchanged(s) {
         if let Some(mut dsd) = crate::dsdsrc::Dsd::open(t)? {
             place(encode_dsd(&mut dsd, s, &fields, &tmp, cancel, &report))?;
             return Ok((out, "kept as DSD".into()));
@@ -1016,7 +1060,7 @@ mod tests {
             e.finish().unwrap();
             let t = Track { path: source.to_string_lossy().into_owned(), title: "b".into(), duration: 1.13, ..Default::default() };
             let s = Settings {
-                codec: Codec::Flac, quality: 8, bits: None, rate: None, layout: None, foobar_downmix: false, folder: Some(dir.join("out")),
+                codec: Codec::Flac, quality: 8, hybrid: None, bits: None, rate: None, layout: None, foobar_downmix: false, folder: Some(dir.join("out")),
                 pattern: "%title%".into(), overwrite: true, input_gain: InputGain::Off, prevent_clipping: true, scan_output: OutputScan::Off,
             };
             let (out, _) = convert(&t, &s, &Default::default(), &AtomicBool::new(false), &|_| {}).unwrap();
@@ -1075,7 +1119,7 @@ mod tests {
         let level = |data: &[i32]| (data.iter().step_by(2).map(|&v| (v as f64 / 2147483648.0).powi(2)).sum::<f64>() / (data.len() / 2) as f64).sqrt();
         for (codec, quality) in [(Codec::Mp3, 0), (Codec::Mp3, 5), (Codec::Aac, 1)] {
             let s = Settings {
-                codec, quality, bits: None, rate: None, layout: None, foobar_downmix: false, folder: Some(dir.join("out")),
+                codec, quality, hybrid: None, bits: None, rate: None, layout: None, foobar_downmix: false, folder: Some(dir.join("out")),
                 pattern: "%title%".into(), overwrite: true, input_gain: InputGain::Off, prevent_clipping: true, scan_output: OutputScan::Off,
             };
             let (out, notes) = convert(&t, &s, &Default::default(), &AtomicBool::new(false), &|_| {}).unwrap();

@@ -1,4 +1,4 @@
-//! Decoding: FLAC, lossless WavPack, MLP, TrueHD, DTS-HD Master Audio and DST with barfoo's own
+//! Decoding: FLAC, WavPack, MLP, TrueHD, DTS-HD Master Audio and DST with barfoo's own
 //! decoders, everything else with FFmpeg. Integer PCM is passed through untouched (left-justified
 //! in i32); only float-output codecs (lossy formats, DSD) are converted, and PCM above a rate
 //! limit (for DLNA).

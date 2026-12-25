@@ -1,6 +1,7 @@
-//! Lossless PCM block writer based on WavPack 5.9.0 pack.c and pack_utils.c.
+//! PCM block writer based on WavPack 5.9.0 pack.c and pack_utils.c.
 //! Copyright (c) 1998 - 2025 David Bryant. See COPYING.WavPack.
 use super::{
+    hybrid::{State, Wanted},
     search::Search,
     words::{Entropy, Writer},
     Pass, CHECKSUM, FALSE_STEREO, FIRST, INT32, JOINT, LAST, MONO,
@@ -40,7 +41,7 @@ fn wav_header(channels: u16, rate: u32, bits: u8, mask: u32, frames: u64) -> Vec
 
 pub(super) fn field(block: &mut Vec<u8>, id: u8, data: &[u8]) {
     let words = data.len().div_ceil(2);
-    let large = words > 255 || matches!(id, 10 | 12 | 14);
+    let large = words > 255 || matches!(id, 10 | 11 | 12 | 14);
     block.push(id | ((data.len() as u8 & 1) << 6) | if large { 128 } else { 0 });
     block.extend_from_slice(&words.to_le_bytes()[..if large { 3 } else { 1 }]);
     block.extend_from_slice(data);
@@ -50,7 +51,11 @@ pub(super) fn field(block: &mut Vec<u8>, id: u8, data: &[u8]) {
 }
 #[inline(never)]
 pub(super) fn seal(block: &mut Vec<u8>, total: u64) {
-    let size = (block.len() - 2) as u32;
+    close(block, total, false)
+}
+/// `seal`, in hybrid files with a checksum of 16 bits.
+fn close(block: &mut Vec<u8>, total: u64, short: bool) {
+    let size = (block.len() - if short { 4 } else { 2 }) as u32;
     block[4..8].copy_from_slice(&size.to_le_bytes());
     if total == 0 {
         block[12..16].fill(255);
@@ -59,7 +64,11 @@ pub(super) fn seal(block: &mut Vec<u8>, total: u64) {
         block[12..16].copy_from_slice(&((total % u32::MAX as u64) as u32).to_le_bytes());
     }
     let sum = super::sum_words(u32::MAX, block);
-    field(block, 47, &sum.to_le_bytes());
+    if short {
+        field(block, 47, &((sum ^ (sum >> 16)) as u16).to_le_bytes());
+    } else {
+        field(block, 47, &sum.to_le_bytes());
+    }
 }
 pub(super) fn header(index: u64, frames: usize, flags: u32, crc: u32) -> Vec<u8> {
     let mut b = b"wvpk".to_vec();
@@ -109,15 +118,19 @@ pub(super) fn layout_field(channels: usize, mask: u32) -> Option<Vec<u8>> {
     })
 }
 
+/// The most predictors that keep any audio's residuals small enough.
+pub(super) const SAFE: usize = 5;
+
 #[derive(Default)]
-struct Stream {
-    channels: usize,
-    passes: Vec<Pass>,
-    search: Search,
-    entropy: Entropy,
-    joint: bool,
-    shift: u32,
-    mono: bool,
+pub(super) struct Stream {
+    pub(super) channels: usize,
+    pub(super) passes: Vec<Pass>,
+    pub(super) search: Search,
+    pub(super) entropy: Entropy,
+    pub(super) joint: bool,
+    pub(super) shift: u32,
+    pub(super) mono: bool,
+    pub(super) hybrid: State,
     /// The last block's memory.
     block: Vec<u8>,
 }
@@ -125,7 +138,7 @@ struct Stream {
 // Strip redundant low bits, then store any remaining precision above
 // 24 bits in a separate stream, with its own checksum.
 #[inline(never)]
-fn split(data: &mut [[i32; 2]], n: usize, bits: u8) -> (u32, [u8; 4], Vec<u8>) {
+pub(super) fn split(data: &mut [[i32; 2]], n: usize, bits: u8) -> (u32, [u8; 4], Vec<u8>) {
     let (mut mag, mut any, mut all, mut diff) = (0u32, 0u32, !0u32, 0u32);
     for frame in data.iter() {
         for &x in &frame[..n] {
@@ -181,7 +194,53 @@ fn split(data: &mut [[i32; 2]], n: usize, bits: u8) -> (u32, [u8; 4], Vec<u8>) {
     (mag - sent, info, ext)
 }
 
+/// The size that residuals must stay under, for samples of `mag` bits, without their sign.
+pub(super) fn limit(mag: u32) -> u32 {
+    if mag >= 16 { 1 << 28 } else { 1 << 20 }
+}
+fn too_large(residuals: &[[i32; 2]], mag: u32) -> bool {
+    residuals.iter().flatten().any(|v| (v ^ (v >> 31)) as u32 >= limit(mag))
+}
+
+/// The fields that say what the audio is.
+pub(super) fn general(b: &mut Vec<u8>, flags: u32, index: u64, enc: &Format) {
+    if enc.rate_code == 15 {
+        field(b, 39, &enc.rate.to_le_bytes()[..3]);
+    }
+    if flags & FIRST != 0 {
+        if let Some(layout) = layout_field(enc.channels, enc.mask) {
+            field(b, 13, &layout);
+        }
+        if index == 0 {
+            let mode = [2, 0, 8, 24, 8, 24][enc.quality];
+            let mut config = vec![mode, 0, 8];
+            if let Some(w) = &enc.hybrid {
+                let more = w.config();
+                config[0] |= more[0];
+                config[1] |= more[1];
+            }
+            if enc.quality >= 4 {
+                config[2] |= 2;
+                config.push(if enc.quality == 4 { 1 } else { 4 });
+            }
+            field(b, 37, &config);
+        }
+        field(b, 42, &[]);
+    }
+}
+
 impl Stream {
+    /// A block's header, and in the file's first block what goes before everything else.
+    pub(super) fn begin(&mut self, index: u64, frames: usize, flags: u32, enc: &Format) -> Vec<u8> {
+        let mut b = std::mem::take(&mut self.block);
+        b.clear();
+        b.extend(header(index, frames, flags, 0));
+        if index == 0 && flags & FIRST != 0 {
+            field(&mut b, 40, b"wav");
+            field(&mut b, 33, &wav_header(enc.channels as u16, enc.rate, enc.bits, enc.mask, 0));
+        }
+        b
+    }
     #[inline(never)]
     fn pack(
         &mut self,
@@ -221,7 +280,7 @@ impl Stream {
         self.mono = n == 1;
         let mut residual = None;
         if reset || enc.quality >= 4 {
-            let (passes, samples, joint) = self.search.choose(data, n, enc.quality, mag, reset, md5);
+            let (passes, samples, joint) = self.search.choose(data, n, enc.quality, mag, reset, false, md5);
             if reset || joint != self.joint || enc.quality == 5 {
                 self.entropy.scan(&samples, n);
             }
@@ -229,24 +288,16 @@ impl Stream {
             self.joint = joint;
             // Extra modes and 32-bit PCM train afresh on every block. Only
             // the other modes need to rerun the passes to carry state forward.
-            if enc.quality >= 4 || enc.bits == 32 {
+            // Where some are too large it is done again below.
+            if enc.quality >= 4 || enc.bits == 32 && !(self.passes.len() > SAFE && too_large(&samples, mag)) {
                 residual = Some(samples);
             }
         }
         if self.joint {
             flags |= JOINT;
         }
-        let mut b = std::mem::take(&mut self.block);
-        b.clear();
-        b.extend(header(index, data.len(), flags, crc));
-        if index == 0 && flags & FIRST != 0 {
-            field(&mut b, 40, b"wav");
-            field(
-                &mut b,
-                33,
-                &wav_header(enc.channels as u16, enc.rate, enc.bits, enc.mask, 0),
-            );
-        }
+        let mut b = self.begin(index, data.len(), flags, enc);
+        b[28..32].copy_from_slice(&crc.to_le_bytes());
         let mut metadata = Pass::metadata(&mut self.passes, n);
         if let Some(samples) = residual {
             *data = samples;
@@ -257,15 +308,16 @@ impl Stream {
                     v[1] += v[0] >> 1;
                 }
             }
-            let backup = (self.passes.len() > 5).then(|| (self.passes.clone(), data.clone()));
+            let backup = (self.passes.len() > SAFE).then(|| (self.passes.clone(), data.clone()));
             Pass::forward_all(&mut self.passes, data, n, md5);
             if let Some((mut passes, mut input)) = backup {
-                let limit = if mag >= 16 { 1 << 28 } else { 1 << 20 };
-                if data.iter().flatten().any(|v| v.unsigned_abs() >= limit) {
-                    passes.truncate(5);
+                if too_large(data, mag) {
+                    let more = passes.split_off(SAFE);
                     metadata = Pass::metadata(&mut passes, n);
                     Pass::forward_all(&mut passes, &mut input, n, md5);
                     *data = input;
+                    // The others begin afresh with the next block.
+                    passes.extend(more.iter().map(Pass::cleared));
                     self.passes = passes;
                 }
             }
@@ -277,24 +329,7 @@ impl Stream {
         if flags & INT32 != 0 {
             field(&mut b, 9, &info);
         }
-        if enc.rate_code == 15 {
-            field(&mut b, 39, &enc.rate.to_le_bytes()[..3]);
-        }
-        if flags & FIRST != 0 {
-            if let Some(layout) = layout_field(enc.channels, enc.mask) {
-                field(&mut b, 13, &layout);
-            }
-            if index == 0 {
-                let mode = [2, 0, 8, 24, 8, 24][enc.quality];
-                let mut config = vec![mode, 0, 8];
-                if enc.quality >= 4 {
-                    config[2] |= 2;
-                    config.push(if enc.quality == 4 { 1 } else { 4 });
-                }
-                field(&mut b, 37, &config);
-            }
-            field(&mut b, 42, &[]);
-        }
+        general(&mut b, flags, index, enc);
         let words = self.entropy.encode(data, n);
         field(&mut b, 10, &words);
         self.entropy.done_with(words);
@@ -305,13 +340,14 @@ impl Stream {
     }
 }
 
-struct Format {
-    channels: usize,
+pub(super) struct Format {
+    pub(super) channels: usize,
     mask: u32,
-    bits: u8,
-    rate: u32,
+    pub(super) bits: u8,
+    pub(super) rate: u32,
     rate_code: u32,
-    quality: usize,
+    pub(super) quality: usize,
+    hybrid: Option<Wanted>,
 }
 pub struct Encoder {
     out: BufWriter<File>,
@@ -321,6 +357,11 @@ pub struct Encoder {
     block: usize,
     index: u64,
     first: Vec<u8>,
+    /// The correction file, and its first block.
+    exact: Option<BufWriter<File>>,
+    first_exact: Vec<u8>,
+    /// How long hybrid blocks have been.
+    average: u32,
     hash: Md5,
     /// A group's audio as it is hashed.
     raw: Vec<u8>,
@@ -365,16 +406,27 @@ impl Encoder {
                 rate,
                 rate_code,
                 quality: quality.min(5),
+                hybrid: None,
             },
             streams,
             buffer: Vec::new(),
             block,
             index: 0,
             first: Vec::new(),
+            exact: None,
+            first_exact: Vec::new(),
+            average: block as u32,
             hash: Md5::new(),
             raw: Vec::new(),
             data: Vec::new(),
         })
+    }
+    /// Makes a hybrid file: lossy, at about `kbps` for all channels, and with `exact` a correction
+    /// file that makes it lossless.
+    pub fn hybrid(mut self, kbps: u32, exact: Option<File>) -> Self {
+        self.fmt.hybrid = Some(Wanted::new(kbps, self.fmt.rate, self.fmt.channels, exact.is_some()));
+        self.exact = exact.map(BufWriter::new);
+        self
     }
     pub fn write(&mut self, samples: &[i32]) -> Result<()> {
         ensure!(
@@ -389,9 +441,13 @@ impl Encoder {
     }
     fn group(&mut self, frames: usize) -> Result<()> {
         let fmt = &self.fmt;
-        let len = frames * fmt.channels;
-        let pcm = &self.buffer[..len];
-        super::pcm_bytes(pcm, fmt.bits as usize / 8, &mut self.raw);
+        // Hybrid blocks can come out shorter.
+        let mut frames = frames;
+        let mut pcm = &self.buffer[..frames * fmt.channels];
+        self.raw.clear();
+        if fmt.hybrid.is_none() {
+            super::pcm_bytes(pcm, fmt.bits as usize / 8, &mut self.raw);
+        }
         // Hashed while the predictors run, and what is left then after the streams.
         let mut md5 = self.hash.defer(&self.raw);
         let mut offset = 0;
@@ -415,27 +471,44 @@ impl Encoder {
                     [v[offset] >> down, second]
                 }));
             }
-            let mut b = stream.pack(&mut data, flags, fmt, self.index, &mut md5);
+            let mut b = if let Some(wanted) = &fmt.hybrid {
+                let (b, exact) = stream.pack_hybrid(&mut data, flags, fmt, wanted, self.index, self.average);
+                if let (Some(mut b), Some(out)) = (exact, &mut self.exact) {
+                    if self.index == 0 && offset == 0 {
+                        self.first_exact = b.clone();
+                    }
+                    close(&mut b, 0, true);
+                    out.write_all(&b)?;
+                }
+                frames = data.len();
+                pcm = &pcm[..frames * fmt.channels];
+                b
+            } else {
+                stream.pack(&mut data, flags, fmt, self.index, &mut md5)
+            };
             self.data = data;
             if self.index == 0 && offset == 0 {
                 self.first = b.clone();
             }
-            seal(&mut b, 0);
+            close(&mut b, 0, fmt.hybrid.is_some());
             self.out.write_all(&b)?;
             stream.block = b;
             offset += stream.channels;
         }
+        drop(md5);
+        if fmt.hybrid.is_some() {
+            super::pcm_bytes(pcm, fmt.bits as usize / 8, &mut self.raw);
+            self.hash.update(&self.raw);
+        }
+        self.average = (self.average * 7 + frames as u32 + 4) >> 3;
         self.index += frames as u64;
-        self.buffer.drain(..len);
+        self.buffer.drain(..frames * self.fmt.channels);
         Ok(())
     }
     pub fn finish(mut self) -> Result<()> {
-        let left = self.buffer.len() / self.fmt.channels;
-        if left > self.block {
-            self.group(left / 2)?;
-        }
-        if !self.buffer.is_empty() {
-            self.group(self.buffer.len() / self.fmt.channels)?;
+        while !self.buffer.is_empty() {
+            let left = self.buffer.len() / self.fmt.channels;
+            self.group(if left > self.block { left / 2 } else { left })?;
         }
         ensure!(
             self.index > 0 && self.index < 256 * u32::MAX as u64,
@@ -457,9 +530,16 @@ impl Encoder {
             self.index,
         );
         self.first[start..start + wrapper.len()].copy_from_slice(&wrapper);
-        seal(&mut self.first, self.index);
+        let short = fmt.hybrid.is_some();
+        close(&mut self.first, self.index, short);
         self.out.write_all(&self.first)?;
         self.out.flush()?;
+        if let Some(out) = &mut self.exact {
+            out.rewind()?;
+            close(&mut self.first_exact, self.index, short);
+            out.write_all(&self.first_exact)?;
+            out.flush()?;
+        }
         Ok(())
     }
 }

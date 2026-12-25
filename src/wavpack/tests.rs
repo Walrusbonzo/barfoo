@@ -23,6 +23,22 @@ impl Fixture {
         }
         encoder.finish().unwrap();
     }
+    fn correction(&self) -> String {
+        super::correction(self.0.to_str().unwrap())
+    }
+    /// At `kbps` for all channels, 48 kHz.
+    fn hybrid(&self, samples: &[i32], layout: &[i32], bits: u8, quality: usize, kbps: u32, exact: bool) {
+        let mask = layout.iter().fold(0, |m, &i| m | 1 << i);
+        let _ = fs::remove_file(self.correction());
+        let file = |name: &str| File::create(name).unwrap();
+        let mut e = Encoder::new(file(self.0.to_str().unwrap()), layout, mask, bits, 48000, quality)
+            .unwrap()
+            .hybrid(kbps, exact.then(|| file(&self.correction())));
+        for part in samples.chunks(997 * layout.len()) {
+            e.write(part).unwrap();
+        }
+        e.finish().unwrap();
+    }
     fn open(&self) -> Decoder {
         Decoder::open(self.0.to_str().unwrap()).unwrap().unwrap()
     }
@@ -30,6 +46,7 @@ impl Fixture {
 impl Drop for Fixture {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.0);
+        let _ = fs::remove_file(self.correction());
     }
 }
 
@@ -115,7 +132,7 @@ fn damage_and_fallback() {
     let file = Fixture::new("wv-damage");
     file.encode(&[0; 100], &[2], 16, 1);
     let mut bytes = fs::read(&file.0).unwrap();
-    for flag in [super::HYBRID, super::FLOAT] {
+    for flag in [super::FLOAT] {
         let mut copy = bytes.clone();
         copy[24..28].copy_from_slice(&flag.to_le_bytes());
         // The checksum is the block's last four bytes, after a field header of two.
@@ -633,4 +650,148 @@ fn dsd_damaged_together_as_one_by_one() {
 #[test]
 fn dsd_encoders_agree() {
     super::dsd::tests_agree(&dsd(60_000, 2));
+}
+
+/// Tones that come and go over some noise, with silence, and both channels alike for a while.
+fn music(frames: usize, channels: usize, bits: u8) -> Vec<i32> {
+    let mut x = 1u32;
+    // Whole numbers only, so that they are the same everywhere.
+    let wave = |i: usize, period: i64| {
+        let at = i as i64 % period * 4 - 2 * period;
+        (2 * at.abs() - 2 * period) * 4096 / period
+    };
+    let mut out = Vec::new();
+    for i in 0..frames {
+        for c in 0..channels {
+            x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+            let c = if (30_000..40_000).contains(&i) { 0 } else { c };
+            let loud = 1 + (i / 700 % 13) as i64;
+            let noise = if c == 0 && (30_000..40_000).contains(&i) { 0 } else { (x >> 20) as i64 - 2048 };
+            let v = wave(i, 440 + 7 * c as i64) * 3 + wave(i, 53) * loud / 6 + wave(i + c, 11) / 5 + noise * loud / 9;
+            let v = if (20_000..24_000).contains(&i) { 0 } else { v };
+            out.push(((v << 16) as i32) >> (32 - bits) << (32 - bits));
+        }
+    }
+    out
+}
+
+/// What barfoo's hybrid files are is what WavPack 5.9.0 makes of the same samples with
+/// `-b320 -c` and the mode's letters, but for the total length that it writes into every block.
+#[test]
+fn reference_hybrid() {
+    use md5::{Digest, Md5};
+    let golden = [
+        ["18af3cea458b7b6b25232bb603dc459c", "cc2346401aaf97f260580a2afe3f2433"],
+        ["a908881e34acac31fe6a8c288daf710a", "011e653f5f6691b861500d96db5839a0"],
+        ["6f1e3b7d7a598e8bd2555e12febdf0b6", "ec8f0b02076e916592726c9b70626ea2"],
+        ["430e581f79892cdefdb7bc2262cca336", "e5733fb1385f0a72655d5d8afe3cd83e"],
+        ["ef72f0ad7bcd393e10188bd37c55c71b", "8addb1ddccbd667f2164f1a4b996b3ec"],
+        ["6ce11e81c83a09b471165417c1a58479", "5bd8bd2541d68d2637094b70737ee749"],
+    ];
+    let samples = music(60_000, 2, 16);
+    let file = Fixture::new("wv-hybrid");
+    for (q, expected) in golden.iter().enumerate() {
+        file.hybrid(&samples, &[0, 1], 16, q, 320, true);
+        let sums = [file.0.to_str().unwrap(), &file.correction()].map(|f| format!("{:x}", Md5::digest(fs::read(f).unwrap())));
+        assert_eq!(sums, *expected, "preset {q}");
+    }
+}
+
+#[test]
+fn hybrid_files_come_back() {
+    let file = Fixture::new("wv-hybrid-back");
+    for (bits, layout, kbps) in [(8, &[2][..], 100), (16, &[0, 1], 200), (24, &[0, 1, 2, 3, 4, 5], 900), (32, &[0, 1], 500)] {
+        for quality in [1, 4] {
+            let samples = music(45_000, layout.len(), bits);
+            let read = || {
+                let mut d = file.open();
+                let mut got = Vec::new();
+                while d.read().unwrap() {
+                    got.append(&mut d.data);
+                }
+                assert!(d.damage().is_empty());
+                (got, d.is_lossless())
+            };
+            file.hybrid(&samples, layout, bits, quality, kbps, true);
+            assert!(read() == (samples.clone(), true), "{bits} bits, quality {quality}");
+            assert!(super::stored_md5(file.0.to_str().unwrap()).is_some());
+            let both = [file.0.to_str().unwrap(), &file.correction()].map(|f| fs::metadata(f).unwrap().len());
+            assert!(both[0] < both[1] * 6 && both[0] < samples.len() as u64 * bits as u64 / 8 / 2);
+            // Without its corrections it is about the same.
+            fs::remove_file(file.correction()).unwrap();
+            let about = |(got, lossless): (Vec<i32>, bool)| {
+                assert!(!lossless && got.len() == samples.len() && got != samples);
+                let size = |v: f64| v * v;
+                let noise: f64 = got.iter().zip(&samples).map(|(a, b)| size(*a as f64 - *b as f64)).sum();
+                let sound: f64 = samples.iter().map(|&v| size(v as f64)).sum();
+                assert!(noise * 100.0 < sound, "{bits} bits, quality {quality}: {}", noise / sound);
+            };
+            about(read());
+            assert!(super::stored_md5(file.0.to_str().unwrap()).is_none());
+            // And so is a file made without them.
+            file.hybrid(&samples, layout, bits, quality, kbps, false);
+            about(read());
+        }
+    }
+}
+
+/// Where the correction file is damaged or has a block missing the sound is still there, and the
+/// rest stays lossless. One that is another file's is left alone.
+#[test]
+fn damaged_corrections() {
+    let samples = music(200_000, 2, 24);
+    let file = Fixture::new("wv-hybrid-lost");
+    file.hybrid(&samples, &[0, 1], 24, 1, 400, true);
+    let whole = fs::read(file.correction()).unwrap();
+    let marks: Vec<_> = (0..whole.len() - 4).filter(|&i| &whole[i..i + 4] == b"wvpk").collect();
+    let number = |i: usize| super::le(&whole[marks[i] + 16..][..4]) as usize;
+    let lost = marks.len() / 2;
+    let near = |bytes: Vec<u8>, what: &str| {
+        fs::write(file.correction(), bytes).unwrap();
+        let mut d = file.open();
+        assert!(d.is_lossless());
+        let (got, damage) = all(&mut d);
+        assert_eq!(damage, 1, "{what}");
+        let (from, to) = (2 * number(lost), 2 * number(lost + 1));
+        assert!(got.len() == samples.len() && got[..from] == samples[..from] && got[to..] == samples[to..], "{what}");
+        assert!(got[from..to] != samples[from..to] && got[from..to].iter().zip(&samples[from..to]).all(|(a, b)| (*a as i64 - *b as i64).abs() < 1 << 28), "{what}");
+    };
+    let mut bytes = whole.clone();
+    bytes[marks[lost] + 100] ^= 1;
+    near(bytes, "a wrong byte");
+    let mut bytes = whole.clone();
+    bytes[marks[lost] + 1] ^= 1;
+    near(bytes, "no mark");
+    let mut bytes = whole.clone();
+    bytes.drain(marks[lost]..marks[lost + 1]);
+    near(bytes, "a block cut out");
+    // Seeks go to the same place in both.
+    fs::write(file.correction(), &whole).unwrap();
+    let mut d = file.open();
+    for frame in [150_001, 3, 77_777, 199_999, 100_000] {
+        d.seek(frame as f64 / 48_000.0).unwrap();
+        assert!(d.read().unwrap() && d.data == samples[2 * frame..2 * frame + d.data.len()], "{frame}");
+    }
+    assert!(d.damage().is_empty());
+    // Another's.
+    let other = Fixture::new("wv-hybrid-other");
+    other.hybrid(&music(60_000, 2, 24).split_off(80_000), &[0, 1], 24, 1, 400, true);
+    fs::copy(other.correction(), file.correction()).unwrap();
+    let mut d = file.open();
+    assert!(!d.is_lossless() && all(&mut d).1 == 0);
+}
+
+/// A file as WavPack makes it with `-b3 -cc -h`: predictors that take one channel from the other's
+/// sample of the same time, which barfoo doesn't use for hybrid files.
+#[test]
+fn channels_from_each_other() {
+    let file = Fixture::new("wv-hybrid-cross");
+    fs::write(&file.0, include_bytes!("testdata/cross.wv")).unwrap();
+    fs::write(file.correction(), include_bytes!("testdata/cross.wvc")).unwrap();
+    let mut d = file.open();
+    assert!(d.read().unwrap() && d.damage().is_empty() && d.is_lossless());
+    let mut h = crate::flac::Md5::new();
+    d.data.iter().for_each(|v| h.update(&v.to_le_bytes()[2..]));
+    let hex: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    assert_eq!((d.data.len(), hex.as_str()), (1400, "ae283ec29a69f758e51a3921dea19117"));
 }

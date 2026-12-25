@@ -99,6 +99,11 @@ fn main() {
             let settings = convert::Settings {
                 codec,
                 quality: args[2].parse().unwrap(),
+                // BARFOO_HYBRID=<kbps>, with a c after it for a correction file too.
+                hybrid: std::env::var("BARFOO_HYBRID").ok().map(|h| convert::Hybrid {
+                    kbps: h.trim_end_matches('c').parse().expect("kbps"),
+                    correction: h.ends_with('c'),
+                }),
                 bits: opt(&args[3]).map(|b| b as u8),
                 rate: opt(&args[4]),
                 layout: opt(&args[5]).map(|l| l as usize),

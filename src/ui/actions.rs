@@ -417,7 +417,10 @@ pub fn delete(ui: &Rc<Ui>) {
         if t.subtrack != 0 || t.path.to_lowercase().ends_with(".cue") {
             skipped += 1;
         } else if seen.insert(t.path.clone()) {
+            // A hybrid WavPack is two files.
+            let along = crate::wavpack::existing_correction(&t.path);
             files.push(t.path);
+            files.extend(along);
         }
     }
     if files.is_empty() {

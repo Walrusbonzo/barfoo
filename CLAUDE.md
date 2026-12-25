@@ -35,7 +35,7 @@ Write what is the case, without dates or history. Figures are for one thread, in
 | Area | barfoo | FFmpeg |
 |---|---|---|
 | FLAC | Decoder, encoder, tags ([src/flac](src/flac/mod.rs), [src/flacsrc.rs](src/flacsrc.rs)) | Takes Ogg, Matroska and MP4 apart |
-| WavPack | Lossless integer PCM and DSD, both ways ([src/wavpack](src/wavpack/mod.rs)) | Hybrid and floating point; DSD to PCM |
+| WavPack | Integer PCM, lossless and hybrid, and DSD, both ways ([src/wavpack](src/wavpack/mod.rs)) | Floating point; DSD to PCM |
 | DST | Decoder, for SACD and DFF ([src/dst.rs](src/dst.rs)) | Only with `BARFOO_FFMPEG_DST`, and beyond 6 channels |
 | MLP, TrueHD | Decoder ([src/mlp](src/mlp/mod.rs), [src/mlpsrc.rs](src/mlpsrc.rs)) | Cuts streams into access units |
 | Dolby Atmos in TrueHD | Objects, metadata, renderer ([src/mlp/objects.rs](src/mlp/objects.rs), [src/atmos](src/atmos/mod.rs)) | None |
@@ -79,6 +79,14 @@ Made-up music. FLAC and WavPack include the MD5. Zen 4 is a 7800X3D, A76 runs at
 | A55 | 45 / 37 / 25 / 17 / 1 → 85 / 58 / 37 / 28 / 1 | 75 / 56 / 27 / 19 / 23 → 92 / 71 / 51 / 38 / 45 |
 
 Official `wavpack` with its assembly, Zen 4, 16-bit: encode 664 / 553 / 437 / 339 / 13, decode 1101 / 843 / 601 / 475.
+
+**Hybrid WavPack** (first port, no optimisation of its own yet; stereo, 320 kbps at 16/44.1 and 900 at 24/96; the whole program with reading
+the WAV; Zen 4, official in brackets)
+
+| | Decode .wv | Decode with .wvc | Encode .wv (fast / normal / high / very high) | Encode both |
+|---|---|---|---|---|
+| 16/44.1 | 425 (405) | 355 (231) | 319 / 265 / 205 / 165 (357 / 306 / 256 / 201) | 241 / 208 / 162 / 134 (235 / 205 / 170 / 151) |
+| 24/96 | 258 (157) | 197 (127) | 188 / 152 / 113 / 87 (171 / 138 / 105 / 80) | 157 / 131 / 100 / 78 (137 / 116 / 93 / 73) |
 
 **DSD in WavPack** (DSD64 stereo; official on Zen 4: decode 117 fast and 30 high, encode 215 and 31, without MD5)
 
@@ -169,11 +177,17 @@ Official `wavpack` with its assembly, Zen 4, 16-bit: encode 664 / 553 / 437 / 33
 | DSD high, encoding | Fast form only made when it could win | Both channels' filters beside the coder, assembly | The same |
 
 - A port of WavPack 5.9.0. Files are those of `wavpack --no-threads` byte for byte; DSD's are those of `-m` for a DFF, but for the total
-  length, which only the first block has. Hybrid and floating point go to FFmpeg.
+  length, which only the first block has. Floating point goes to FFmpeg, hybrid or not.
+- Hybrid ([hybrid.rs](src/wavpack/hybrid.rs), [shaping.rs](src/wavpack/shaping.rs)): a lossy .wv, and a .wvc beside it that makes it lossless. Files are those of
+  `-b<kbps>`, with or without `-c`, again but for the total length. The words are read and written one by one, in plain Rust; decoding uses the vectors' predictors.
+- Where the .wvc is damaged or lacks a block, that block is lossy and noted as damage. A .wvc of another file is ignored.
+- The official decoder silences lossy blocks that are louder than their header says, which happens where music stops; barfoo plays them.
+- A .wv and its .wvc move, copy and are deleted together (`wavpack::existing_correction`). One with a .wvc never goes to a renderer as it is.
+- The converter's `Settings::hybrid`; `BARFOO_HYBRID=320c` for `barfoo convert` (without the c: no .wvc). DSD becomes PCM then.
 - Damaged blocks play as silence, so what follows keeps its time.
 - A DSD track is listed as 8-bit at 352,800 Hz or more (`Track::is_dsd_wavpack`). The converter keeps DSD as DSD when the target is
   WavPack and bits, rate, channels and gain are left as they are ([src/dsdsrc.rs](src/dsdsrc.rs)); qualities above Normal take the high mode.
-- Tests: `vectors_do_as_the_loops_do`, `same_words`, `reference_presets`, `reference_dsd`, `dsd_together_as_one_by_one`,
+- Tests: `vectors_do_as_the_loops_do`, `same_words`, `reference_presets`, `reference_hybrid`, `damaged_corrections`, `reference_dsd`, `dsd_together_as_one_by_one`,
   `dsd_encoders_agree`. Run ARM's on a large and a small core.
 - The order of ARM's DSD instructions comes from a search by a program: changing a line by hand easily costs 10%.
 - No gain, don't add: AVX-512 for `wave::fan` or the PCM decoder, MD5 woven in on ARM; for DSD gathers, sixteen lanes, eight lanes

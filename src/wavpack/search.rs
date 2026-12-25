@@ -1,4 +1,4 @@
-//! Lossless filter selection from WavPack 5.9.0, extra1.c and extra2.c.
+//! Filter selection from WavPack 5.9.0, extra1.c and extra2.c.
 //! Copyright (c) 1998 - 2025 David Bryant. See COPYING.WavPack.
 use super::{
     predict::{Pass, TRAINING},
@@ -33,7 +33,10 @@ pub(super) fn cost(data: &[Frame], n: usize, limit: u32) -> u64 {
         sum(data.iter().map(|v| v[0]), limit)
     }
 }
-fn overhead(n: usize, term: i32, count: usize) -> u64 {
+fn overhead(n: usize, term: i32, count: usize, hybrid: bool) -> u64 {
+    if hybrid {
+        return 0;
+    }
     ((n * if term > 8 { 4 } else { 2 } + count * (n + 1)) as u64) << 11
 }
 fn transform(data: &[Frame], joint: bool) -> Vec<Frame> {
@@ -62,6 +65,7 @@ impl Candidate {
         limit: u32,
         search: bool,
         trained: Option<&[Pass]>,
+        hybrid: bool,
         md5: &mut Deferred,
     ) -> Self {
         let mut data = transform(input, joint);
@@ -93,6 +97,7 @@ impl Candidate {
             n,
             terms.first().copied().unwrap_or(0) as i32,
             terms.len(),
+            hybrid,
         ));
         Self {
             cost,
@@ -104,7 +109,7 @@ impl Candidate {
 
     // -hhx4 uses a single branch at each depth. Retain the best prefix
     // even when a longer chain stops improving the estimated coding cost.
-    fn refine(&mut self, input: &[Frame], n: usize, limit: u32, initial_delta: i32, md5: &mut Deferred) {
+    fn refine(&mut self, input: &[Frame], n: usize, limit: u32, initial_delta: i32, hybrid: bool, md5: &mut Deferred) {
         let depth = self.passes.len();
         let mut current = transform(input, self.joint);
         let mut next = vec![[0; 2]; current.len()];
@@ -113,7 +118,7 @@ impl Candidate {
         for i in 0..depth {
             let terms: Vec<i32> = [-3, -2, -1, 1, 2, 3, 4, 5, 6, 7, 8, 17, 18]
                 .into_iter()
-                .filter(|&term| !((n == 1 && term < 0) || (term == 17 && i + 1 < depth)))
+                .filter(|&term| !((n == 1 && term < 0) || (term == 17 && i + 1 < depth) || (hybrid && matches!(term, -1 | -2))))
                 .collect();
             let trials = Pass::train(&current, n, &terms, initial_delta, i == 0, true);
             let costs = Pass::costs(&trials, &current, n, limit);
@@ -122,7 +127,7 @@ impl Candidate {
                 .into_iter()
                 .zip(trials)
                 .map(|(cost, p)| {
-                    let over = overhead(n, prefix.first().map_or(p.term(), Pass::term), i + 1);
+                    let over = overhead(n, prefix.first().map_or(p.term(), Pass::term), i + 1, hybrid);
                     (cost.saturating_add(over), p)
                 })
                 .reduce(|a, b| if b.0 < a.0 { b } else { a })
@@ -153,8 +158,8 @@ impl Candidate {
         let ready = Ready::new(input, n, true, near.map(|d| (d as usize, (self.joint, d, &terms[..]))).collect());
         for step in [-1, 1] {
             let mut d = delta + step;
-            while (0..=7).contains(&d) {
-                let candidate = Self::trial(input, n, &terms, d, self.joint, limit, true, ready.get(d as usize), md5);
+            while (hybrid as i32..=7).contains(&d) {
+                let candidate = Self::trial(input, n, &terms, d, self.joint, limit, true, ready.get(d as usize), hybrid, md5);
                 if candidate.cost >= self.cost {
                     break;
                 }
@@ -240,6 +245,7 @@ impl Search {
         quality: usize,
         mag: u32,
         reset: bool,
+        hybrid: bool,
         md5: &mut Deferred,
     ) -> (Vec<Pass>, Vec<Frame>, bool) {
         if input.iter().all(|v| *v == [0; 2]) {
@@ -251,6 +257,13 @@ impl Search {
             2 | 4 => specs::HIGH,
             _ => specs::VERY_HIGH,
         };
+        // Hybrid files don't predict a channel from the other's sample of the same time.
+        let mapped: Vec<(bool, i32, Vec<i8>)> = if hybrid {
+            specs.iter().map(|s| (s.0, s.1, s.2.iter().map(|&t| if t < 0 { -3 } else { t }).collect())).collect()
+        } else {
+            Vec::new()
+        };
+        let spec = |i: usize| if hybrid { (mapped[i].0, mapped[i].1, &mapped[i].2[..]) } else { specs[i] };
         let limit = ((mag + 4) * 256).min(6912);
         if reset || quality == 5 {
             self.best = 0;
@@ -271,13 +284,13 @@ impl Search {
                     some.truncate(ABREAST - 1);
                     some.push(self.best);
                 }
-                ready = Ready::new(input, n, false, some.into_iter().map(|index| (index, specs[index])).collect());
+                ready = Ready::new(input, n, false, some.into_iter().map(|index| (index, spec(index))).collect());
             }
             let index = if i == 0 { self.best } else { step.next() };
             self.mask = step.mask;
-            let (joint, delta, mut terms) = specs[index];
+            let (joint, delta, mut terms) = spec(index);
             let trial = loop {
-                let t = Candidate::trial(input, n, terms, delta, n == 2 && joint, limit, false, ready.get(index), md5);
+                let t = Candidate::trial(input, n, terms, delta, n == 2 && joint, limit, false, ready.get(index), hybrid, md5);
                 if t.cost != u64::MAX || terms.is_empty() {
                     break t;
                 }
@@ -292,7 +305,7 @@ impl Search {
         if quality == 5 {
             // Keep the running adaptation rate even when the preset search restarts.
             let avg = self.delta_decay.unwrap_or(2.0) as f64;
-            chosen.refine(input, n, limit, avg.round() as i32, md5);
+            chosen.refine(input, n, limit, avg.round() as i32, hybrid, md5);
             if let Some(first) = chosen.passes.first() {
                 self.delta_decay = Some(((avg * 2.0 + first.delta() as f64) / 3.0) as f32);
             }

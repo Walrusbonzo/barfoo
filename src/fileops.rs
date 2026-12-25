@@ -69,6 +69,40 @@ pub fn plan(items: &[(Track, titlefmt::Fields)], op: Op, folder: Option<&Path>, 
     steps
 }
 
+/// Moves, renames or copies one file.
+fn carry(src: &Path, dst: &Path, op: Op) -> Result<(), String> {
+    let copy = || -> Result<(), String> {
+        std::fs::copy(src, dst).map_err(|e| {
+            let _ = std::fs::remove_file(dst);
+            format!("copy to {}: {e}", dst.display())
+        })?;
+        // On the disk before a move deletes the original.
+        std::fs::File::options()
+            .write(true)
+            .open(dst)
+            .and_then(|f| {
+                if let Ok(m) = std::fs::metadata(src).and_then(|m| m.modified()) {
+                    let _ = f.set_modified(m);
+                }
+                f.sync_all()
+            })
+            .map_err(|e| {
+                let _ = std::fs::remove_file(dst);
+                format!("copy to {}: {e}", dst.display())
+            })
+    };
+    match op {
+        Op::Copy => copy()?,
+        Op::Move | Op::Rename => {
+            if std::fs::rename(src, dst).is_err() {
+                copy()?;
+                std::fs::remove_file(src).map_err(|e| format!("copied, but could not remove the original: {e}"))?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Carry out one step. Moves across file systems copy and then delete. Returns where the
 /// file went, and what went wrong after it got there.
 pub fn run(step: &Step, op: Op) -> Result<(PathBuf, Option<String>), String> {
@@ -79,35 +113,22 @@ pub fn run(step: &Step, op: Op) -> Result<(PathBuf, Option<String>), String> {
     if let Some(dir) = dst.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
     }
-    let src = Path::new(&step.src);
-    let copy = || -> Result<(), String> {
-        std::fs::copy(src, &dst).map_err(|e| {
-            let _ = std::fs::remove_file(&dst);
-            format!("copy to {}: {e}", dst.display())
-        })?;
-        // On the disk before a move deletes the original.
-        std::fs::File::options()
-            .write(true)
-            .open(&dst)
-            .and_then(|f| {
-                if let Ok(m) = std::fs::metadata(src).and_then(|m| m.modified()) {
-                    let _ = f.set_modified(m);
-                }
-                f.sync_all()
-            })
-            .map_err(|e| {
-                let _ = std::fs::remove_file(&dst);
-                format!("copy to {}: {e}", dst.display())
-            })
-    };
-    match op {
-        Op::Copy => copy()?,
-        Op::Move | Op::Rename => {
-            if std::fs::rename(src, &dst).is_err() {
-                copy()?;
-                std::fs::remove_file(src).map_err(|e| format!("copied, but could not remove the original: {e}"))?;
+    // A hybrid WavPack's correction file goes along, and first: without it the other is lossy.
+    let along = crate::wavpack::existing_correction(&step.src).map(|c| (PathBuf::from(c), PathBuf::from(crate::wavpack::correction(&dst.to_string_lossy()))));
+    if let Some((from, to)) = &along {
+        if to.exists() {
+            return Err(format!("{} already exists", to.display()));
+        }
+        carry(from, to, op)?;
+    }
+    if let Err(e) = carry(Path::new(&step.src), &dst, op) {
+        if let Some((from, to)) = &along {
+            // Only where the file itself stayed.
+            if Path::new(&step.src).exists() && !dst.exists() {
+                let _ = if op == Op::Copy { std::fs::remove_file(to).map_err(|e| e.to_string()) } else { carry(to, from, op) };
             }
         }
+        return Err(e);
     }
     // Tags barfoo keeps for the file in its folder's barfoo.xml go with it.
     let note = crate::metabase::follow(&step.src, &dst.to_string_lossy(), op == Op::Copy)
@@ -165,6 +186,25 @@ mod tests {
         let steps = super::plan(&moved, Op::Rename, None, "%title% - %artist%");
         run(&steps[0], Op::Rename).unwrap();
         assert!(dest.join("Band/Record/Two - Band.flac").exists());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A hybrid WavPack's two files stay together, or both stay where they are.
+    #[test]
+    fn correction_files_go_along() {
+        let root = std::env::temp_dir().join(format!("barfoo-fileops-wvc-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let read = |name: &str| std::fs::read_to_string(root.join(name)).ok();
+        let step = |src: &str, dst: &str| Step { src: root.join(src).to_string_lossy().into_owned(), dst: Ok(root.join(dst)) };
+        for (name, what) in [("a.wv", "main"), ("a.wvc", "rest"), ("taken.wvc", "other")] {
+            std::fs::write(root.join(name), what).unwrap();
+        }
+        run(&step("a.wv", "b.wv"), Op::Rename).unwrap();
+        assert_eq!([read("a.wv"), read("a.wvc"), read("b.wv"), read("b.wvc")], [None, None, Some("main".into()), Some("rest".into())]);
+        run(&step("b.wv", "in/c.wv"), Op::Copy).unwrap();
+        assert_eq!([read("b.wvc"), read("in/c.wv"), read("in/c.wvc")], [Some("rest".into()), Some("main".into()), Some("rest".into())]);
+        assert!(run(&step("b.wv", "taken.wv"), Op::Move).is_err());
+        assert_eq!([read("b.wv"), read("b.wvc"), read("taken.wvc")], [Some("main".into()), Some("rest".into()), Some("other".into())]);
         std::fs::remove_dir_all(&root).unwrap();
     }
 

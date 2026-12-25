@@ -7,11 +7,11 @@ use super::{
 use crate::flac::Deferred;
 use anyhow::{ensure, Result};
 
-fn weight(b: u8) -> i32 {
+pub(super) fn weight(b: u8) -> i32 {
     let w = b as i8 as i32 * 8;
     w + ((w.max(0) + 64) >> 7)
 }
-fn apply(w: i32, x: i32) -> i32 {
+pub(super) fn apply(w: i32, x: i32) -> i32 {
     ((w as i64 * x as i64 + 512) >> 10) as i32
 }
 
@@ -131,6 +131,77 @@ impl Pass {
         let _ = (steady, md5);
         for p in passes {
             p.process::<ENCODE>(frames, n, 0);
+        }
+    }
+
+    /// Undoes the prediction of a hybrid block's `frames`, and adds the same to their `exact`
+    /// samples, where one channel is predicted from the other's exact ones.
+    pub fn both<const N: usize>(&mut self, frames: &mut [[i32; 2]], exact: &mut [[i32; 2]]) {
+        for (i, (x, y)) in frames.iter_mut().zip(exact).enumerate() {
+            for k in 0..N {
+                let c = if self.term == -2 { 1 - k } else { k };
+                let h = &self.history[c];
+                let pred = match self.term {
+                    17 => h[0].wrapping_mul(2).wrapping_sub(h[1]),
+                    18 => h[0].wrapping_mul(3).wrapping_sub(h[1]) >> 1,
+                    1..=8 => h[i & 7],
+                    -1 if c == 1 => y[0],
+                    -2 if c == 0 => y[1],
+                    _ => h[0],
+                };
+                y[c] = y[c].wrapping_add(apply(self.w[c], pred));
+            }
+            self.run::<false, true>(x, N, i, self.term);
+        }
+    }
+
+    /// What it was, but without weights and history.
+    pub fn cleared(&self) -> Self {
+        Self { term: self.term, delta: self.delta, ..Self::default() }
+    }
+    /// What frame `i` of a hybrid block is predicted from. Such files are only made without -1 and -2.
+    #[inline(always)]
+    fn from(&self, c: usize, i: usize) -> i32 {
+        let h = &self.history[c];
+        match self.term {
+            17 => h[0].wrapping_mul(2).wrapping_sub(h[1]),
+            18 => h[0].wrapping_mul(3).wrapping_sub(h[1]) >> 1,
+            1..=8 => h[i & 7],
+            _ => h[0],
+        }
+    }
+    /// Takes the prediction from frame `i` of a hybrid block, and gives it back.
+    #[inline(always)]
+    pub fn ahead<const N: usize>(&self, x: &mut [i32; 2], i: usize) -> [i32; 2] {
+        let mut taken = [0; 2];
+        for c in 0..N {
+            taken[c] = apply(self.w[c], self.from(c, i));
+            x[c] = x[c].wrapping_sub(taken[c]);
+        }
+        taken
+    }
+    /// Once it is known what became of frame `i`: adapts to that, and adds what was taken from it.
+    #[inline(always)]
+    pub fn learn<const N: usize>(&mut self, x: &mut [i32; 2], taken: [i32; 2], i: usize) {
+        for c in 0..N {
+            let pred = self.from(c, i);
+            let sign = (x[c] ^ pred) >> 31;
+            let w = &mut self.w[c];
+            *w += if (x[c] != 0) & (pred != 0) { (self.delta ^ sign) - sign } else { 0 };
+            if self.term < 0 {
+                *w = (*w).clamp(-1024, 1024);
+            }
+            x[c] = x[c].wrapping_add(taken[c]);
+            let h = &mut self.history[c];
+            if self.term > 8 {
+                h[1] = h[0];
+                h[0] = x[c];
+            } else if self.term > 0 {
+                h[(i + self.term as usize) & 7] = x[c];
+            }
+        }
+        if self.term < 0 {
+            (self.history[0][0], self.history[1][0]) = (x[1], x[0]);
         }
     }
 
@@ -408,7 +479,7 @@ fn store(w: i32) -> u8 {
     let w = w.clamp(-1024, 1024);
     ((w - ((w.max(0) + 64) >> 7) + 4) >> 3) as u8
 }
-fn signed(x: i32) -> i32 {
+pub(super) fn signed(x: i32) -> i32 {
     log(x.unsigned_abs()) as i32 * x.signum()
 }
 
@@ -419,7 +490,7 @@ impl Pass {
     pub fn delta(&self) -> i32 {
         self.delta
     }
-    fn round(&mut self) {
+    pub fn round(&mut self) {
         for w in &mut self.w {
             *w = weight(store(*w));
         }
@@ -427,7 +498,7 @@ impl Pass {
             *x = exp(signed(*x));
         }
     }
-    fn rotate(&mut self, frames: usize) {
+    pub fn rotate(&mut self, frames: usize) {
         if (1..=8).contains(&self.term) {
             for h in &mut self.history {
                 h.rotate_left(frames & 7);

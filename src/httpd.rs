@@ -268,7 +268,9 @@ impl Server {
         let profile = crate::profile::load(&self.device.lock().unwrap());
         // A DTS-CD rip looks like ordinary 16-bit stereo PCM; sent as-is it plays as noise.
         let whole = !std::env::var("BARFOO_DLNA_FORCE_WAV").is_ok_and(|v| v == "1");
-        let original = |mime: Option<&'static str>| mime.filter(|_| whole && !disguised_dts(track)).map(|m| (Delivery::Original(m), None));
+        // Nor would a renderer ever get a hybrid WavPack's correction file.
+        let alone = || crate::wavpack::existing_correction(&track.path).is_none();
+        let original = |mime: Option<&'static str>| mime.filter(|_| whole && !disguised_dts(track) && alone()).map(|m| (Delivery::Original(m), None));
         let Some(p) = profile else {
             return (as_dsf(track, last).or_else(|| original(untested_mime(track))).unwrap_or((Delivery::Wav(UNTESTED_WAV), None)), None);
         };

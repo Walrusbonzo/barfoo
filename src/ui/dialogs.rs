@@ -140,6 +140,15 @@ pub fn convert(ui: &Rc<Ui>) {
     };
     set_qualities(codec.selected());
 
+    // WavPack only: hidden for the others.
+    let mut hybrid_names = vec!["Off (lossless)".to_string()];
+    hybrid_names.extend(convert::HYBRID_KBPS.iter().map(|k| format!("{k} kbps per stereo pair")));
+    let hybrid = gtk::DropDown::from_strings(&hybrid_names.iter().map(String::as_str).collect::<Vec<_>>());
+    hybrid.set_selected(mem.num("hybrid", 0).min(hybrid_names.len() as u32 - 1));
+    hybrid.set_tooltip_text(Some("A lossy WavPack file of about this bitrate, which plays by itself."));
+    let correction = gtk::CheckButton::with_label("Correction file (.wvc): with it beside the .wv it is lossless");
+    correction.set_active(mem.num("correction", 1) == 1);
+
     let mut bit_names = vec!["As source".to_string()];
     bit_names.extend(convert::BITS.iter().map(|b| format!("{b}-bit")));
     let bits = gtk::DropDown::from_strings(&bit_names.iter().map(String::as_str).collect::<Vec<_>>());
@@ -185,31 +194,34 @@ pub fn convert(ui: &Rc<Ui>) {
 
     row(&g, 0, "Output format", &codec);
     row(&g, 1, "Quality", &quality);
-    row(&g, 2, "Output bit depth", &bits);
-    row(&g, 3, "Sample rate", &rate);
-    row(&g, 4, "Channels", &layout);
-    row(&g, 5, "Downmix", &downmix);
-    let downmix_label = g.child_at(0, 5);
-    row(&g, 6, "ReplayGain on input", &in_gain);
-    g.attach(&clip, 1, 7, 2, 1);
-    row(&g, 8, "ReplayGain scan of output", &scan);
-    g.attach(&gtk::Separator::new(gtk::Orientation::Horizontal), 0, 9, 3, 1);
-    row(&g, 10, "Output path", &dest_kind);
-    g.attach(&label("Folder"), 0, 11, 1, 1);
+    row(&g, 2, "Hybrid (lossy)", &hybrid);
+    let hybrid_label = g.child_at(0, 2);
+    g.attach(&correction, 1, 3, 2, 1);
+    row(&g, 4, "Output bit depth", &bits);
+    row(&g, 5, "Sample rate", &rate);
+    row(&g, 6, "Channels", &layout);
+    row(&g, 7, "Downmix", &downmix);
+    let downmix_label = g.child_at(0, 7);
+    row(&g, 8, "ReplayGain on input", &in_gain);
+    g.attach(&clip, 1, 9, 2, 1);
+    row(&g, 10, "ReplayGain scan of output", &scan);
+    g.attach(&gtk::Separator::new(gtk::Orientation::Horizontal), 0, 11, 3, 1);
+    row(&g, 12, "Output path", &dest_kind);
+    g.attach(&label("Folder"), 0, 13, 1, 1);
     folder.set_hexpand(true);
-    g.attach(&folder, 1, 11, 1, 1);
-    g.attach(&choose, 2, 11, 1, 1);
-    row(&g, 12, "File name", &pattern);
-    g.attach(&label("Output files"), 0, 13, 1, 1);
-    g.attach(&preview_scroll, 1, 13, 2, 1);
-    row(&g, 14, "If a file exists", &exists);
+    g.attach(&folder, 1, 13, 1, 1);
+    g.attach(&choose, 2, 13, 1, 1);
+    row(&g, 14, "File name", &pattern);
+    g.attach(&label("Output files"), 0, 15, 1, 1);
+    g.attach(&preview_scroll, 1, 15, 2, 1);
+    row(&g, 16, "If a file exists", &exists);
     let note = label("Changed audio is worked on in 64-bit float and dithered (TPDF) when the bit depth goes down. \
                       MP3 and AAC take 24-bit input; MP3 is limited to stereo at 48 kHz, AAC to 96 kHz.");
     note.set_wrap(true);
     note.add_css_class("dim-label");
-    g.attach(&note, 0, 15, 3, 1);
+    g.attach(&note, 0, 17, 3, 1);
     let (bbox, cancel, go) = buttons("Convert");
-    g.attach(&bbox, 0, 16, 3, 1);
+    g.attach(&bbox, 0, 18, 3, 1);
     win.set_child(Some(&g));
 
     // Tags of every track, read in the background (they can be many, on the NAS).
@@ -218,11 +230,16 @@ pub fn convert(ui: &Rc<Ui>) {
         let (codec, quality, bits, rate, layout, downmix, dest_kind, folder, pattern, exists) =
             (codec.clone(), quality.clone(), bits.clone(), rate.clone(), layout.clone(), downmix.clone(), dest_kind.clone(), folder.clone(), pattern.clone(), exists.clone());
         let (in_gain, clip, scan) = (in_gain.clone(), clip.clone(), scan.clone());
+        let (hybrid, correction) = (hybrid.clone(), correction.clone());
         // A codec, bit depth, rate or layout beyond its list (none chosen) counts as the
         // list's first entry: FLAC, or "As source".
         Rc::new(move || Settings {
             codec: convert::CODECS.get(codec.selected() as usize).unwrap_or(&convert::CODECS[0]).0,
             quality: quality.selected() as usize,
+            hybrid: (hybrid.selected() as usize)
+                .checked_sub(1)
+                .and_then(|i| convert::HYBRID_KBPS.get(i))
+                .map(|&kbps| convert::Hybrid { kbps, correction: correction.is_active() }),
             bits: (bits.selected() as usize).checked_sub(1).and_then(|i| convert::BITS.get(i).copied()),
             rate: (rate.selected() as usize).checked_sub(1).and_then(|i| convert::RATES.get(i).copied()),
             layout: (layout.selected() as usize).checked_sub(1).filter(|i| *i < convert::LAYOUTS.len()),
@@ -238,6 +255,7 @@ pub fn convert(ui: &Rc<Ui>) {
     let refresh = {
         let (settings, preview, folder, choose, bits, tracks, ff) = (settings.clone(), preview.clone(), folder.clone(), choose.clone(), bits.clone(), tracks.clone(), all_fields.clone());
         let (downmix, downmix_label) = (downmix.clone(), downmix_label.clone());
+        let (hybrid, hybrid_label, correction) = (hybrid.clone(), hybrid_label.clone(), correction.clone());
         Rc::new(move || {
             let s = settings();
             // The downmix choice matters whenever some track loses channels: a smaller
@@ -253,6 +271,12 @@ pub fn convert(ui: &Rc<Ui>) {
             if let Some(l) = &downmix_label {
                 l.set_visible(folds);
             }
+            let wavpack = s.codec == Codec::WavPack;
+            hybrid.set_visible(wavpack);
+            if let Some(l) = &hybrid_label {
+                l.set_visible(wavpack);
+            }
+            correction.set_visible(wavpack && s.hybrid.is_some());
             folder.set_sensitive(s.folder.is_some());
             choose.set_sensitive(s.folder.is_some());
             bits.set_sensitive(!s.codec.lossy());
@@ -286,7 +310,7 @@ pub fn convert(ui: &Rc<Ui>) {
             r();
         });
     }
-    for d in [&dest_kind, &layout] {
+    for d in [&dest_kind, &layout, &hybrid] {
         let r = refresh.clone();
         d.connect_selected_notify(move |_| r());
     }
@@ -314,6 +338,7 @@ pub fn convert(ui: &Rc<Ui>) {
         let (codec, quality, bits, rate, layout, downmix, dest_kind, folder, pattern, exists) =
             (codec.clone(), quality.clone(), bits.clone(), rate.clone(), layout.clone(), downmix.clone(), dest_kind.clone(), folder.clone(), pattern.clone(), exists.clone());
         let (in_gain, clip, scan) = (in_gain.clone(), clip.clone(), scan.clone());
+        let (hybrid, correction) = (hybrid.clone(), correction.clone());
         go.connect_clicked(move |_| {
             let s = settings();
             if s.pattern.trim().is_empty() {
@@ -322,6 +347,8 @@ pub fn convert(ui: &Rc<Ui>) {
             let mem = Remember(&ui, "convert");
             mem.set("codec", codec.selected());
             mem.set(&format!("qual{}", codec.selected()), quality.selected());
+            mem.set("hybrid", hybrid.selected());
+            mem.set("correction", correction.is_active() as u32);
             mem.set("bits", bits.selected());
             mem.set("rate", rate.selected());
             mem.set("layout", layout.selected());

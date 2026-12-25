@@ -175,9 +175,9 @@ To build a daemon-only binary that doesn't need GTK:
 cargo build --release --no-default-features
 ```
 
-barfoo has its own codecs, in Rust with assembly for x86-64 and ARM: FLAC and lossless WavPack (PCM
-and DSD) both ways, and decoders for DST, MLP, TrueHD with Atmos, and DTS-HD Master Audio (Rust
-only). FFmpeg's libraries do the rest, hybrid and floating-point WavPack and MP3 and AAC encoding
+barfoo has its own codecs, in Rust with assembly for x86-64 and ARM: FLAC and WavPack (PCM
+and DSD) both ways, and decoders for DST, MLP, TrueHD with Atmos, and DTS-HD Master
+Audio. FFmpeg's libraries do the rest, floating-point WavPack and MP3 and AAC encoding
 included. Some utilities call `ffmpeg` and `curl`.
 
 ### Windows
