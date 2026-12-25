@@ -231,13 +231,51 @@ pub(super) fn interleave(out: &mut Vec<i32>, planes: &[&[i32]], shift: u32) {
             let channels = planes.len();
             let count = planes.iter().map(|p| p.len()).min().unwrap_or(0);
             out.resize(start + channels * count, 0);
+            #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
+            let (planes, start) = (&by_pairs(&mut out[start..], planes, count, shift)[..], start + channels * (count / 4 * 4));
             for (channel, plane) in planes.iter().enumerate() {
-                for (slot, &s) in out[start + channel..].iter_mut().step_by(channels).zip(*plane) {
+                // There may be nothing left, and then no place for the channels beyond the first.
+                for (slot, &s) in out.iter_mut().skip(start + channel).step_by(channels).zip(*plane) {
                     *slot = s << shift;
                 }
             }
         }
     }
+}
+
+/// `interleave` for four rows at a time and two channels together, or one that is left over. Gives what is
+/// left of the planes.
+#[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
+fn by_pairs<'a>(out: &mut [i32], planes: &[&'a [i32]], count: usize, shift: u32) -> Vec<&'a [i32]> {
+    use super::super::neon::*;
+    let (n, whole) = (planes.len(), count / 4 * 4);
+    assert!(out.len() >= n * count && planes.iter().all(|p| p.len() >= whole));
+    // SAFETY: NEON is always there. Rows `at` to `at + 3` are within the planes and `out`, as is each row's
+    // pair of channels.
+    unsafe {
+        let by = vdupq_n_s32(shift as i32);
+        for (c, pair) in planes.chunks(2).enumerate() {
+            let out = out.as_mut_ptr().add(2 * c);
+            for at in (0..whole).step_by(4) {
+                let to = out.add(at * n);
+                let a = vshlq_s32(vld1q_s32(pair[0].as_ptr().add(at)), by);
+                if let [_, second] = pair {
+                    let b = vshlq_s32(vld1q_s32(second.as_ptr().add(at)), by);
+                    let (e, f) = (vzip1q_s32(a, b), vzip2q_s32(a, b));
+                    vst1_s32(to, vget_low_s32(e));
+                    vst1_s32(to.add(n), vget_high_s32(e));
+                    vst1_s32(to.add(2 * n), vget_low_s32(f));
+                    vst1_s32(to.add(3 * n), vget_high_s32(f));
+                } else {
+                    vst1q_lane_s32::<0>(to, a);
+                    vst1q_lane_s32::<1>(to.add(n), a);
+                    vst1q_lane_s32::<2>(to.add(2 * n), a);
+                    vst1q_lane_s32::<3>(to.add(3 * n), a);
+                }
+            }
+        }
+    }
+    planes.iter().map(|p| &p[whole..]).collect()
 }
 
 /// Writes the samples of a block as the bytes the stream's MD5 is computed over: interleaved,
@@ -322,6 +360,22 @@ mod tests {
 
     const ALL: [Assignment; 4] =
         [Assignment::Independent, Assignment::LeftSide, Assignment::RightSide, Assignment::MidSide];
+
+    /// Every number of channels, and lengths that vectors fit or don't.
+    #[test]
+    fn channels_side_by_side() {
+        for channels in 1..=8usize {
+            for count in 0..20usize {
+                let planes: Vec<Vec<i32>> = (0..channels).map(|c| (0..count).map(|i| (100 * c + i) as i32 - 350).collect()).collect();
+                let planes: Vec<&[i32]> = planes.iter().map(|p| &p[..]).collect();
+                let mut out = vec![7; 3];
+                interleave(&mut out, &planes, 8);
+                assert_eq!(out[..3], [7; 3]);
+                let want: Vec<i32> = (0..count * channels).map(|i| planes[i % channels][i / channels] << 8).collect();
+                assert_eq!(out[3..], want[..], "{channels} channels, {count} samples");
+            }
+        }
+    }
 
     #[test]
     fn stereo_round_trips_at_every_width() {

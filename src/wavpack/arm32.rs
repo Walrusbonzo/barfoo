@@ -38,6 +38,8 @@ struct State {
 /// large.
 type Run = unsafe extern "C" fn(*mut [i32; 2], *const [i32; 2], *mut State) -> u32;
 extern "C" {
+    /// All of so many eights of numbers, not none, with as much `more` each, by a bitwise or.
+    fn barfoo_wv_or(from: *const i32, eights: usize, more: i32) -> i32;
     fn barfoo_wv_17_2(from: *mut [i32; 2], to: *const [i32; 2], s: *mut State) -> u32;
     fn barfoo_wv_18_2(from: *mut [i32; 2], to: *const [i32; 2], s: *mut State) -> u32;
     fn barfoo_wv_17_1(from: *mut [i32; 2], to: *const [i32; 2], s: *mut State) -> u32;
@@ -80,50 +82,36 @@ fn run_of(term: i32, n: usize) -> (Run, usize) {
     }
 }
 
-/// Copies `from` to `to`, shifted by `by`, and gives the bits that are in use there, whatever the signs.
+/// Copies `from` to `to`, shifted by `by`: down where that is negative.
 #[inline(always)]
-fn shifted(from: &[[i32; 2]], to: &mut [[i32; 2]], by: i32) -> i32 {
+fn shifted(from: &[[i32; 2]], to: &mut [[i32; 2]], by: i32) {
     let (from, to) = (from.as_flattened(), to.as_flattened_mut());
     assert!(from.len() == to.len());
     let ((from, last), (to, end)) = (from.as_chunks::<8>(), to.as_chunks_mut::<8>());
-    let mut all = 0;
     // SAFETY: all of them have NEON, and eight numbers are read and written where there are as many.
     unsafe {
         let by = vdupq_n_s32(by);
-        let mut bits = vdupq_n_s32(0);
         for (from, to) in from.iter().zip(to) {
             let (a, b) = (vld1q_s32(from.as_ptr()), vld1q_s32(from.as_ptr().add(4)));
-            bits = vorrq_s32(bits, vorrq_s32(veorq_s32(a, vshrq_n_s32::<31>(a)), veorq_s32(b, vshrq_n_s32::<31>(b))));
             vst1q_s32(to.as_mut_ptr(), vshlq_s32(a, by));
             vst1q_s32(to.as_mut_ptr().add(4), vshlq_s32(b, by));
         }
-        let mut lanes = [0; 4];
-        vst1q_s32(lanes.as_mut_ptr(), bits);
-        lanes.iter().for_each(|v| all |= v);
     }
     for (from, to) in last.iter().zip(end) {
-        all |= from ^ from >> 31;
         *to = if by > 0 { from << by } else { from >> -by };
     }
-    all
 }
-/// The bits in use.
+/// Whether all are from -`limit`, a power of two, to under `limit`.
 #[inline(always)]
-fn bits(frames: &[[i32; 2]]) -> i32 {
+fn within(frames: &[[i32; 2]], limit: i32) -> bool {
     let (eights, last) = frames.as_flattened().as_chunks::<8>();
-    let mut all = last.iter().fold(0, |all, v| all | (v ^ v >> 31));
-    // SAFETY: as in `shifted`.
-    unsafe {
-        let mut bits = vdupq_n_s32(0);
-        for v in eights {
-            let (a, b) = (vld1q_s32(v.as_ptr()), vld1q_s32(v.as_ptr().add(4)));
-            bits = vorrq_s32(bits, vorrq_s32(veorq_s32(a, vshrq_n_s32::<31>(a)), veorq_s32(b, vshrq_n_s32::<31>(b))));
-        }
-        let mut lanes = [0; 4];
-        vst1q_s32(lanes.as_mut_ptr(), bits);
-        lanes.iter().for_each(|v| all |= v);
+    // With as much more they are under twice that, and have no higher bits.
+    let mut all = last.iter().fold(0, |all, v| all | v.wrapping_add(limit));
+    if !eights.is_empty() {
+        // SAFETY: so many numbers are there.
+        all |= unsafe { barfoo_wv_or(eights.as_ptr().cast(), eights.len(), limit) };
     }
-    all
+    all as u32 / 2 < limit as u32
 }
 
 /// Undoes the predictions of `frames`, one predictor after the other. False when they are to be undone by
@@ -134,9 +122,10 @@ pub(super) fn passes(passes: &mut [Pass], frames: &mut [[i32; 2]], n: usize) -> 
         return false;
     }
     let mut rows = [[0; 2]; BACK + MOST];
-    if shifted(frames, &mut rows[BACK..BACK + len], SAMPLE) >= LIMIT >> SAMPLE {
+    if !within(frames, LIMIT >> SAMPLE) {
         return false;
     }
+    shifted(frames, &mut rows[BACK..BACK + len], SAMPLE);
     let mut after = Vec::with_capacity(passes.len());
     for pass in passes.iter() {
         let mut pass = pass.clone();
@@ -159,7 +148,7 @@ pub(super) fn passes(passes: &mut [Pass], frames: &mut [[i32; 2]], n: usize) -> 
         let done = len / step * step;
         let first = rows[BACK..].as_mut_ptr();
         // SAFETY: there are so many rows, and those before them that it looks back at.
-        if unsafe { run(first, first.add(done), &mut s) } != 0 || bits(&rows[BACK..BACK + done]) >= LIMIT {
+        if unsafe { run(first, first.add(done), &mut s) } != 0 || !within(&rows[BACK..BACK + done], LIMIT) {
             return false;
         }
         for c in 0..n {
@@ -171,7 +160,7 @@ pub(super) fn passes(passes: &mut [Pass], frames: &mut [[i32; 2]], n: usize) -> 
         for i in done..len {
             let mut last = [rows[BACK + i].map(|v| v >> SAMPLE)];
             pass.process::<false>(&mut last, n, i);
-            if bits(&last) >= LIMIT >> SAMPLE {
+            if !within(&last, LIMIT >> SAMPLE) {
                 return false;
             }
             rows[BACK + i] = last[0].map(|v| v << SAMPLE);
@@ -555,6 +544,43 @@ std::arch::global_asm!(
     "blo 2b",
     "barfoo_wv_end",
     ".endr",
+    ".p2align 5",
+    ".globl barfoo_wv_or",
+    ".hidden barfoo_wv_or",
+    ".type barfoo_wv_or, %function",
+    "barfoo_wv_or:",
+    "vdup.32 q15, r2",
+    "vmov.i32 q8, #0",
+    "vmov.i32 q9, #0",
+    "vldr d0, [r0]",
+    "vldr d1, [r0, #8]",
+    "vldr d2, [r0, #16]",
+    "vldr d3, [r0, #24]",
+    "2:",
+    // These are worked on while the next ones are loaded.
+    "add r0, r0, #32",
+    "subs r1, r1, #1",
+    "beq 3f",
+    "vadd.i32 q10, q0, q15",
+    "vldr d0, [r0]",
+    "vadd.i32 q11, q1, q15",
+    "vldr d1, [r0, #8]",
+    "vorr q8, q8, q10",
+    "vldr d2, [r0, #16]",
+    "vorr q9, q9, q11",
+    "vldr d3, [r0, #24]",
+    "b 2b",
+    "3:",
+    "vadd.i32 q10, q0, q15",
+    "vadd.i32 q11, q1, q15",
+    "vorr q8, q8, q10",
+    "vorr q9, q9, q11",
+    "vorr q8, q8, q9",
+    "vorr d16, d16, d17",
+    "vmov r0, r1, d16",
+    "orr r0, r0, r1",
+    "bx lr",
+    ".size barfoo_wv_or, . - barfoo_wv_or",
     ".purgem barfoo_wv_begin",
     ".purgem barfoo_wv_end",
     ".popsection",

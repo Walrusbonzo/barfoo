@@ -16,6 +16,8 @@
 
 #[cfg(target_arch = "aarch64")]
 mod arm;
+#[cfg(target_arch = "arm")]
+mod arm32;
 #[cfg(target_arch = "x86_64")]
 mod x86;
 
@@ -111,6 +113,11 @@ pub fn crc16_update(crc: u16, data: &[u8]) -> u16 {
             // numbers is part of, and the check just made says that this processor has it.
             return unsafe { arm::crc16_update_pmull(crc, data) };
         }
+    }
+    #[cfg(target_arch = "arm")]
+    if data.len() >= arm32::MIN_LENGTH && arm32::usable() {
+        // SAFETY: it was asked just now.
+        return unsafe { arm32::crc16_update_pmull(crc, data) };
     }
     crc16_update_portable(crc, data)
 }

@@ -91,6 +91,16 @@ impl DsdPcm {
         self.channels.len()
     }
 
+    /// Whether there are several.
+    pub fn is_spread(&self) -> bool {
+        self.workers.len() > 1
+    }
+
+    /// Of all channels together.
+    pub fn bytes_per_second(&self) -> f64 {
+        self.rate as f64 * self.channels.len() as f64
+    }
+
     /// How many bytes it is best to convert at once: the more, the less often threads start.
     pub fn at_once(&self) -> usize {
         if self.workers.len() > 1 { self.rate as usize * self.channels() / 10 } else { 1 }

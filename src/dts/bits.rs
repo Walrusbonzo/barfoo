@@ -202,6 +202,25 @@ impl<'a> Bits<'a> {
     /// Rice codes with `k` low bits (at most 32), folded, into `to`.
     #[inline(always)]
     pub fn rice(&mut self, k: u32, to: &mut [i32]) {
+        // FLAC's codes are the same.
+        #[cfg(target_arch = "arm")]
+        if k <= crate::flac::rice32::MOST_K && super::fast::neon() {
+            let mut to = to;
+            while !to.is_empty() {
+                let (done, at) = crate::flac::rice32::read(self.data, self.at, to, k);
+                self.at = at;
+                // What stopped it: a long code, or the end.
+                let few = (to.len() - done).min(4);
+                for v in &mut to[done..done + few] {
+                    if !self.rice_one(k, v) {
+                        *v = 0;
+                    }
+                    *v = unfold(*v as u32);
+                }
+                to = &mut to[done + few..];
+            }
+            return;
+        }
         self.rice_folded(k, to);
         // By themselves, as vectors can do it.
         for v in to {

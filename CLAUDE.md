@@ -28,7 +28,8 @@ Write what is the case, without dates or history. Figures are for one thread, in
   is needed for that build alone. ffmpeg-sys-next's Vulkan stub needs its size check changed (240 becomes 228).
   - [neon.rs](src/flac/neon.rs) has the intrinsics of both kinds of ARM, so FLAC's predictors, DTS, Atmos and part of MLP are the same code. The long
     multiplications there are assembly: the compiler takes `vmull` and `vmlal` apart and is several times slower.
-  - Assembly of its own: FLAC's codes ([rice32.rs](src/flac/rice32.rs)), DST ([arm32.rs](src/dst/arm32.rs)), WavPack's predictors, codes and hybrid words
+  - Assembly of its own: FLAC's and DTS's Rice codes ([rice32.rs](src/flac/rice32.rs)), CRC-16 where there is `vmull.p64`
+    ([arm32.rs](src/flac/crc/arm32.rs)), the headphone filters, DST ([arm32.rs](src/dst/arm32.rs)), WavPack's predictors, codes and hybrid words
     ([arm32.rs](src/wavpack/arm32.rs), [words.rs](src/wavpack/arm32/words.rs)) and both DSD modes ([arm32.rs](src/wavpack/dsd/arm32.rs)). MLP has
     [arm32.rs](src/mlp/arm32.rs), with intrinsics. Encoders, checksums and MD5 are the portable code.
   - Bit readers there load a word for each code: shifting 64 bits takes several instructions.
@@ -154,12 +155,17 @@ Official `wavpack` with its assembly, Zen 4, 16-bit: encode 664 / 553 / 437 / 33
 | A76 | 85 → 189 | 47 → 86 | 23 → 38 | 770 → 1150 |
 | A55 | 24 → 44 | 12.6 → 20.5 | 6.0 → 10.0 | 196 → 292 |
 
-**DSD to PCM, playing** (one thread → four, whole decoding; made-up music; 32-bit is the portable code)
+**32-bit ARM** (A55 at 1.11 GHz, whole decoding; portable code → now; made-up music, 5.1 at 192 kHz where nothing else is said)
 
-| | DSD64 5.1, DST | DSD256 5.1, DSF | DSD256, WavPack high | DSD512, DSF | DSD512, WavPack high |
-|---|---|---|---|---|---|
-| A55, 64-bit | 1.2 → 4.0 | 1.3 → 4.4 | 1.7 → 4.6 | 2.1 → 3.9 | 0.9 → 2.3 |
-| A55, 32-bit | 0.7 → 2.6 | 0.8 → 2.7 | 0.8 → 2.4 | 1.3 → 2.4 | 0.4 → 1.2 |
+| FLAC | WavPack very high | WavPack hybrid | MLP | DTS-HD 7 channels | Atmos, 48 kHz: 7.1.4 / headphones | DST 5.1, decoder alone |
+|---|---|---|---|---|---|---|
+| 5.9 → 21 | 1.9 → 3.7 | 2.4 → 4.0 | 4.5 → 9.3 | 2.9 → 5.3 | 4.5 / 2.8 → 6.2 / 4.8 | 0.6 → 1.4 |
+
+**DSD to PCM, playing on four threads** (A55 at 1.11 GHz, whole decoding)
+
+| | DSD64 5.1, DST | DSD256 5.1, DSF | DSD256, WavPack high | DSD512, DSF | DSD512, WavPack fast | DSD512, WavPack high |
+|---|---|---|---|---|---|---|
+| 32-bit | 2.5 | 1.8 | 2.2 | 1.5 | 1.5 | 1.2 |
 
 ## Playback threads ([src/ahead.rs](src/ahead.rs), [src/spread.rs](src/spread.rs))
 
@@ -170,6 +176,7 @@ Official `wavpack` with its assembly, Zen 4, 16-bit: encode 664 / 553 / 437 / 33
   the media server, never by the converter. What comes out must be the same with any number: `threads_change_nothing`, `dsd_threads_change_nothing`.
 - DSD to PCM ([src/dsdpcm.rs](src/dsdpcm.rs)) has a decoder and a resampler for each channel, whatever the number of threads. With more channels
   than threads the stretch is cut into parts, so that no thread is idle.
+- Where DSD is unpacked first, the next stretch is while the one before is converted (`convert_dsd`), as neither can use all threads all the time.
 - DST frames and WavPack's DSD blocks are unpacked on several threads too; DST not where AVX2 does eight frames at once. After a seek WavPack
   begins with one thread's worth, so that sound comes soon.
 - Everything else is decoded on the one thread.

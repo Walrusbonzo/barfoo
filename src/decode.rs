@@ -137,6 +137,10 @@ impl Resampler {
             for v in out.iter_mut() {
                 *v = tpdf24(*v, state);
             }
+        } else if gain == 1.0 {
+            for v in out.iter_mut() {
+                *v = (((*v).saturating_add(128) >> 8).min(0x7f_ffff)) << 8;
+            }
         } else {
             for v in out.iter_mut() {
                 let x = ((*v as f64 * gain) as i64 + 128) >> 8;
@@ -974,12 +978,45 @@ impl Decoder {
 
     /// Reads as much DSD as it is best to convert at once. Returns false at the end.
     fn pull_dsd(&mut self, dsd: &mut DsdPcm) -> Result<bool> {
-        if let Some(e) = self.failed.take() {
-            return Err(e);
+        // It may have been read while what came before was converted.
+        if dsd.packets.is_empty() {
+            if let Some(e) = self.failed.take() {
+                return Err(e);
+            }
+            dsd.packets = self.read_dsd(dsd.at_once(), dsd.bytes_per_second(), self.pos)?;
         }
-        let mut bytes = 0;
-        while !self.eof_sent && (bytes == 0 || bytes < dsd.at_once()) {
-            let at = self.pos + bytes as f64 / (dsd.rate as f64 * dsd.channels() as f64);
+        Ok(!dsd.packets.is_empty())
+    }
+
+    /// Converts what `pull_dsd` read. Where that is shared out over threads, the next stretch is unpacked
+    /// meanwhile: neither can use all of them all the time.
+    fn convert_dsd(&mut self, dsd: &mut DsdPcm) -> Vec<i32> {
+        let unpacks = matches!(self.src, Source::WavPackDsd(_) | Source::DstFile { .. } | Source::Sacd { own_dst: Some(_), .. });
+        if !unpacks || !dsd.is_spread() {
+            return dsd.convert();
+        }
+        let (at_once, rate) = (dsd.at_once(), dsd.bytes_per_second());
+        let next = self.pos + dsd.packets.iter().map(Vec::len).sum::<usize>() as f64 / rate;
+        let (done, read) = std::thread::scope(|s| {
+            let converting = std::thread::Builder::new().name("converting".into()).spawn_scoped(s, || dsd.convert());
+            let read = converting.is_ok().then(|| self.read_dsd(at_once, rate, next));
+            (converting.ok().map(|c| c.join().unwrap_or_else(|e| std::panic::resume_unwind(e))), read)
+        });
+        match read {
+            Some(Ok(packets)) => dsd.packets = packets,
+            Some(Err(e)) => self.failed = Some(e),
+            None => {}
+        }
+        // There may have been no thread for it.
+        done.unwrap_or_else(|| dsd.convert())
+    }
+
+    /// Packets of DSD with `at_once` bytes or more, or what is left. `rate`: in bytes a second. `pos`: where
+    /// the first one falls, for the log.
+    fn read_dsd(&mut self, at_once: usize, rate: f64, pos: f64) -> Result<Vec<Vec<u8>>> {
+        let (mut packets, mut bytes) = (Vec::new(), 0);
+        while !self.eof_sent && (bytes == 0 || bytes < at_once) {
+            let at = pos + bytes as f64 / rate;
             match self.dsd_packet(at) {
                 Ok(Some((packet, time))) => {
                     self.diag.settling = false;
@@ -990,7 +1027,7 @@ impl Decoder {
                         self.resync = false;
                     }
                     bytes += packet.len();
-                    dsd.packets.push(packet);
+                    packets.push(packet);
                 }
                 Ok(None) => self.eof_sent = true,
                 Err(e) if bytes == 0 => return Err(e),
@@ -1000,7 +1037,7 @@ impl Decoder {
                 }
             }
         }
-        Ok(bytes > 0)
+        Ok(packets)
     }
 
     /// The next packet of plain DSD and its time, where the source gives one. `at`: where it falls, for
@@ -1071,8 +1108,10 @@ impl Decoder {
                 None => data,
             };
         }
-        if let Some(dsd) = self.dsd.as_mut() {
-            return dsd.convert();
+        if let Some(mut dsd) = self.dsd.take() {
+            let samples = self.convert_dsd(&mut dsd);
+            self.dsd = Some(dsd);
+            return samples;
         }
         // Position from the frame's own timestamp after a seek, and on every frame until the
         // seek target is reached: a decoder finding its feet after a jump can drop or hold

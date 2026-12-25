@@ -15,8 +15,8 @@ use crate::flac::neon::*;
 pub use super::neon::{output, wide_matrix, wide_output};
 use super::neon::columns_of_pair;
 
-/// Channels of a substream that the loops take at most.
-pub const CHANNELS: usize = 8;
+/// Channels of a substream that the loops take at most: all that Atmos has.
+pub const CHANNELS: usize = ROW;
 
 /// Whether to use what is here. `BARFOO_MLP=plain` forces the portable code, for testing.
 pub fn usable() -> bool {

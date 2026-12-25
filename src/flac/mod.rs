@@ -20,7 +20,7 @@ pub(crate) mod neon;
 // Decoder side.
 mod bitreader;
 #[cfg(target_arch = "arm")]
-mod rice32;
+pub(crate) mod rice32;
 pub mod decoder;
 mod metadata_read;
 

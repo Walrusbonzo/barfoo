@@ -290,25 +290,19 @@ mod arm {
 
     /// Samples worked out at a time, as many as an access unit has at 48 kHz, and taps.
     const ROWS: usize = 40;
-    const TAPS: usize = 32;
+    const TAPS: usize = if cfg!(target_arch = "aarch64") { 32 } else { 8 };
 
     /// `convolve` for `ROWS` samples at a time. Gives how many that made.
     pub fn convolve(out: &mut [f32], filter: &[f32], past: &[f32], taps: usize) -> usize {
         let count = out.len() / ROWS * ROWS;
         assert!(past.len() >= taps + count && filter.len() <= taps + 1);
-        #[cfg(target_arch = "aarch64")]
         let (many, rest) = filter.as_chunks::<TAPS>();
-        // There are no registers left to load ahead, and what follows for single taps is as fast.
-        #[cfg(target_arch = "arm")]
-        let (many, rest): (&[[f32; TAPS]], _) = (&[], filter);
         for at in (0..count).step_by(ROWS) {
             // SAFETY: `past` reaches from `filter.len() - 1` samples before the first one to the last.
             unsafe {
                 let mut from = past.as_ptr().add(taps + at);
                 let mut sums = [vdupq_n_f32(0.0); ROWS / 4];
-                #[cfg_attr(target_arch = "arm", allow(clippy::never_loop, unused_variables))]
                 for by in many {
-                    #[cfg(target_arch = "aarch64")]
                     add(&mut sums, by, from);
                     from = from.sub(TAPS);
                 }
@@ -380,6 +374,147 @@ mod arm {
             inout("v5") sums[5], inout("v6") sums[6], inout("v7") sums[7], inout("v8") sums[8], inout("v9") sums[9],
             out("v10") _, out("v11") _, out("v12") _, out("v13") _, out("v14") _, out("v15") _, out("v16") _, out("v17") _,
             out("v29") _, out("v30") _, out("v31") _,
+            options(nostack, readonly),
+        );
+    }
+
+    /// The same for 32-bit ARM, whose registers hold eight taps: `d0[0]` is the first one, and q6 to q15 are the
+    /// sums. The samples that the first tap has for the first sum come in the eighth place.
+    #[cfg(target_arch = "arm")]
+    #[inline]
+    unsafe fn add(sums: &mut [float32x4_t; ROWS / 4], by: &[f32; TAPS], from: *const f32) {
+        std::arch::asm!("
+            vld1.32 {{d0, d1, d2, d3}}, [{by}]
+            vld1.32 {{d4, d5}}, [{from}], {step}
+            vld1.32 {{d6, d7}}, [{from}], {step}
+            vmla.f32 q6, q2, d3[1]
+            vld1.32 {{d8, d9}}, [{from}], {step}
+            vmla.f32 q6, q3, d3[0]
+            vld1.32 {{d4, d5}}, [{from}], {step}
+            vmla.f32 q6, q4, d2[1]
+            vld1.32 {{d6, d7}}, [{from}], {step}
+            vmla.f32 q6, q2, d2[0]
+            vld1.32 {{d8, d9}}, [{from}], {step}
+            vmla.f32 q6, q3, d1[1]
+            vld1.32 {{d4, d5}}, [{from}], {step}
+            vmla.f32 q7, q3, d3[1]
+            vmla.f32 q6, q4, d1[0]
+            vld1.32 {{d6, d7}}, [{from}], {step}
+            vmla.f32 q7, q4, d3[0]
+            vmla.f32 q6, q2, d0[1]
+            vld1.32 {{d8, d9}}, [{from}], {step}
+            vmla.f32 q7, q2, d2[1]
+            vmla.f32 q6, q3, d0[0]
+            vld1.32 {{d4, d5}}, [{from}], {step}
+            vmla.f32 q7, q3, d2[0]
+            vmla.f32 q7, q4, d1[1]
+            vld1.32 {{d6, d7}}, [{from}], {step}
+            vmla.f32 q8, q4, d3[1]
+            vmla.f32 q7, q2, d1[0]
+            vld1.32 {{d8, d9}}, [{from}], {step}
+            vmla.f32 q8, q2, d3[0]
+            vmla.f32 q7, q3, d0[1]
+            vld1.32 {{d4, d5}}, [{from}], {step}
+            vmla.f32 q8, q3, d2[1]
+            vmla.f32 q7, q4, d0[0]
+            vld1.32 {{d6, d7}}, [{from}], {step}
+            vmla.f32 q8, q4, d2[0]
+            vmla.f32 q8, q2, d1[1]
+            vld1.32 {{d8, d9}}, [{from}], {step}
+            vmla.f32 q9, q2, d3[1]
+            vmla.f32 q8, q3, d1[0]
+            vld1.32 {{d4, d5}}, [{from}], {step}
+            vmla.f32 q9, q3, d3[0]
+            vmla.f32 q8, q4, d0[1]
+            vld1.32 {{d6, d7}}, [{from}], {step}
+            vmla.f32 q9, q4, d2[1]
+            vmla.f32 q8, q2, d0[0]
+            vld1.32 {{d8, d9}}, [{from}], {step}
+            vmla.f32 q9, q2, d2[0]
+            vmla.f32 q9, q3, d1[1]
+            vld1.32 {{d4, d5}}, [{from}], {step}
+            vmla.f32 q10, q3, d3[1]
+            vmla.f32 q9, q4, d1[0]
+            vld1.32 {{d6, d7}}, [{from}], {step}
+            vmla.f32 q10, q4, d3[0]
+            vmla.f32 q9, q2, d0[1]
+            vld1.32 {{d8, d9}}, [{from}], {step}
+            vmla.f32 q10, q2, d2[1]
+            vmla.f32 q9, q3, d0[0]
+            vld1.32 {{d4, d5}}, [{from}], {step}
+            vmla.f32 q10, q3, d2[0]
+            vmla.f32 q10, q4, d1[1]
+            vld1.32 {{d6, d7}}, [{from}], {step}
+            vmla.f32 q11, q4, d3[1]
+            vmla.f32 q10, q2, d1[0]
+            vld1.32 {{d8, d9}}, [{from}], {step}
+            vmla.f32 q11, q2, d3[0]
+            vmla.f32 q10, q3, d0[1]
+            vld1.32 {{d4, d5}}, [{from}], {step}
+            vmla.f32 q11, q3, d2[1]
+            vmla.f32 q10, q4, d0[0]
+            vld1.32 {{d6, d7}}, [{from}], {step}
+            vmla.f32 q11, q4, d2[0]
+            vmla.f32 q11, q2, d1[1]
+            vld1.32 {{d8, d9}}, [{from}], {step}
+            vmla.f32 q12, q2, d3[1]
+            vmla.f32 q11, q3, d1[0]
+            vld1.32 {{d4, d5}}, [{from}], {step}
+            vmla.f32 q12, q3, d3[0]
+            vmla.f32 q11, q4, d0[1]
+            vld1.32 {{d6, d7}}, [{from}], {step}
+            vmla.f32 q12, q4, d2[1]
+            vmla.f32 q11, q2, d0[0]
+            vld1.32 {{d8, d9}}, [{from}], {step}
+            vmla.f32 q12, q2, d2[0]
+            vmla.f32 q12, q3, d1[1]
+            vld1.32 {{d4, d5}}, [{from}], {step}
+            vmla.f32 q13, q3, d3[1]
+            vmla.f32 q12, q4, d1[0]
+            vld1.32 {{d6, d7}}, [{from}], {step}
+            vmla.f32 q13, q4, d3[0]
+            vmla.f32 q12, q2, d0[1]
+            vld1.32 {{d8, d9}}, [{from}], {step}
+            vmla.f32 q13, q2, d2[1]
+            vmla.f32 q12, q3, d0[0]
+            vld1.32 {{d4, d5}}, [{from}], {step}
+            vmla.f32 q13, q3, d2[0]
+            vmla.f32 q13, q4, d1[1]
+            vld1.32 {{d6, d7}}, [{from}], {step}
+            vmla.f32 q14, q4, d3[1]
+            vmla.f32 q13, q2, d1[0]
+            vld1.32 {{d8, d9}}, [{from}], {step}
+            vmla.f32 q14, q2, d3[0]
+            vmla.f32 q13, q3, d0[1]
+            vld1.32 {{d4, d5}}, [{from}], {step}
+            vmla.f32 q14, q3, d2[1]
+            vmla.f32 q13, q4, d0[0]
+            vld1.32 {{d6, d7}}, [{from}], {step}
+            vmla.f32 q14, q4, d2[0]
+            vmla.f32 q14, q2, d1[1]
+            vld1.32 {{d8, d9}}, [{from}], {step}
+            vmla.f32 q15, q2, d3[1]
+            vmla.f32 q14, q3, d1[0]
+            vld1.32 {{d4, d5}}, [{from}], {step}
+            vmla.f32 q15, q3, d3[0]
+            vmla.f32 q14, q4, d0[1]
+            vld1.32 {{d6, d7}}, [{from}], {step}
+            vmla.f32 q15, q4, d2[1]
+            vmla.f32 q14, q2, d0[0]
+            vld1.32 {{d8, d9}}, [{from}], {step}
+            vmla.f32 q15, q2, d2[0]
+            vmla.f32 q15, q3, d1[1]
+            vld1.32 {{d4, d5}}, [{from}], {step}
+            vmla.f32 q15, q4, d1[0]
+            vld1.32 {{d6, d7}}, [{from}], {step}
+            vmla.f32 q15, q2, d0[1]
+            vmla.f32 q15, q3, d0[0]",
+            by = in(reg) by,
+            step = in(reg) 4,
+            from = inout(reg) from.sub(TAPS - 1) => _,
+            inout("q6") sums[0], inout("q7") sums[1], inout("q8") sums[2], inout("q9") sums[3], inout("q10") sums[4],
+            inout("q11") sums[5], inout("q12") sums[6], inout("q13") sums[7], inout("q14") sums[8], inout("q15") sums[9],
+            out("q0") _, out("q1") _, out("q2") _, out("q3") _, out("q4") _,
             options(nostack, readonly),
         );
     }

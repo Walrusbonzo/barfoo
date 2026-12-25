@@ -5,7 +5,7 @@
 
 /// Reads codes with parameter `k`, at most `MOST_K`, from bit `at` of `data` on into `out`, for as long as
 /// none is long and the data's end isn't near. Gives how many, and where the next bit is.
-pub(super) fn read(data: &[u8], at: usize, out: &mut [i32], k: u32) -> (usize, usize) {
+pub(crate) fn read(data: &[u8], at: usize, out: &mut [i32], k: u32) -> (usize, usize) {
     assert!(k <= MOST_K);
     let last = data.len().saturating_sub(GROUP);
     let mut s = State { data: data.as_ptr(), at, last: last * 8, k, longer: k + 1, down: 32 - k, zeros: WHOLE - 1 - k };
@@ -16,7 +16,7 @@ pub(super) fn read(data: &[u8], at: usize, out: &mut [i32], k: u32) -> (usize, u
 
 /// How many bits are sure to be there wherever a word is loaded.
 const WHOLE: u32 = 25;
-pub(super) const MOST_K: u32 = WHOLE - 3;
+pub(crate) const MOST_K: u32 = WHOLE - 3;
 /// More bytes than four codes take and are read from.
 const GROUP: usize = 4 * WHOLE as usize / 8 + 8;
 

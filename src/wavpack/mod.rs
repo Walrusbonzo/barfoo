@@ -376,6 +376,18 @@ fn decode_block(main: &Block, rest: Option<&Block>, out: &mut [i32], stride: usi
         }
         return Ok(());
     }
+    if f & INT32 == 0 && expected.is_none() {
+        // Only the shift, for channels among others.
+        for frame in out[..h.frames * stride - (stride - h.channels())].chunks_mut(stride) {
+            for v in &mut frame[..n] {
+                *v <<= 32 - bits + shift;
+            }
+            if f & FALSE_STEREO != 0 {
+                frame[1] = frame[0];
+            }
+        }
+        return Ok(());
+    }
     for i in 0..h.frames {
         let offset = i * stride;
         for v in &mut out[offset..offset + n] {

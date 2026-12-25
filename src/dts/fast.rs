@@ -733,6 +733,43 @@ pub fn turn(from: [&[i32; 8]; 8]) -> [[i32; 8]; 8] {
     to
 }
 
+/// `interleave` for four samples of two channels together, or of one that is left over. Gives how many of
+/// each channel that made.
+#[cfg(target_arch = "arm")]
+fn interleave_pairs(from: &[(&[i32], u32)], bits: u32, to: &mut [i32]) -> usize {
+    use crate::flac::neon::*;
+    let n = from.len().max(1);
+    let count = to.len() / n / 4 * 4;
+    assert!(from.iter().all(|f| f.0.len() >= count));
+    // SAFETY: rows up to `count` are within all of `from` and `to`, as is each row's pair of channels.
+    unsafe {
+        let (least, most, up) = (vdupq_n_s32(-1 << (bits - 1)), vdupq_n_s32((1 << (bits - 1)) - 1), vdupq_n_s32(32 - bits as i32));
+        let load = |from: *const i32, shift: int32x4_t| vshlq_s32(vminq_s32(vmaxq_s32(vshlq_s32(vld1q_s32(from), shift), least), most), up);
+        for (c, pair) in from.chunks(2).enumerate() {
+            let to = to.as_mut_ptr().add(2 * c);
+            let (first, a_shift) = (pair[0].0.as_ptr(), vdupq_n_s32((pair[0].1 & 31) as i32));
+            for at in (0..count).step_by(4) {
+                let to = to.add(at * n);
+                let a = load(first.add(at), a_shift);
+                if let [_, (second, shift)] = pair {
+                    let b = load(second.as_ptr().add(at), vdupq_n_s32((shift & 31) as i32));
+                    let (e, f) = (vzip1q_s32(a, b), vzip2q_s32(a, b));
+                    vst1_s32(to, vget_low_s32(e));
+                    vst1_s32(to.add(n), vget_high_s32(e));
+                    vst1_s32(to.add(2 * n), vget_low_s32(f));
+                    vst1_s32(to.add(3 * n), vget_high_s32(f));
+                } else {
+                    vst1q_lane_s32::<0>(to, a);
+                    vst1q_lane_s32::<1>(to.add(n), a);
+                    vst1q_lane_s32::<2>(to.add(2 * n), a);
+                    vst1q_lane_s32::<3>(to.add(3 * n), a);
+                }
+            }
+        }
+    }
+    count
+}
+
 compiled! {
     /// Put the channels' samples in order, one of each at a time, left-justified. Each is shifted by
     /// its own number of bits first, and clipped to `bits`.
@@ -745,6 +782,10 @@ fn plain_interleave<const FMA: bool>(from: &[(&[i32], u32)], bits: u32, to: &mut
     let one = |v: i32, shift: u32| v.wrapping_shl(shift).clamp(-most, most - 1) << (32 - bits);
     let samples = to.len() / channels.max(1);
     let mut at = 0;
+    #[cfg(target_arch = "arm")]
+    if neon() {
+        at = interleave_pairs(from, bits, to);
+    }
     if (3..=8).contains(&channels) {
         // Eight are written at a time, of which the next ones overwrite what is too much.
         while at + 8 <= samples && at * channels + 7 * channels + 8 <= to.len() {
@@ -761,7 +802,7 @@ fn plain_interleave<const FMA: bool>(from: &[(&[i32], u32)], bits: u32, to: &mut
             at += 8;
         }
     } else if let [(a, first), (b, second)] = from {
-        for ((to, a), b) in to.chunks_exact_mut(2).zip(*a).zip(*b) {
+        for ((to, a), b) in to[2 * at..].chunks_exact_mut(2).zip(&a[at..]).zip(&b[at..]) {
             (to[0], to[1]) = (one(*a, *first), one(*b, *second));
         }
         return;
