@@ -599,6 +599,14 @@ impl DstDecoder {
                 let first = held[ch].0 == usize::MAX;
                 if first || held[ch].0 != f {
                     chan.near = self.near[f];
+                    #[cfg(target_arch = "x86_64")]
+                    {
+                        chan.far = match self.pred_order[f] {
+                            1..=16 => 0,
+                            17..=64 => 48,
+                            _ => FAR as u8,
+                        };
+                    }
                     #[cfg(target_arch = "aarch64")]
                     chan.arm.set_near(&self.near[f]);
                     work.rows[ch] = &raw const self.rows[f];
@@ -606,6 +614,10 @@ impl DstDecoder {
                 }
                 if first || held[ch].1 != table {
                     chan.p = table.map_or(HALF, |t| self.p_code[t]);
+                    #[cfg(target_arch = "x86_64")]
+                    {
+                        chan.fixed = chan.p.iter().all(|&p| p == chan.p[0]);
+                    }
                     #[cfg(target_arch = "aarch64")]
                     chan.arm.set_p(&chan.p);
                 }
@@ -758,6 +770,13 @@ struct ChanWork {
     /// The bits of the group before the one in progress, the newest lowest. For the version in
     /// Rust.
     last_group: u8,
+    /// How many far sums the assembly adds before writing the last eight.
+    /// Rounded up to 0, 48 or 112 to match the three paths in `x86`.
+    #[cfg(target_arch = "x86_64")]
+    far: u8,
+    /// All predictions use the same probability for this stretch.
+    #[cfg(target_arch = "x86_64")]
+    fixed: bool,
     /// The tables again, placed as the ARM version wants them.
     #[cfg(target_arch = "aarch64")]
     arm: arm::Tables,
@@ -802,6 +821,10 @@ impl Work {
             p: [0; AC_HISMAX],
             sums_current: false,
             last_group: 0,
+            #[cfg(target_arch = "x86_64")]
+            far: 0,
+            #[cfg(target_arch = "x86_64")]
+            fixed: false,
             #[cfg(target_arch = "aarch64")]
             arm: arm::Tables::new(),
         };
@@ -1014,12 +1037,18 @@ fn stretch<'a, const N: usize, const ASM: bool>(ac: Ac<'a>, work: &mut Work, row
             // Safety: `first` is at most `WINDOW - GROUP`, so these end inside the sums.
             const { assert!(NEAR - 2 * GROUP + REACH <= SPILL) };
             let sums: &mut [i16; REACH] = unsafe { &mut *work.sums[$ch].as_mut_ptr().add($first + NEAR - GROUP).cast() };
-            let (sums, new) = sums.split_at_mut(FAR);
-            for (sum, add) in sums.iter_mut().zip(&row[..FAR]) {
+            // Match the assembly's last store when Rust finishes a short stretch.
+            #[cfg(target_arch = "x86_64")]
+            let far = if ASM { work.ch[$ch].far as usize } else { FAR };
+            #[cfg(not(target_arch = "x86_64"))]
+            let far = FAR;
+            let reach = far + (REACH - FAR);
+            let (sums, new) = sums[..reach].split_at_mut(far);
+            for (sum, add) in sums.iter_mut().zip(&row[..far]) {
                 *sum = sum.wrapping_add(*add);
             }
             // The last have had nothing added yet: what is there is left over.
-            new.copy_from_slice(&row[FAR..REACH]);
+            new.copy_from_slice(&row[far..reach]);
         };
     }
     let mut bit_nr = start;
@@ -1337,6 +1366,108 @@ pub(crate) mod tests {
                         want += if byte & (1 << (back % 8)) == 0 { -coef[lag] } else { coef[lag] };
                     }
                     assert_eq!(*sum, want, "start {start}, channel {ch}, step {step}");
+                }
+            }
+        }
+    }
+
+    /// Mix short and full filters in a single batch. Reuse the decoders while
+    /// switching between constant probabilities, one varying lane, and all varying.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn filter_lengths_and_constant_tables() {
+        let mut random = Random(0xf039_db29_33b2_81c7);
+        for channels in 1..=MAX_CHANNELS {
+            let mut one = DstDecoder::new(channels, 300);
+            let mut together = [DstFrames::new(channels, 300), DstFrames::new(channels, 300)];
+            if let Some(many) = &mut together[1].workers[0].many {
+                many.wide = false;
+            }
+            let orders = [1, 16, 17, 31, 32, 33, 63, 64, 65, 95, 96, 97, 127, 128, 15, 2];
+            for (offset, varying) in [(0, 8), (8, 0), (0, 1), (8, 8)] {
+                let mut frames = Vec::new();
+                let mut expected = Vec::new();
+                for lane in 0..many::LANES {
+                    let mut w = Writer::default();
+                    w.put(0b111110, 6); // One segment, separate filter and table per channel.
+                    for ch in 1..channels as u32 {
+                        w.put(ch, log2_round_up(ch));
+                    }
+                    for ch in 0..channels {
+                        w.put(((lane + ch) % 2) as u32, 1);
+                    }
+                    for ch in 0..channels {
+                        let order = orders[(offset + lane + ch) % orders.len()];
+                        w.put(order - 1, SIZE_CODEDPREDORDER);
+                        w.put(0, 1);
+                        for _ in 0..order {
+                            w.put(random.next() as u32, SIZE_PREDCOEF);
+                        }
+                    }
+                    for ch in 0..channels {
+                        w.put(AC_HISMAX as u32 - 1, AC_HISBITS);
+                        w.put(0, 1);
+                        // When just one lane varies, leave alternate channels constant.
+                        let varies = lane < varying && (varying != 1 || ch % 2 == 0);
+                        for i in 0..AC_HISMAX {
+                            let p = if varies { i * 2 } else { lane * 13 + ch };
+                            w.put(p as u32, AC_BITS - 1);
+                        }
+                    }
+                    w.put(0, 1);
+                    w.bytes.extend((0..one.frame_bytes()).map(|_| random.next() as u8));
+                    let mut want = vec![0; one.frame_bytes()];
+                    one.decode_with(&w.bytes, &mut want, Tier::Plain).unwrap();
+                    let mut got = vec![0; one.frame_bytes()];
+                    one.decode(&w.bytes, &mut got).unwrap();
+                    assert!(got == want, "single frame, {channels} channels, lane {lane}");
+                    expected.push(want);
+                    frames.push(w.bytes);
+                }
+                for batch in &mut together {
+                    for (got, want) in batch.decode(&frames).into_iter().zip(&expected) {
+                        assert!(&got.unwrap() == want, "batch, {channels} channels, {varying} varying");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Switching only the probability table must leave the filter's sums valid
+    /// even after the short filter has wrapped the window twice.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn probability_change_with_short_filter() {
+        let mut random = Random(0xe27b_9ea6_1704_b64d);
+        let mut one = DstDecoder::new(1, 256);
+        let mut together = [DstFrames::new(1, 256), DstFrames::new(1, 256)];
+        if let Some(many) = &mut together[1].workers[0].many {
+            many.wide = false;
+        }
+        for order in [128, 16] {
+            let mut w = Writer::default();
+            w.put(0b101110, 6); // One filter segment, two probability segments.
+            let width = log2_round_up(256 - MIN_PSEG_LEN / 8);
+            w.put(1, width);
+            w.put(16, width);
+            w.put(0b101110, 6); // End segments, map tables 0 and 1, no lead-in.
+            w.put(order - 1, SIZE_CODEDPREDORDER);
+            w.put(0, 1);
+            for _ in 0..order {
+                w.put(random.next() as u32, SIZE_PREDCOEF);
+            }
+            w.put(0, AC_HISBITS); // Constant, then a table with two different entries.
+            w.put(1, AC_HISBITS);
+            w.put(0, 1);
+            w.put(0, AC_BITS - 1);
+            w.put(127, AC_BITS - 1);
+            w.put(0, 1);
+            w.bytes.extend((0..256).map(|_| random.next() as u8));
+            let mut expected = vec![0; 256];
+            one.decode_with(&w.bytes, &mut expected, Tier::Plain).unwrap();
+            for batch in &mut together {
+                for got in batch.decode(&[&w.bytes; many::LANES]) {
+                    assert!(got.unwrap() == expected, "order {order}");
                 }
             }
         }
