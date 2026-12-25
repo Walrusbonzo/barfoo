@@ -1,4 +1,6 @@
 #![cfg_attr(target_arch = "arm", feature(stdarch_arm_neon_intrinsics))]
+// Some parts are only there for the vector code of other CPUs.
+#![cfg_attr(target_arch = "arm", allow(dead_code))]
 
 mod ahead;
 mod atmos;

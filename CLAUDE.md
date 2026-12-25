@@ -24,8 +24,8 @@ Write what is the case, without dates or history. Figures are for one thread, in
 - Every fast path has a portable one beside it with the same results, and tests that compare them. Change them together.
   `BARFOO_DST`, `BARFOO_WAVPACK` (PCM only), `BARFOO_MLP`, `BARFOO_DTS` and `BARFOO_RENDER` set to `plain` force
   the portable code.
-- 32-bit ARM with NEON (`thumbv7neon-linux-androideabi`) builds too, but the app doesn't ship it. Its intrinsics aren't stable: `RUSTC_BOOTSTRAP=barfoo`
-  is needed for that build alone. ffmpeg-sys-next's Vulkan stub needs its size check changed (240 becomes 228).
+- 32-bit ARM with NEON (`thumbv7neon-linux-androideabi`) is for devices whose Android is 32-bit only. Its intrinsics aren't stable: `RUSTC_BOOTSTRAP=barfoo`
+  is needed for that build alone, and ffmpeg-sys-next's Vulkan stand-in checks a size that only holds in 64 bits. `build-engine.sh` sees to both.
   - [neon.rs](src/flac/neon.rs) has the intrinsics of both kinds of ARM, so FLAC's predictors, DTS, Atmos and part of MLP are the same code. The long
     multiplications there are assembly: the compiler takes `vmull` and `vmlal` apart and is several times slower.
   - Assembly of its own: FLAC's and DTS's Rice codes ([rice32.rs](src/flac/rice32.rs)), CRC-16 where there is `vmull.p64`
@@ -366,8 +366,8 @@ Official `wavpack` with its assembly, Zen 4, 16-bit: encode 664 / 553 / 437 / 33
 
 **Player mode**: `EngineService` runs `barfoo daemon` on the device, shipped as `libbarfoo.so`, with the API on 127.0.0.1 only.
 
-- Build: `android/native/build-deps.sh <abi>` once, `android/native/build-engine.sh <abi> [debug]`, then Gradle. ABIs: `arm64-v8a`, `x86_64`
-  (emulator). Needs rustup's toolchain in `~/.cargo/bin`.
+- Build: `android/native/build-deps.sh <abi>` once, `android/native/build-engine.sh <abi> [debug]`, then Gradle. ABIs: `arm64-v8a`, `armeabi-v7a`
+  (32-bit devices; needs `rustup target add thumbv7neon-linux-androideabi`), `x86_64` (emulator). Needs rustup's toolchain in `~/.cargo/bin`.
 - Release: `gradle assembleRelease`, then `android/native/sign-release.sh`. The user types the key's password; never ask for it. A debug
   build won't install over a release build.
 - Output is AAudio ([src/output_android.rs](src/output_android.rs)), mixed to stereo by `convert::matrix`. No passthrough or USB bit-perfect mode.
@@ -381,3 +381,4 @@ Official `wavpack` with its assembly, Zen 4, 16-bit: encode 664 / 553 / 437 / 33
 - FFmpeg must find libsoxr by relative paths, as it keeps its configure options.
 - Emulator: the host is `10.0.2.2`. Running the arm64 engine there by hand needs `-C link-arg=-Wl,-rpath,<folder>`, and `barfoo convert` may
   crash in `libndk_translation.so` as it exits, after its files are finished.
+- The 32-bit engine hasn't been run on a 32-bit Android: only its code, statically linked, on an A55 under Linux and in `qemu-arm-static`.

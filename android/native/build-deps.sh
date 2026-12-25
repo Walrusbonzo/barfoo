@@ -3,6 +3,7 @@
 # one Android ABI.
 #
 #   android/native/build-deps.sh arm64-v8a     (phones and tablets)
+#   android/native/build-deps.sh armeabi-v7a   (devices whose Android is 32-bit only)
 #   android/native/build-deps.sh x86_64        (the emulator)
 #
 # Sources are unpacked in $DEPS/src (default ~/Android/barfoo-deps), results go to
@@ -10,7 +11,7 @@
 # doesn't end up in FFmpeg's configuration string.
 set -eu
 
-ABI=${1:?usage: build-deps.sh arm64-v8a|x86_64}
+ABI=${1:?usage: build-deps.sh arm64-v8a|armeabi-v7a|x86_64}
 DEPS=${DEPS:-$HOME/Android/barfoo-deps}
 NDK=${NDK:-$(ls -d "$HOME"/Android/ndk/* | sort -V | tail -1)}
 API=26
@@ -27,8 +28,10 @@ FFMPEG_WITH="$FFMPEG libbluray libsoxr $LAME aac"
 MESON=${MESON:-$DEPS/venv/bin/meson}
 
 case $ABI in
-    arm64-v8a) TRIPLE=aarch64-linux-android; ARCH=aarch64; ASM= ;;
-    x86_64) TRIPLE=x86_64-linux-android; ARCH=x86_64; ASM=--disable-x86asm ;;
+    arm64-v8a) TRIPLE=aarch64-linux-android; CC=$TRIPLE$API-clang; ARCH=aarch64; ASM= ;;
+    # Its compiler has another name than its triple. Only for CPUs with NEON, as barfoo is.
+    armeabi-v7a) TRIPLE=arm-linux-androideabi; CC=armv7a-linux-androideabi$API-clang; ARCH=arm; ASM="--cpu=armv7-a --enable-neon" ;;
+    x86_64) TRIPLE=x86_64-linux-android; CC=$TRIPLE$API-clang; ARCH=x86_64; ASM=--disable-x86asm ;;
     *) echo "unknown ABI $ABI" >&2; exit 1 ;;
 esac
 
@@ -51,7 +54,7 @@ if [ ! -e "$OUT/lib/libbluray.a" ]; then
 CROSS=$BUILD/meson-cross.ini
 cat > "$CROSS" <<EOF
 [binaries]
-c = '$TRIPLE$API-clang'
+c = '$CC'
 ar = 'llvm-ar'
 strip = 'llvm-strip'
 pkg-config = 'false'
@@ -94,7 +97,7 @@ if [ "$(cat "$OUT/lib/.lame-version" 2>/dev/null)" != "$LAME" ]; then
 rm -rf "$BUILD/lame"
 mkdir -p "$BUILD/lame"
 cd "$BUILD/lame"
-CC=$TRIPLE$API-clang AR=llvm-ar RANLIB=llvm-ranlib CPPFLAGS="-fmacro-prefix-map=$DEPS/src/=" \
+CC=$CC AR=llvm-ar RANLIB=llvm-ranlib CPPFLAGS="-fmacro-prefix-map=$DEPS/src/=" \
 "$DEPS/src/$LAME/configure" \
     --host=$TRIPLE --prefix="$OUT" --disable-shared --enable-static --with-pic \
     --disable-frontend --disable-decoder >/dev/null
@@ -115,7 +118,7 @@ cd "$BUILD/ffmpeg"
 PKG_CONFIG_LIBDIR="$OUT/lib/pkgconfig" PKG_CONFIG_PATH= \
 "$DEPS/src/$FFMPEG/configure" \
     --prefix=/ --target-os=android --arch=$ARCH --enable-cross-compile \
-    --cc=$TRIPLE$API-clang --cxx=$TRIPLE$API-clang++ --ar=llvm-ar --nm=llvm-nm \
+    --cc=$CC --cxx=$CC++ --ar=llvm-ar --nm=llvm-nm \
     --ranlib=llvm-ranlib --strip=llvm-strip \
     --enable-shared --disable-static --enable-pic $ASM \
     --disable-programs --disable-doc --disable-network \

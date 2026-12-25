@@ -665,7 +665,7 @@ fn serve(mut conn: TcpStream, items: &Items, fetched: &Ids, unreadable: &Ids) ->
                         let mut drop = 0;
                         if let Some(t) = target {
                             let at = (chunk.pos * fmt.rate as f64).round() as u64;
-                            drop = (t.saturating_sub(at) as usize).min(chunk.data.len() / in_ch);
+                            drop = t.saturating_sub(at).min((chunk.data.len() / in_ch) as u64) as usize;
                             if drop < chunk.data.len() / in_ch {
                                 target = None;
                             }
