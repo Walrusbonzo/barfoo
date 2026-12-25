@@ -22,7 +22,8 @@ Write what is the case, without dates or history. Figures are for one thread, in
 - It must run on x86-64 with AVX-512 (Zen 4, the development machine), x86-64 with only AVX2 (Zen 2), and 64-bit ARM, large
   cores and small in-order ones. Never `target-cpu=native`: CPU-specific code is chosen at run time.
 - Every fast path has a portable one beside it with the same results, and tests that compare them. Change them together.
-  `BARFOO_DST`, `BARFOO_WAVPACK` (PCM only), `BARFOO_MLP` and `BARFOO_RENDER` set to `plain` force the portable code.
+  `BARFOO_DST`, `BARFOO_WAVPACK` (PCM only), `BARFOO_MLP`, `BARFOO_DTS` and `BARFOO_RENDER` set to `plain` force
+  the portable code.
 - One thread per track: the converter runs a track per thread.
 - No closures with vector instructions in a hot loop unless timed: whether they are inlined changes with unrelated code.
 - On ARM ask `in_order` ([src/flac/cores.rs](src/flac/cores.rs)) which kind of core the thread is on, now and then. What suits one
@@ -119,7 +120,14 @@ Official `wavpack` with its assembly, Zen 4, 16-bit: encode 664 / 553 / 437 / 33
 | A76 | 41 → 69 | 36 → 60 | 34 → 57 | 32 → 55 | 21 → 47 |
 | A55 | 13 → 23 | 11 → 18 | 10 → 17 | 9 → 16 | 4.6 → 13 |
 
-**DTS-HD Master Audio**: about 80 on Zen 4 (7.1 clip), where FFmpeg makes 93. Not optimised yet.
+**DTS-HD Master Audio** (a real 7.1 clip with its core; made-up 7.1 and 2.0; FFmpeg on Zen 4: about 90 for the clip)
+
+| | 7.1 24/48 clip | 7.1 24/96 | 7.1 24/192, two bands | 2.0 16/48, no core |
+|---|---|---|---|---|
+| Zen 4 | 138 → 433 | 69 → 185 | 35 → 95 | 1322 → 2224 |
+| Zen 4, portable code | 138 → 274 | 69 → 128 | 35 → 50 | 1322 → 2007 |
+| A76 | 70 → 140 | 38 → 63 | 18.5 → 29 | 628 → 860 |
+| A55 | 24 → 41 | 12.6 → 19 | 6.0 → 9.4 | 196 → 276 |
 
 ## FLAC ([src/flac](src/flac/mod.rs))
 
@@ -229,15 +237,22 @@ Official `wavpack` with its assembly, Zen 4, 16-bit: encode 664 / 553 / 437 / 33
 
 | Part | Rust, all processors | x86-64 | ARM |
 |---|---|---|---|
-| All | Straight port, not optimised | None | None |
+| Core's synthesis and LFE | Eight samples of a band at once, products in `f64`, which are exact (`Eight` in [fast.rs](src/dts/fast.rs)) | Intrinsics, AVX2 and AVX-512 | NEON intrinsics, in whole numbers |
+| Core's samples | Factors made once a subframe, codes read several at a time, digits from tables | Compiled for AVX2 and FMA | Portable |
+| Rice codes | Two to four at a time, from memory loaded a group ahead | Compiled for AVX2 and BMI | Portable |
+| Predictors | A loop for each order | Intrinsics, AVX2: up to eight channels of all sets at once | The same in NEON |
+| Joining two bands | One step after another | Intrinsics, AVX2: all steps at once for eight samples | The same in NEON |
+| Output | Eight by eight, turned round | SSE2 | NEON |
 
 - A port of the crates `karbon-audio` and `karbon-audio-lgpl` 0.3.6, after FFmpeg's decoder; FFmpeg's source may be followed here.
 - Only for streams with a lossless part (`dtssrc::is_lossless`); any other kind goes back to FFmpeg. DTS:X objects aren't decoded.
 - The core is decoded in fixed point, as the lossless part is the difference to it. Seeks begin `PREROLL` earlier.
 - The last entries of `MOD64_A` and `MOD64_C` in tables.rs follow FFmpeg, not the crate.
-- Tests: `random_cores_as_ffmpeg`, `random_lossless_as_ffmpeg` (`BARFOO_DTS_ROUND` runs one round), `files_as_ffmpeg` (ignored;
-  `BARFOO_DTS_FILES`). FFmpeg can't check more than two XXCH channels, or an LFE in core frames of 256 samples.
-- Not tried on a real disc or ARM.
+- Tests: `all_versions_agree`, `random_cores_as_ffmpeg`, `random_lossless_as_ffmpeg` (`BARFOO_DTS_ROUND` runs one round),
+  `files_as_ffmpeg` (ignored; `BARFOO_DTS_FILES`). FFmpeg can't check more than two XXCH channels, or an LFE in core frames of 256 samples.
+- Speed is measured on the decoder alone, on packets in memory. No assembly yet.
+- Vectors must not be made in closures or `array::from_fn`: AVX2 was less than half as fast with them.
+- Not tried on a real disc or the phone.
 
 ## Tags ([src/tags.rs](src/tags.rs))
 

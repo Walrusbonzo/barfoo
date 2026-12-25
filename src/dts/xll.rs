@@ -19,6 +19,7 @@
 
 use super::bits::{sound, Bits};
 use super::exss;
+use super::fast::{compiled, turn};
 use super::tables::{BAND_JOIN, DMIX, INV_DMIX, REFLECTION};
 use super::{clip23, damaged, norm, speaker, unsupported, Result};
 
@@ -36,6 +37,7 @@ pub const RATES: [u32; 16] = [
 /// The channels of the mixes a first set may describe.
 const FIRST_MIXES: [usize; 7] = [1, 2, 2, 3, 3, 4, 4];
 
+#[inline(always)]
 fn times(a: i32, b: i32, bits: u32) -> i32 {
     norm(a as i64 * b as i64, bits)
 }
@@ -329,7 +331,7 @@ impl Xll {
                         return damaged("lossless part's place");
                     }
                     let range = segment * self.segment..(segment + 1) * self.segment;
-                    if set.read_part(&data[..to], from, band, range.clone()).is_err() {
+                    if !read_part(set, data, from, to, band, range.start, range.len()) {
                         set.silence(band, range);
                         got = Got::Damaged;
                     }
@@ -371,11 +373,14 @@ impl Xll {
             (self.low, self.fixed_low_bits) = (false, 0);
         }
         self.mask = 0;
+        for band in 0..self.bands {
+            restore_all(&mut self.sets[..self.count], band, samples);
+        }
         for i in 0..self.count {
             let next = self.next_mixed(i);
             let (sets, later) = self.sets.split_at_mut(i + 1);
             let set = &mut sets[i];
-            set.bands[0].predict(set.channels, samples);
+            set.bands[0].unpair(set.channels);
             if set.whole != all(set.channels) {
                 let Some(core) = core.filter(|c| c.rate == set.rate && c.samples == samples) else { return damaged("lossless part without its core") };
                 set.add_core(core, next.map(|n| &later[n - i - 1].inverse[..]), self.fixed_low_bits)?;
@@ -384,7 +389,7 @@ impl Xll {
                 set.add_low(0, self.fixed_low_bits, samples);
             }
             if self.bands > 1 {
-                set.bands[1].predict(set.channels, samples);
+                set.bands[1].unpair(set.channels);
                 set.add_low(1, self.fixed_low_bits, samples);
             }
             self.mask |= set.mask;
@@ -425,32 +430,24 @@ impl Xll {
                     if by == 0 {
                         continue;
                     }
-                    for (to, v) in set.bands[band].samples[ch][PAST..].iter_mut().zip(&from.bands[band].samples[source][PAST..]) {
-                        *to = to.wrapping_sub(times(*v, by, 15));
-                    }
+                    take(&mut set.bands[band].samples[ch][PAST..], &from.bands[band].samples[source][PAST..], by);
                     if band > 0 {
-                        for (to, v) in set.past[ch].iter_mut().zip(&from.past[source]) {
-                            *to = to.wrapping_sub(times(*v, by, 15));
-                        }
+                        take(&mut set.past[ch], &from.past[source], by);
                     }
                 }
             }
         }
     }
 
-    /// A speaker's samples after `finish`, left-justified in 32 bits.
-    pub fn put<'a>(&self, speaker: usize, to: impl Iterator<Item = &'a mut i32>) {
+    /// A speaker's samples after `finish`, and by how much they are still to be shifted for `bits`.
+    pub fn samples_of(&self, speaker: usize) -> Option<(&[i32], u32)> {
         // The last set that has it.
-        for (i, set) in self.sets[..self.count].iter().enumerate().rev() {
-            let Some(ch) = set.speakers[..set.channels].iter().position(|s| *s as usize == speaker) else { continue };
+        self.sets[..self.count].iter().enumerate().rev().find_map(|(i, set)| {
+            let ch = set.speakers[..set.channels].iter().position(|s| *s as usize == speaker)?;
             let samples = if self.bands > 1 { &self.joined[i][ch][..] } else { &set.bands[0].samples[ch][PAST..] };
             let bits = self.bits() as u32;
-            let (shift, most) = (bits - set.pcm_bits.min(bits), 1 << (bits - 1));
-            for (to, v) in to.zip(samples) {
-                *to = v.wrapping_shl(shift).clamp(-most, most - 1) << (32 - bits);
-            }
-            return;
-        }
+            Some((&samples[..self.samples], bits - set.pcm_bits.min(bits)))
+        })
     }
 }
 
@@ -629,86 +626,6 @@ impl Set {
         }
     }
 
-    /// Read a segment of a band, the samples `at`: from the byte `from` to the end of `data`.
-    fn read_part(&mut self, data: &[u8], from: usize, band: usize, at: std::ops::Range<usize>) -> Result<()> {
-        let mut b = Bits::new(data, 8 * from);
-        let (first, count) = (at.start == 0, at.len());
-        let location_bits = count.ilog2();
-        let which = band;
-        let band = &mut self.bands[band];
-        let c = &mut self.coding;
-        if first || !b.flag() {
-            c.same = b.flag();
-            let kinds = if c.same { 1 } else { self.channels };
-            for i in 0..kinds {
-                c.rice[i] = b.flag();
-                c.large[i] = if !c.same && c.rice[i] && b.flag() { b.get(self.parameter_bits) + 1 } else { 0 };
-            }
-            for i in 0..kinds {
-                // Plain numbers of one bit would be of no use, so 1 is 2.
-                let mut parameter = || {
-                    let v = b.get(self.parameter_bits);
-                    if !c.rice[i] && v > 0 { v + 1 } else { v }
-                };
-                (c.first[i], c.firsts[i]) = (0, 0);
-                if first {
-                    c.first[i] = parameter();
-                    let order = if c.same { band.adaptive[..self.channels].iter().max().copied().unwrap_or(0) } else { band.adaptive[i] };
-                    c.firsts[i] = order as usize;
-                }
-                c.rest[i] = parameter();
-            }
-        }
-        for ch in 0..self.channels {
-            let i = if c.same { 0 } else { ch };
-            let to = &mut band.samples[ch][PAST + at.start..PAST + at.end];
-            let (firsts, rest) = to.split_at_mut(c.firsts[i].min(count));
-            if !c.rice[i] {
-                firsts.iter_mut().for_each(|v| *v = b.folded(c.first[i]));
-                rest.iter_mut().for_each(|v| *v = b.folded(c.rest[i]));
-                continue;
-            }
-            b.rice(c.first[i], firsts);
-            if c.large[i] == 0 {
-                b.rice(c.rest[i], rest);
-                continue;
-            }
-            rest.fill(0);
-            for _ in 0..b.get(location_bits) {
-                match rest.get_mut(b.get(location_bits) as usize) {
-                    Some(v) => *v = 1,
-                    None => return damaged("lossless samples"),
-                }
-            }
-            for v in rest {
-                if *v == 1 {
-                    *v = b.folded(c.large[i]);
-                } else {
-                    b.rice(c.rest[i], std::slice::from_mut(v));
-                }
-            }
-        }
-        if first && which > 0 {
-            let bits = b.get(5) + 1;
-            for past in &mut self.past[..self.channels] {
-                for v in &mut past[1..] {
-                    *v = b.signed(bits);
-                }
-            }
-        }
-        if band.low_bytes > 0 {
-            // They end where the part ends.
-            let Some(start) = (8 * data.len()).checked_sub(8 * band.low_bytes).filter(|s| *s >= b.at()) else { return damaged("lossless low bits") };
-            b = Bits::new(data, start);
-            for (low, bits) in band.low.iter_mut().zip(&band.low_bits).filter(|l| *l.1 > 0) {
-                for v in &mut low[at.clone()] {
-                    *v = b.get(*bits as u32) as i32;
-                }
-            }
-        }
-        if b.overran() { damaged("lossless samples") } else { Ok(()) }
-    }
-
     /// By how much a channel's samples are shifted for the low bits.
     fn low_shift(&self, band: usize, ch: usize, fixed: u32) -> u32 {
         let (low, zero) = (self.bands[band].low_bits[ch] as u32, self.bands[band].zero_bits[ch] as u32);
@@ -733,9 +650,7 @@ impl Set {
             match inverse {
                 Some(inverse) => {
                     let by = inverse.get(self.before + ch).copied().unwrap_or(0);
-                    for (to, v) in to.iter_mut().zip(from) {
-                        *to = to.wrapping_add(clip23((times(*v, by, 16).wrapping_add(round) >> shift) as i64));
-                    }
+                    add_scaled(to, from, by, shift);
                 }
                 None => {
                     for (to, v) in to.iter_mut().zip(from) {
@@ -771,15 +686,9 @@ impl Set {
             let (low, high) = (&mut low.samples[ch][..], &mut high.samples[ch][PAST..]);
             low[..PAST].copy_from_slice(&self.past[ch]);
             let (by, by_later) = BAND_JOIN.split_at(4);
-            lattice(&mut low[PAST..], high, by[0], 22);
-            lattice(high, &low[PAST..], by[1], 22);
-            lattice(&mut low[PAST..], high, by[2], 22);
-            lattice(high, &low[PAST..], by[3], 22);
+            join_steps::<22>(&mut low[PAST..], high, by);
             for i in 0..8 {
-                let low = &mut low[PAST - i..PAST - i + samples];
-                lattice(low, high, by_later[i], 23);
-                lattice(high, low, by_later[8 + i], 23);
-                lattice(low, high, by_later[i], 23);
+                join_steps::<23>(&mut low[PAST - i..PAST - i + samples], high, &[by_later[i], by_later[8 + i], by_later[i]]);
             }
             to.resize(2 * samples, 0);
             for ((to, high), low) in to.chunks_exact_mut(2).zip(high).zip(&low[1..]) {
@@ -789,10 +698,194 @@ impl Set {
     }
 }
 
-fn lattice(to: &mut [i32], from: &[i32], by: i32, bits: u32) {
+compiled! {
+    /// Take `by` times (over 2^15) one row from another.
+    take = plain_take(to: &mut [i32], from: &[i32], by: i32)
+}
+
+#[inline(always)]
+fn plain_take<const FMA: bool>(to: &mut [i32], from: &[i32], by: i32) {
     for (to, v) in to.iter_mut().zip(from) {
-        *to = to.wrapping_sub(times(*v, by, bits));
+        *to = to.wrapping_sub(times(*v, by, 15));
     }
+}
+
+compiled! {
+    /// Add a row of the core's, times `by` (over 2^16) and then over 2^`shift`, rounded both times.
+    add_scaled = plain_add_scaled(to: &mut [i32], from: &[i32], by: i32, shift: u32)
+}
+
+#[inline(always)]
+fn plain_add_scaled<const FMA: bool>(to: &mut [i32], from: &[i32], by: i32, shift: u32) {
+    let round = (1 << shift) >> 1;
+    for (to, v) in to.iter_mut().zip(from) {
+        *to = to.wrapping_add((times(*v, by, 16).wrapping_add(round) >> shift).clamp(-(1 << 23), (1 << 23) - 1));
+    }
+}
+
+compiled! {
+    /// Some steps of joining two bands, by turns: the lower one less the upper one times a factor
+    /// over 2^`BITS`, then the other way round.
+    join_steps = plain_join_steps<BITS: i32>(low: &mut [i32], high: &mut [i32], by: &[i32])
+}
+
+#[inline(always)]
+fn plain_join_steps<const FMA: bool, const BITS: i32>(low: &mut [i32], high: &mut [i32], by: &[i32]) {
+    let n = low.len().min(high.len());
+    let mut done = 0;
+    if FMA && super::fast::vectors() {
+        done = n - n % 8;
+        // SAFETY: AVX2 is there, or NEON.
+        unsafe { join_vectors::<BITS>(&mut low[..done], &mut high[..done], by) };
+    }
+    let (low, high) = (&mut low[done..n], &mut high[done..n]);
+    for (i, by) in by.iter().enumerate() {
+        let (to, from) = if i % 2 == 0 { (&mut *low, &*high) } else { (&mut *high, &*low) };
+        for (to, v) in to.iter_mut().zip(from) {
+            *to = to.wrapping_sub(times(*v, *by, BITS as u32));
+        }
+    }
+}
+
+/// The same for a multiple of eight samples, all steps at once for each eight.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn join_vectors<const BITS: i32>(low: &mut [i32], high: &mut [i32], by: &[i32]) {
+    use std::arch::x86_64::*;
+    let half = _mm256_set1_epi64x(1 << (BITS - 1));
+    // The odd ones' results are wanted in the upper halves.
+    let (down, up) = (_mm_cvtsi32_si128(BITS), _mm_cvtsi32_si128(32 - BITS));
+    for (low, high) in low.chunks_exact_mut(8).zip(high.chunks_exact_mut(8)) {
+        let (mut to, mut from) = (_mm256_loadu_si256(low.as_ptr().cast()), _mm256_loadu_si256(high.as_ptr().cast()));
+        for by in by {
+            let by = _mm256_set1_epi32(*by);
+            let even = _mm256_srl_epi64(_mm256_add_epi64(_mm256_mul_epi32(from, by), half), down);
+            let odd = _mm256_sll_epi64(_mm256_add_epi64(_mm256_mul_epi32(_mm256_srli_epi64::<32>(from), by), half), up);
+            let next = _mm256_sub_epi32(to, _mm256_blend_epi32::<0xaa>(even, odd));
+            (to, from) = (from, next);
+        }
+        if by.len() % 2 == 1 {
+            (to, from) = (from, to);
+        }
+        _mm256_storeu_si256(low.as_mut_ptr().cast(), to);
+        _mm256_storeu_si256(high.as_mut_ptr().cast(), from);
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn join_vectors<const BITS: i32>(low: &mut [i32], high: &mut [i32], by: &[i32]) {
+    use std::arch::aarch64::*;
+    for (low, high) in low.chunks_exact_mut(8).zip(high.chunks_exact_mut(8)) {
+        let (mut to, mut from) = ([vld1q_s32(low.as_ptr()), vld1q_s32(low[4..].as_ptr())], [vld1q_s32(high.as_ptr()), vld1q_s32(high[4..].as_ptr())]);
+        for by in by {
+            let mut next = to;
+            for q in 0..2 {
+                let first = vrshrn_n_s64::<BITS>(vmull_n_s32(vget_low_s32(from[q]), *by));
+                next[q] = vsubq_s32(to[q], vrshrn_high_n_s64::<BITS>(first, vmull_high_n_s32(from[q], *by)));
+            }
+            (to, from) = (from, next);
+        }
+        if by.len() % 2 == 1 {
+            (to, from) = (from, to);
+        }
+        for q in 0..2 {
+            vst1q_s32(low[4 * q..].as_mut_ptr(), to[q]);
+            vst1q_s32(high[4 * q..].as_mut_ptr(), from[q]);
+        }
+    }
+}
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+unsafe fn join_vectors<const BITS: i32>(_: &mut [i32], _: &mut [i32], _: &[i32]) {
+    unreachable!()
+}
+
+compiled! {
+    /// Read a segment of a band, `count` samples at `start`: the bytes `from` to `to` of `data`.
+    /// False when they can't be right.
+    read_part = plain_read_part(set: &mut Set, data: &[u8], from: usize, to: usize, band: usize, start: usize, count: usize) -> bool
+}
+
+#[inline(always)]
+fn plain_read_part<const FMA: bool>(set: &mut Set, data: &[u8], from: usize, to: usize, band: usize, start: usize, count: usize) -> bool {
+    let mut b = Bits::until(data, 8 * from, to);
+    let end = to;
+    let (first, at) = (start == 0, start..start + count);
+    let location_bits = count.ilog2();
+    let which = band;
+    let band = &mut set.bands[band];
+    let c = &mut set.coding;
+    if first || !b.flag() {
+        c.same = b.flag();
+        let kinds = if c.same { 1 } else { set.channels };
+        for i in 0..kinds {
+            c.rice[i] = b.flag();
+            c.large[i] = if !c.same && c.rice[i] && b.flag() { b.get(set.parameter_bits) + 1 } else { 0 };
+        }
+        for i in 0..kinds {
+            // Plain numbers of one bit would be of no use, so 1 is 2.
+            let mut parameter = || {
+                let v = b.get(set.parameter_bits);
+                if !c.rice[i] && v > 0 { v + 1 } else { v }
+            };
+            (c.first[i], c.firsts[i]) = (0, 0);
+            if first {
+                c.first[i] = parameter();
+                let order = if c.same { band.adaptive[..set.channels].iter().max().copied().unwrap_or(0) } else { band.adaptive[i] };
+                c.firsts[i] = order as usize;
+            }
+            c.rest[i] = parameter();
+        }
+    }
+    for ch in 0..set.channels {
+        let i = if c.same { 0 } else { ch };
+        let to = &mut band.samples[ch][PAST + at.start..PAST + at.end];
+        let (firsts, rest) = to.split_at_mut(c.firsts[i].min(count));
+        if !c.rice[i] {
+            b.all_folded(c.first[i], firsts);
+            b.all_folded(c.rest[i], rest);
+            continue;
+        }
+        b.rice(c.first[i], firsts);
+        if c.large[i] == 0 {
+            b.rice(c.rest[i], rest);
+            continue;
+        }
+        rest.fill(0);
+        for _ in 0..b.get(location_bits) {
+            match rest.get_mut(b.get(location_bits) as usize) {
+                Some(v) => *v = 1,
+                None => return false,
+            }
+        }
+        for v in rest {
+            if *v == 1 {
+                *v = b.folded(c.large[i]);
+            } else {
+                b.rice(c.rest[i], std::slice::from_mut(v));
+            }
+        }
+    }
+    if first && which > 0 {
+        let bits = b.get(5) + 1;
+        for past in &mut set.past[..set.channels] {
+            for v in &mut past[1..] {
+                *v = b.signed(bits);
+            }
+        }
+    }
+    if band.low_bytes > 0 {
+        // They end where the part ends.
+        let Some(start) = (8 * end).checked_sub(8 * band.low_bytes).filter(|s| *s >= b.at()) else { return false };
+        b = Bits::until(data, start, end);
+        for (low, bits) in band.low.iter_mut().zip(&band.low_bits).filter(|l| *l.1 > 0) {
+            for v in &mut low[at.clone()] {
+                *v = b.get(*bits as u32) as i32;
+            }
+        }
+    }
+    !b.overran()
 }
 
 impl Band {
@@ -856,40 +949,8 @@ impl Band {
         Ok(())
     }
 
-    /// Undo the predictors, then the pairs.
-    fn predict(&mut self, channels: usize, samples: usize) {
-        for ch in 0..channels {
-            let row = &mut self.samples[ch][PAST..PAST + samples];
-            let order = self.adaptive[ch] as usize;
-            if order == 0 {
-                for _ in 0..self.fixed[ch] {
-                    let mut sum = 0i32;
-                    for v in &mut *row {
-                        sum = sum.wrapping_add(*v);
-                        *v = sum;
-                    }
-                }
-                continue;
-            }
-            // The reflection coefficients make those of a sum, the oldest sample's first.
-            let mut by = [0i32; ORDER];
-            for (j, &r) in self.reflection[ch][..order].iter().enumerate() {
-                for k in 0..j.div_ceil(2) {
-                    let (a, b) = (by[k], by[j - 1 - k]);
-                    by[k] = a.wrapping_add(times(r, b, 16));
-                    by[j - 1 - k] = b.wrapping_add(times(r, a, 16));
-                }
-                by[j] = r;
-            }
-            by[..order].reverse();
-            for i in order..samples {
-                let mut sum = 0;
-                for (v, by) in row[i - order..i].iter().zip(&by) {
-                    sum += *v as i64 * *by as i64;
-                }
-                row[i] = row[i].wrapping_sub(clip23(norm(sum, 16) as i64));
-            }
-        }
+    /// Undo the pairs, after the predictors.
+    fn unpair(&mut self, channels: usize) {
         if self.paired {
             for (pair, by) in self.samples[..channels].chunks_exact_mut(2).zip(self.pair) {
                 let [a, b] = pair else { continue };
@@ -906,4 +967,217 @@ impl Band {
             }
         }
     }
+}
+
+/// The predictor that reflection coefficients make: what the samples before are multiplied by, the
+/// last one's first.
+fn sum_of(reflection: &[i32]) -> [i32; ORDER] {
+    let mut by = [0i32; ORDER];
+    for (j, &r) in reflection.iter().enumerate() {
+        for k in 0..j.div_ceil(2) {
+            let (a, b) = (by[k], by[j - 1 - k]);
+            by[k] = a.wrapping_add(times(r, b, 16));
+            by[j - 1 - k] = b.wrapping_add(times(r, a, 16));
+        }
+        by[j] = r;
+    }
+    by
+}
+
+/// Undo the predictors of a band of all sets.
+fn restore_all(sets: &mut [Set], band: usize, samples: usize) {
+    let mut rows = Vec::with_capacity(CHANNELS);
+    for set in sets {
+        let band = &mut set.bands[band];
+        for (ch, row) in band.samples[..set.channels].iter_mut().enumerate() {
+            let row = &mut row[PAST..PAST + samples];
+            let order = band.adaptive[ch] as usize;
+            if order > 0 {
+                rows.push((row, sum_of(&band.reflection[ch][..order]), order));
+                continue;
+            }
+            for _ in 0..band.fixed[ch] {
+                let mut sum = 0i32;
+                for v in &mut *row {
+                    sum = sum.wrapping_add(*v);
+                    *v = sum;
+                }
+            }
+        }
+    }
+    // Alike ones together.
+    rows.sort_by_key(|r| r.2);
+    for rows in rows.chunks_mut(8) {
+        restore(rows);
+    }
+}
+
+/// Rows of the same length, each with its predictor and the order of that.
+type Rows<'a> = [(&'a mut [i32], [i32; ORDER], usize)];
+
+compiled! {
+    /// Undo the predictors of up to eight rows, which are sorted by their order.
+    restore = plain_restore(rows: &mut Rows)
+}
+
+#[inline(always)]
+fn plain_restore<const FMA: bool>(rows: &mut Rows) {
+    // Without AVX2 there is no good way to multiply in vectors on x86-64.
+    if !FMA || !super::fast::vectors() || rows.len() == 1 {
+        for (row, by, order) in rows {
+            macro_rules! orders {
+                ($($n:literal)*) => { match *order { $($n => restore_one::<$n>(row, by),)* _ => {} } };
+            }
+            orders!(1 2 3 4 5 6 7 8 9 10 11 12 13 14 15);
+        }
+        return;
+    }
+    match rows.len() {
+        ..=2 => restore_together::<1>(rows),
+        ..=4 => restore_together::<2>(rows),
+        ..=6 => restore_together::<3>(rows),
+        _ => restore_together::<4>(rows),
+    }
+}
+
+/// `N`: the order.
+#[inline(always)]
+fn restore_one<const N: usize>(row: &mut [i32], by: &[i32; ORDER]) {
+    let mut last: [i64; N] = std::array::from_fn(|k| row.get(N - 1 - k).copied().unwrap_or(0) as i64);
+    for v in row.iter_mut().skip(N) {
+        let mut sum = 1i64 << 15;
+        for k in (0..N).rev() {
+            sum += last[k] * by[k] as i64;
+        }
+        for k in (1..N).rev() {
+            last[k] = last[k - 1];
+        }
+        *v = v.wrapping_sub(clip23((sum >> 16) as i32 as i64));
+        last[0] = *v as i64;
+    }
+}
+
+/// How many samples of rows restored together are in order at a time.
+const BLOCK: usize = 128;
+/// Eight rows' samples, those of one time together: some before, then the block's.
+type Block = [[i32; 8]; ORDER + BLOCK];
+
+/// Up to twice `PAIRS` rows, each in its lane.
+#[inline(always)]
+fn restore_together<const PAIRS: usize>(rows: &mut Rows) {
+    // All go on from the same place, that of the longest predictor.
+    let most = rows.last().map_or(0, |r| r.2);
+    let samples = rows[0].0.len();
+    let mut by = [[0i32; 8]; ORDER];
+    let mut x: Block = [[0; 8]; ORDER + BLOCK];
+    for (lane, (row, from, order)) in rows.iter_mut().enumerate() {
+        for i in *order..most.min(samples) {
+            let sum = (0..*order).fold(1 << 15, |sum, k| sum + row[i - 1 - k] as i64 * from[k] as i64);
+            row[i] = row[i].wrapping_sub(clip23((sum >> 16) as i32 as i64));
+        }
+        for k in 0..*order {
+            by[k][lane] = from[k];
+        }
+        for k in 0..most.min(samples) {
+            x[ORDER - most + k][lane] = row[k];
+        }
+    }
+    // Of each two rows the longer one's.
+    let orders: [usize; PAIRS] = std::array::from_fn(|p| rows[(2 * p + 1).min(rows.len() - 1)].2);
+    let mut at = most;
+    let none = [0; 8];
+    while at < samples {
+        let n = BLOCK.min(samples - at);
+        for i in (0..n).step_by(8) {
+            if i + 8 <= n {
+                let block = turn(std::array::from_fn(|l| rows.get(l).map_or(&none, |r| r.0[at + i..].first_chunk().unwrap())));
+                x[ORDER + i..][..8].copy_from_slice(&block);
+            } else {
+                for (lane, row) in rows.iter().enumerate() {
+                    (i..n).for_each(|i| x[ORDER + i][lane] = row.0[at + i]);
+                }
+            }
+        }
+        // SAFETY: only called where AVX2 is there, or NEON.
+        unsafe { restore_block::<PAIRS>(&mut x, &by, &orders, n) };
+        for i in (0..n).step_by(8) {
+            if i + 8 <= n {
+                let block = turn(std::array::from_fn(|t| &x[ORDER + i + t]));
+                for (row, from) in rows.iter_mut().zip(&block) {
+                    row.0[at + i..][..8].copy_from_slice(from);
+                }
+            } else {
+                for (lane, row) in rows.iter_mut().enumerate() {
+                    (i..n).for_each(|i| row.0[at + i] = x[ORDER + i][lane]);
+                }
+            }
+        }
+        x.copy_within(n..n + ORDER, 0);
+        at += n;
+    }
+}
+
+/// Restore `n` samples of a block, by predictors of up to `orders` for each two rows, at least 1.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn restore_block<const PAIRS: usize>(x: &mut Block, by: &[[i32; 8]; ORDER], orders: &[usize; PAIRS], n: usize) {
+    use std::arch::x86_64::*;
+    // In 64 bits each, whose upper halves don't matter for the multiplication.
+    let wide = |v: &[i32; 8], q: usize| _mm256_cvtepu32_epi64(_mm_loadu_si128(v[4 * q..4 * q + 4].as_ptr().cast()));
+    let vectors = PAIRS.div_ceil(2);
+    let mut factors = [[_mm256_setzero_si256(); 2]; ORDER];
+    for (to, by) in factors.iter_mut().zip(by) {
+        *to = [wide(by, 0), wide(by, 1)];
+    }
+    let (half, least, most) = (_mm256_set1_epi64x(1 << 15), _mm256_set1_epi32(-(1 << 23)), _mm256_set1_epi32((1 << 23) - 1));
+    let mut last = [wide(&x[ORDER - 1], 0), wide(&x[ORDER - 1], 1)];
+    for i in ORDER..ORDER + n {
+        let mut sums = [half; 2];
+        for q in 0..vectors {
+            for k in 1..orders[(2 * q + 1).min(PAIRS - 1)] {
+                // SAFETY: orders are less than `ORDER`.
+                let (x, by) = (x.get_unchecked(i - 1 - k), factors.get_unchecked(k));
+                sums[q] = _mm256_add_epi64(sums[q], _mm256_mul_epi32(wide(x, q), by[q]));
+            }
+        }
+        let now = x.get_unchecked_mut(i);
+        for q in 0..vectors {
+            let sum = _mm256_srli_epi64::<16>(_mm256_add_epi64(sums[q], _mm256_mul_epi32(last[q], factors[0][q])));
+            let sum = _mm256_max_epi32(_mm256_min_epi32(sum, most), least);
+            last[q] = _mm256_sub_epi32(wide(now, q), sum);
+            let low = _mm256_permutevar8x32_epi32(last[q], _mm256_setr_epi32(0, 2, 4, 6, 0, 2, 4, 6));
+            _mm_storeu_si128(now[4 * q..4 * q + 4].as_mut_ptr().cast(), _mm256_castsi256_si128(low));
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn restore_block<const PAIRS: usize>(x: &mut Block, by: &[[i32; 8]; ORDER], orders: &[usize; PAIRS], n: usize) {
+    use std::arch::aarch64::*;
+    let pair = |v: &[i32; 8], p: usize| vld1_s32(v[2 * p..2 * p + 2].as_ptr());
+    let (least, most) = (vdup_n_s32(-(1 << 23)), vdup_n_s32((1 << 23) - 1));
+    let mut last: [int32x2_t; PAIRS] = std::array::from_fn(|p| pair(&x[ORDER - 1], p));
+    let first: [int32x2_t; PAIRS] = std::array::from_fn(|p| pair(&by[0], p));
+    for i in ORDER..ORDER + n {
+        let mut sums = [vdupq_n_s64(0); PAIRS];
+        for p in 0..PAIRS {
+            for k in 1..orders[p] {
+                // SAFETY: orders are less than `ORDER`.
+                let (x, by) = (x.get_unchecked(i - 1 - k), by.get_unchecked(k));
+                sums[p] = vmlal_s32(sums[p], pair(x, p), pair(by, p));
+            }
+        }
+        let now = x.get_unchecked_mut(i);
+        for p in 0..PAIRS {
+            let sum = vrshrn_n_s64::<16>(vmlal_s32(sums[p], last[p], first[p]));
+            last[p] = vsub_s32(pair(now, p), vmax_s32(vmin_s32(sum, most), least));
+            vst1_s32(now[2 * p..2 * p + 2].as_mut_ptr(), last[p]);
+        }
+    }
+}
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+unsafe fn restore_block<const PAIRS: usize>(_: &mut Block, _: &[[i32; 8]; ORDER], _: &[usize; PAIRS], _: usize) {
+    unreachable!()
 }

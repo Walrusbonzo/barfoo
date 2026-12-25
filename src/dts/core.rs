@@ -15,8 +15,9 @@
 //! in the middle at the back, and XXCH.
 
 use super::bits::{crc16, sound, word, Bits, Code, Codes, CODES};
-use super::synth::{lfe_to_double_rate, Synth};
-use super::tables::{DMIX, INV_DMIX, JOINT_SCALE, LFE_FIR, LOSSLESS_STEP, LOSSY_STEP, SCALE_6, SCALE_7};
+use super::fast::{compiled, number, Lanes, Scale, LANES, ZERO};
+use super::synth::{interpolate, lfe_to_double_rate, Synth};
+use super::tables::{DMIX, INV_DMIX, JOINT_SCALE, LOSSLESS_STEP, LOSSY_STEP, SCALE_6, SCALE_7};
 use super::vq::{HIGH_BANDS, PREDICTORS};
 use super::x96::X96;
 use super::{clip23, damaged, norm, speaker, unsupported, Result};
@@ -263,83 +264,115 @@ pub fn joint_scale(b: &mut Bits, codes: &[Code; 5], kind: usize) -> Result<i32> 
     }
 }
 
-/// A code for four samples: a number of four digits, the lowest first.
-#[inline(always)]
-fn four<const LEVELS: u32>(mut code: u32, to: &mut [i32]) -> bool {
-    for v in to {
-        *v = (code % LEVELS) as i32 - (LEVELS as i32 - 1) / 2;
-        code /= LEVELS;
+/// All pairs of digits of the numbers of levels that codes for four samples have, the lower first.
+const fn pairs<const N: usize>() -> [[i8; 2]; N] {
+    let (mut to, mut levels) = ([[0; 2]; N], 1);
+    while levels * levels < N {
+        levels += 1;
     }
-    code == 0
+    let mut i = 0;
+    while i < N {
+        to[i] = [(i % levels) as i8 - (levels as i8 - 1) / 2, (i / levels) as i8 - (levels as i8 - 1) / 2];
+        i += 1;
+    }
+    to
 }
 
-/// Read the eight quantised samples of a band's part. True when they came in Huffman codes.
+/// A code for four samples: a number of four digits, the lowest first. `SQUARE`: the levels each
+/// can have, squared.
 #[inline(always)]
-pub fn quantised(b: &mut Bits, codes: &Codes, choice: &[u8; 10], allocation: usize, to: &mut [i32; PART]) -> Result<bool> {
+fn four<const SQUARE: usize>(code: u32, to: &mut [i32]) -> bool {
+    struct Pairs<const SQUARE: usize>;
+    impl<const SQUARE: usize> Pairs<SQUARE> {
+        const ALL: &'static [[i8; 2]; SQUARE] = &pairs();
+    }
+    let (first, second) = (code as usize % SQUARE, code as usize / SQUARE);
+    let Some(last) = Pairs::<SQUARE>::ALL.get(second) else { return false };
+    let first = Pairs::<SQUARE>::ALL[first];
+    to.copy_from_slice(&[first[0], first[1], last[0], last[1]].map(|v| v as i32));
+    true
+}
+
+/// Do quantised samples come in Huffman codes?
+#[inline(always)]
+pub fn in_huffman(codes: &Codes, choice: &[u8; 10], allocation: usize) -> bool {
+    allocation <= 10 && codes.samples[allocation - 1].get(choice[allocation - 1] as usize).is_some()
+}
+
+/// Read the eight quantised samples of a band's part.
+#[inline(always)]
+pub fn quantised(b: &mut Bits, codes: &Codes, choice: &[u8; 10], allocation: usize, to: &mut [i32; PART]) -> Result<()> {
     if allocation <= 10 {
         if let Some(code) = codes.samples[allocation - 1].get(choice[allocation - 1] as usize) {
-            for v in to {
-                *v = b.code(code);
-            }
-            return Ok(true);
+            b.codes(code, to);
+            return Ok(());
         }
         if allocation <= 7 {
             for to in to.chunks_exact_mut(4) {
                 let code = b.get(FOUR_BITS[allocation - 1]);
                 let good = match allocation {
-                    1 => four::<3>(code, to),
-                    2 => four::<5>(code, to),
-                    3 => four::<7>(code, to),
-                    4 => four::<9>(code, to),
-                    5 => four::<13>(code, to),
-                    6 => four::<17>(code, to),
-                    _ => four::<25>(code, to),
+                    1 => four::<9>(code, to),
+                    2 => four::<25>(code, to),
+                    3 => four::<49>(code, to),
+                    4 => four::<81>(code, to),
+                    5 => four::<169>(code, to),
+                    6 => four::<289>(code, to),
+                    _ => four::<625>(code, to),
                 };
                 if !good {
                     return damaged("block of samples");
                 }
             }
-            return Ok(false);
+            return Ok(());
         }
     }
-    for v in to {
-        *v = b.signed(allocation as u32 - 3);
-    }
-    Ok(false)
+    b.all_signed(allocation as u32 - 3, to);
+    Ok(())
 }
 
-/// Quantised samples times their step (2^22) and scale, whose product keeps 23 bits.
+/// What quantised samples are multiplied by: their step (2^22) times their scale, a product that
+/// keeps 23 bits.
 #[inline(always)]
-pub fn dequantise(from: &[i32; PART], step: i32, scale: i32, to: &mut [i32]) {
-    let mut factor = step as i64 * scale as i64;
-    let mut shift = 0;
-    if factor > 1 << 23 {
-        shift = (factor >> 23).ilog2() + 1;
-        factor >>= shift;
+pub fn step(step: i32, scale: i32) -> Scale {
+    let factor = step as i64 * scale as i64;
+    let shift = if factor > 1 << 23 { (factor >> 23).ilog2() + 1 } else { 0 };
+    Scale::new((factor >> shift) as i32, 22u32.saturating_sub(shift))
+}
+
+/// Samples times a factor.
+#[inline(always)]
+pub fn scaled<const FMA: bool>(from: &[i32], by: Scale, to: &mut [i32]) {
+    for (to, v) in to.iter_mut().zip(from) {
+        *to = by.of::<FMA>(*v);
     }
-    let shift = 22u32.saturating_sub(shift);
-    let round = (1i64 << shift) >> 1;
-    for (to, v) in to[..PART].iter_mut().zip(from) {
-        *to = clip23((*v as i64 * factor + round) >> shift);
+}
+
+/// A row of the codebook of vectors, scaled. Products have at most 31 bits.
+#[inline(always)]
+pub fn vector(from: &[i8; 32], scale: i32, to: &mut [i32]) {
+    for (to, v) in to.iter_mut().zip(from) {
+        *to = ((*v as i32 * scale + 8) >> 4).clamp(-(1 << 23), (1 << 23) - 1);
     }
 }
 
 /// Add to a row's samples from `PAST` on what is predicted from the four before each.
+#[inline(always)]
 pub fn predict(row: &mut [i32], predictor: u16) {
-    let c = &PREDICTORS[predictor as usize];
-    for i in PAST..row.len() {
-        let mut sum = 0;
-        for k in 0..PAST {
-            sum += c[k] as i64 * row[i - 1 - k] as i64;
-        }
-        row[i] = clip23(row[i] as i64 + clip23((sum + (1 << 12)) >> 13) as i64);
+    let c = PREDICTORS[predictor as usize].map(|c| c as i64);
+    let (past, row) = row.split_at_mut(PAST);
+    let mut last: [i64; PAST] = std::array::from_fn(|k| past[PAST - 1 - k] as i64);
+    for v in row {
+        let sum = c[3] * last[3] + c[2] * last[2] + c[1] * last[1] + (1 << 12) + c[0] * last[0];
+        *v = clip23(*v as i64 + clip23(sum >> 13) as i64);
+        last = [*v as i64, last[0], last[1], last[2]];
     }
 }
 
-/// `n` samples at `from`, scaled, to `to`.
-pub fn take_joint(bands: &mut [i32], from: usize, to: usize, n: usize, scale: i32) {
-    for i in 0..n {
-        bands[to + i] = clip23((bands[from + i] as i64 * scale as i64 + (1 << 16)) >> 17);
+/// `n` samples at `from`, scaled (2^17), to `to`, which is another row.
+#[inline(always)]
+pub fn take_joint<const FMA: bool>(bands: &mut [i32], from: usize, to: usize, n: usize, scale: i32) {
+    if let Ok([from, to]) = bands.get_disjoint_mut([from..from + n, to..to + n]) {
+        scaled::<FMA>(from, Scale::new(scale, 17), to);
     }
 }
 
@@ -549,7 +582,7 @@ impl Core {
                 return damaged("subframes too long");
             }
             self.read_side(b, h, codes, first, end, parts)?;
-            self.read_samples(b, h, codes, first, end, parts, at)?;
+            read_samples(self, b, h, codes, first, end, parts, at)?;
             at += parts * PART;
         }
         if at != h.blocks || b.overran() {
@@ -696,74 +729,6 @@ impl Core {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn read_samples(&mut self, b: &mut Bits, h: &Header, codes: &Codes, first: usize, end: usize, parts: usize, at: usize) -> Result<()> {
-        let samples = parts * PART;
-        for ch in first..end {
-            let c = &self.coding[ch];
-            for band in c.vectors_from..c.bands {
-                let vector = &HIGH_BANDS[b.get(10) as usize];
-                let scale = self.side[ch].scales[band][0] as i64;
-                for (to, v) in self.bands[row(ch, band) + at..][..samples].iter_mut().zip(vector) {
-                    *to = clip23((*v as i64 * scale + 8) >> 4);
-                }
-            }
-        }
-        if first == 0 && h.lfe > 0 {
-            let to = &mut self.lfe[LFE_PAST + self.lfe_count..][..2 * h.lfe * parts];
-            self.lfe_count += to.len();
-            for v in &mut *to {
-                *v = b.signed(8);
-            }
-            let scale = (scale(6, b.get(8) as i32)? as i64 * LFE_STEP + (1 << 22)) >> 23;
-            for v in to {
-                *v = clip23((*v as i64 * scale) >> 4);
-            }
-        }
-        let steps = if h.fine { &LOSSLESS_STEP } else { &LOSSY_STEP };
-        for part in 0..parts {
-            for ch in first..end {
-                let (c, s) = (&self.coding[ch], &self.side[ch]);
-                for band in 0..c.vectors_from {
-                    let to = &mut self.bands[row(ch, band) + at + part * PART..][..PART];
-                    let allocation = s.allocation[band] as usize;
-                    if allocation == 0 {
-                        to.fill(0);
-                        continue;
-                    }
-                    let mut values = [0; PART];
-                    let huffman = quantised(b, codes, &c.choice, allocation, &mut values)?;
-                    let transition = s.transition[band] as usize;
-                    let mut scale = s.scales[band][usize::from(transition > 0 && part >= transition)];
-                    if huffman {
-                        scale = clip23((c.adjustment[allocation - 1] as i64 * scale as i64) >> 22);
-                    }
-                    dequantise(&values, steps[allocation], scale, to);
-                }
-            }
-            if (part + 1 == parts || h.part_syncs) && b.get(16) != 0xffff {
-                return damaged("subframe's sync");
-            }
-        }
-        for ch in first..end {
-            for band in 0..self.coding[ch].bands {
-                if let Some(p) = self.side[ch].predictor[band] {
-                    predict(&mut self.bands[row(ch, band) + at - PAST..][..PAST + samples], p);
-                }
-            }
-        }
-        for ch in first..end {
-            let c = self.coding[ch];
-            if c.joint > 0 {
-                for band in c.bands..self.coding[c.joint - 1].bands {
-                    let scale = self.side[ch].joint_scales[band];
-                    take_joint(&mut self.bands, row(c.joint - 1, band) + at, row(ch, band) + at, samples, scale);
-                }
-            }
-        }
-        Ok(())
-    }
-
     /// Make the frame's samples, at twice the rate if `double`; `x96` adds that extension's bands.
     pub fn synthesise(&mut self, h: &Header, double: bool, x96: bool) -> Result<()> {
         if h.lfe == 1 {
@@ -788,25 +753,28 @@ impl Core {
             let used = self.used(ch).min(BANDS);
             let rows = &self.bands[row(ch, 0) - PAST..row(ch + 1, 0) - PAST];
             let (synth, plane) = (&mut self.synths[ch], &mut self.planes[ch]);
+            // Frames have a multiple of eight samples in each band.
+            let take = |row: &[i32], block: usize| -> Lanes { std::array::from_fn(|t| number(row[PAST + block + t])) };
             if !double {
-                let mut bands = [0; 32];
-                for (block, to) in plane.chunks_exact_mut(32).enumerate() {
+                let mut bands = [[ZERO; LANES]; 32];
+                for (block, to) in plane.chunks_exact_mut(32 * LANES).enumerate() {
                     for (v, row) in bands[..used].iter_mut().zip(rows.chunks_exact(ROW)) {
-                        *v = row[PAST + block];
+                        *v = take(row, block * LANES);
                     }
                     synth.make_32(h.perfect, &bands, to);
                 }
                 continue;
             }
             let high = x96.then(|| self.x96.rows(ch)).flatten();
-            for (block, to) in plane.chunks_exact_mut(64).enumerate() {
-                let mut bands = [0; 64];
+            for (block, to) in plane.chunks_exact_mut(64 * LANES).enumerate() {
+                let mut bands = [[ZERO; LANES]; 64];
                 for (v, row) in bands[..used].iter_mut().zip(rows.chunks_exact(ROW)) {
-                    *v = row[PAST + block];
+                    *v = take(row, block * LANES);
                 }
                 if let Some(high) = high {
                     for (v, row) in bands.iter_mut().zip(high.chunks_exact(ROW)) {
-                        *v = v.wrapping_add(row[PAST + block]);
+                        let high = take(row, block * LANES);
+                        v.iter_mut().zip(high).for_each(|(v, high)| *v += high);
                     }
                 }
                 synth.make_64(&bands, to);
@@ -816,7 +784,7 @@ impl Core {
             let plane = &mut self.planes[self.channels];
             let n = 64 * self.lfe_count;
             let from = plane.len() - n;
-            interpolate(&self.lfe[..LFE_PAST + self.lfe_count], &mut plane[from..]);
+            interpolate(&self.lfe[1..LFE_PAST + self.lfe_count], &mut plane[from..]);
             if double {
                 lfe_to_double_rate(plane, &mut self.lfe_last);
             }
@@ -890,6 +858,87 @@ impl Core {
     }
 }
 
+compiled! {
+    /// Read the samples of a subframe of `parts` parts, which begins `at` that place of the frame.
+    read_samples = plain_read_samples(core: &mut Core, b: &mut Bits, h: &Header, codes: &Codes, first: usize, end: usize, parts: usize, at: usize) -> Result<()>
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn plain_read_samples<const FMA: bool>(core: &mut Core, b: &mut Bits, h: &Header, codes: &Codes, first: usize, end: usize, parts: usize, at: usize) -> Result<()> {
+    let samples = parts * PART;
+    for ch in first..end {
+        let c = &core.coding[ch];
+        for band in c.vectors_from..c.bands {
+            let from = &HIGH_BANDS[b.get(10) as usize];
+            vector(from, core.side[ch].scales[band][0], &mut core.bands[row(ch, band) + at..][..samples]);
+        }
+    }
+    if first == 0 && h.lfe > 0 {
+        let to = &mut core.lfe[LFE_PAST + core.lfe_count..][..2 * h.lfe * parts];
+        core.lfe_count += to.len();
+        for v in &mut *to {
+            *v = b.signed(8);
+        }
+        let scale = (scale(6, b.get(8) as i32)? as i64 * LFE_STEP + (1 << 22)) >> 23;
+        for v in to {
+            *v = clip23((*v as i64 * scale) >> 4);
+        }
+    }
+    let steps = if h.fine { &LOSSLESS_STEP } else { &LOSSY_STEP };
+    // Each band's factors before and after its transition.
+    let mut by = [[[Scale::default(); 2]; BANDS]; CHANNELS];
+    for ch in first..end {
+        let (c, s) = (&core.coding[ch], &core.side[ch]);
+        for band in (0..c.vectors_from).filter(|b| s.allocation[*b] > 0) {
+            let allocation = s.allocation[band] as usize;
+            let huffman = in_huffman(codes, &c.choice, allocation);
+            for i in 0..if s.transition[band] > 0 { 2 } else { 1 } {
+                let scale = s.scales[band][i];
+                let scale = if huffman { clip23((c.adjustment[allocation - 1] as i64 * scale as i64) >> 22) } else { scale };
+                by[ch][band][i] = step(steps[allocation], scale);
+            }
+        }
+    }
+    for part in 0..parts {
+        for ch in first..end {
+            let (c, s) = (&core.coding[ch], &core.side[ch]);
+            for band in 0..c.vectors_from {
+                let to = &mut core.bands[row(ch, band) + at + part * PART..][..PART];
+                let allocation = s.allocation[band] as usize;
+                if allocation == 0 {
+                    to.fill(0);
+                    continue;
+                }
+                let mut values = [0; PART];
+                quantised(b, codes, &c.choice, allocation, &mut values)?;
+                let transition = s.transition[band] as usize;
+                scaled::<FMA>(&values, by[ch][band][usize::from(transition > 0 && part >= transition)], to);
+            }
+        }
+        if (part + 1 == parts || h.part_syncs) && b.get(16) != 0xffff {
+            return damaged("subframe's sync");
+        }
+    }
+    for ch in first..end {
+        for band in 0..core.coding[ch].bands {
+            if let Some(p) = core.side[ch].predictor[band] {
+                predict(&mut core.bands[row(ch, band) + at - PAST..][..PAST + samples], p);
+            }
+        }
+    }
+    for ch in first..end {
+        let c = core.coding[ch];
+        if c.joint > 0 {
+            for band in c.bands..core.coding[c.joint - 1].bands {
+                let scale = core.side[ch].joint_scales[band];
+                take_joint::<FMA>(&mut core.bands, row(c.joint - 1, band) + at, row(ch, band) + at, samples, scale);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Take `by` times (over 2^`bits`) the plane `what` from another.
 fn subtract(planes: &mut [Vec<i32>], from: Option<usize>, what: usize, by: i32, bits: u32) {
     let Some(from) = from.filter(|f| *f != what && by != 0) else { return };
@@ -908,21 +957,4 @@ fn find_xxch(packet: &[u8], size: usize, first_word: usize) -> Option<usize> {
         let found = word(packet, at) == XXCH_SYNC && head >= 11 && packet.get(at + 4..at + head).is_some_and(|d| crc16(d) == 0);
         found.then_some(8 * at)
     })
-}
-
-/// Make 64 samples of the LFE out of each, of which the first `LFE_PAST` are the past.
-fn interpolate(lfe: &[i32], to: &mut [i32]) {
-    for (lfe, to) in lfe[1..].windows(LFE_PAST).zip(to.chunks_exact_mut(64)) {
-        let (first, second) = to.split_at_mut(32);
-        for j in 0..32 {
-            let (mut a, mut b) = (0, 0);
-            for k in 0..LFE_PAST {
-                let v = lfe[LFE_PAST - 1 - k] as i64;
-                a += LFE_FIR[8 * j + k] as i64 * v;
-                b += LFE_FIR[255 - 8 * j - k] as i64 * v;
-            }
-            first[j] = clip23(norm(a, 23) as i64);
-            second[j] = clip23(norm(b, 23) as i64);
-        }
-    }
 }

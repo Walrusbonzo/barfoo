@@ -1249,6 +1249,24 @@ fn damaged_streams_are_survived() {
     assert!(errors > 100 || std::env::var("BARFOO_DTS_ROUND").is_ok());
 }
 
+/// The code for each kind of processor gives the same.
+#[test]
+fn all_versions_agree() {
+    round("versions", 0..300, |rng, r| {
+        let l = Lossless::random(rng);
+        let packets = lossless_stream(rng, &l, 4);
+        let all = [0, 1, u8::MAX].map(|most| {
+            fast::MOST.set(most);
+            let mut d = Decoder::new();
+            let mut out = Vec::new();
+            packets.iter().for_each(|p| assert!(d.decode(p, &mut out).unwrap().sound));
+            fast::MOST.set(u8::MAX);
+            out
+        });
+        assert!(all[0] == all[1] && all[0] == all[2], "round {r}, {l:?}");
+    });
+}
+
 /// From any packet on a stream without a core comes out as it did from the beginning, as soon as
 /// a frame starts, though its frames lie across the packets.
 #[test]

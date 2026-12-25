@@ -19,6 +19,7 @@ mod bits;
 mod codes;
 mod core;
 mod exss;
+mod fast;
 mod synth;
 mod tables;
 #[cfg(test)]
@@ -254,9 +255,9 @@ impl Decoder {
         let (start, channels) = (out.len(), format.channels());
         self.unit = self.xll.samples;
         out.resize(start + self.unit * channels, 0);
-        for (i, (_, speaker)) in format.channels.iter().enumerate() {
-            self.xll.put(*speaker, out[start + i..].iter_mut().step_by(channels));
-        }
+        let silence = vec![0; if now.channels == format.channels { 0 } else { self.unit }];
+        let from: Vec<(&[i32], u32)> = format.channels.iter().map(|(_, speaker)| self.xll.samples_of(*speaker).unwrap_or((&silence, 0))).collect();
+        fast::interleave(&from, self.xll.bits() as u32, &mut out[start..]);
         Ok(Decoded { samples: self.unit, sound })
     }
 

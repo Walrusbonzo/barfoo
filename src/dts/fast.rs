@@ -1,0 +1,669 @@
+// Part of barfoo's DTS decoder, under the GNU Lesser General Public License, version 2.1 or later:
+// see COPYING.DTS at the root of this repository for the full text.
+
+//! What the decoder's vectors are made with: portable loops, which on x86-64 are compiled a second
+//! time for AVX2, and explicit vectors beside them where the compiler makes poor ones.
+//!
+//! The core's filters multiply numbers of 24 bits by others of up to 28 and add up to 16 products,
+//! which stays below 2^53. So `f64` holds them exactly, and unlike 64-bit integers every processor
+//! can multiply it in vectors.
+
+/// What `BARFOO_DTS` says: `plain` forces the portable code, `avx2` keeps from AVX-512.
+fn wanted(what: &str) -> bool {
+    std::env::var_os("BARFOO_DTS").is_some_and(|v| v == what)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The most that `level` says, and 0 for NEON to be turned off.
+    pub static MOST: std::cell::Cell<u8> = const { std::cell::Cell::new(u8::MAX) };
+}
+
+/// 1 with AVX2 and what always comes with it, 2 with AVX-512 too.
+#[cfg(target_arch = "x86_64")]
+pub fn level() -> u8 {
+    use std::is_x86_feature_detected as has;
+    static LEVEL: std::sync::LazyLock<u8> = std::sync::LazyLock::new(|| {
+        if wanted("plain") || !(has!("avx2") && has!("fma") && has!("bmi1") && has!("bmi2") && has!("lzcnt")) {
+            0
+        } else if has!("avx512f") && !wanted("avx2") {
+            2
+        } else {
+            1
+        }
+    });
+    #[cfg(test)]
+    return MOST.get().min(*LEVEL);
+    #[cfg(not(test))]
+    *LEVEL
+}
+
+#[cfg(target_arch = "aarch64")]
+pub fn neon() -> bool {
+    static NEON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| !wanted("plain"));
+    #[cfg(test)]
+    return *NEON && MOST.get() > 0;
+    #[cfg(not(test))]
+    *NEON
+}
+
+/// Whether vectors are to be used in functions compiled for them: NEON may be turned off, for testing.
+#[inline(always)]
+pub fn vectors() -> bool {
+    #[cfg(target_arch = "aarch64")]
+    return neon();
+    #[cfg(not(target_arch = "aarch64"))]
+    true
+}
+
+/// Makes a function that runs `$plain`, a function that is always put in place, compiled for what
+/// the processor has. `$plain`'s first constant tells whether multiplying and adding is one
+/// instruction.
+macro_rules! compiled {
+    ($(#[$doc:meta])* $vis:vis $name:ident = $plain:ident $(<$($gen:ident: $kind:ty),*>)? ($($arg:ident: $type:ty),*) $(-> $result:ty)?) => {
+        $(#[$doc])*
+        $vis fn $name $(<$(const $gen: $kind),*>)? ($($arg: $type),*) $(-> $result)? {
+            #[cfg(target_arch = "x86_64")]
+            {
+                #[target_feature(enable = "avx2,fma,bmi1,bmi2,lzcnt")]
+                unsafe fn fast $(<$(const $gen: $kind),*>)? ($($arg: $type),*) $(-> $result)? {
+                    $plain::<true $($(, $gen)*)?>($($arg),*)
+                }
+                if $crate::dts::fast::level() > 0 {
+                    // SAFETY: the processor has them.
+                    return unsafe { fast $(::<$($gen),*>)? ($($arg),*) };
+                }
+            }
+            $plain::<{ cfg!(target_arch = "aarch64") } $($(, $gen)*)?>($($arg),*)
+        }
+    };
+}
+pub(crate) use compiled;
+
+/// As many samples as are made at a time.
+pub const LANES: usize = 8;
+/// One of each of them.
+pub type Lanes = [Num; LANES];
+
+pub use num::*;
+
+/// The numbers of the core's filters. Elsewhere than on ARM they are `f64`, as are the products: as
+/// long as nothing gets longer than 53 bits it is exact.
+#[cfg(not(target_arch = "aarch64"))]
+mod num {
+    pub type Num = f64;
+    pub type Wide = f64;
+
+    /// Added to a number below 2^51, this leaves no bits for a fraction, and the whole number in
+    /// the lowest bits of the `f64`.
+    pub const WHOLE: f64 = (3u64 << 51) as f64;
+
+    pub const ZERO: Num = 0.0;
+
+    /// A factor times 2^-`bits`.
+    pub const fn factor(v: i32, bits: u32) -> Num {
+        v as f64 / (1u64 << bits) as f64
+    }
+
+    /// `v` as if it had been multiplied by one.
+    #[inline(always)]
+    pub fn wide<const BITS: u32>(v: Num) -> Wide {
+        v
+    }
+
+    #[inline(always)]
+    pub fn product(a: Num, b: Num) -> Wide {
+        a * b
+    }
+
+    /// Round a sum of products with factors of `BITS` bits to a whole number, halves upwards.
+    #[inline(always)]
+    pub fn round<const BITS: i32>(v: Wide) -> Num {
+        // A little more, and there are no halves.
+        let little = 1.0 / (2u64 << BITS) as f64;
+        v + little + WHOLE - WHOLE
+    }
+
+    #[inline(always)]
+    pub fn quarter(v: Num) -> Num {
+        round::<2>(v * 0.25)
+    }
+
+    #[inline(always)]
+    pub fn number(v: i32) -> Num {
+        v as f64
+    }
+
+    #[inline(always)]
+    pub fn whole(v: Num) -> i32 {
+        (v + WHOLE).to_bits() as i32
+    }
+
+    /// Clip to 24 bits.
+    #[inline(always)]
+    pub fn clip(v: Num) -> Num {
+        const LEAST: f64 = -8_388_608.0;
+        const MOST: f64 = 8_388_607.0;
+        // One instruction each on x86-64, where the functions for it need more.
+        let v = if v > LEAST { v } else { LEAST };
+        if v < MOST { v } else { MOST }
+    }
+}
+
+/// On ARM they are whole numbers, whose products NEON adds up and rounds as easily.
+#[cfg(target_arch = "aarch64")]
+mod num {
+    pub type Num = i32;
+    pub type Wide = i64;
+
+    pub const ZERO: Num = 0;
+
+    pub const fn factor(v: i32, _: u32) -> Num {
+        v
+    }
+
+    #[inline(always)]
+    pub fn wide<const BITS: u32>(v: Num) -> Wide {
+        (v as i64) << BITS
+    }
+
+    #[inline(always)]
+    pub fn product(a: Num, b: Num) -> Wide {
+        a as i64 * b as i64
+    }
+
+    #[inline(always)]
+    pub fn round<const BITS: i32>(v: Wide) -> Num {
+        ((v + (1 << (BITS - 1))) >> BITS) as i32
+    }
+
+    #[inline(always)]
+    pub fn quarter(v: Num) -> Num {
+        (v + 2) >> 2
+    }
+
+    #[inline(always)]
+    pub fn number(v: i32) -> Num {
+        v
+    }
+
+    #[inline(always)]
+    pub fn whole(v: Num) -> i32 {
+        v
+    }
+
+    #[inline(always)]
+    pub fn clip(v: Num) -> Num {
+        v.clamp(-(1 << 23), (1 << 23) - 1)
+    }
+}
+
+/// Eight numbers, and what the synthesis does with them.
+pub trait Eight: Copy {
+    /// Eight products.
+    type Wide: Copy;
+
+    fn load(from: &Lanes) -> Self;
+    fn store(self, to: &mut Lanes);
+    fn add(self, b: Self) -> Self;
+    fn sub(self, b: Self) -> Self;
+    fn abs(self) -> Self;
+    fn clip(self) -> Self;
+    /// As whole numbers.
+    fn whole(self) -> [i32; LANES];
+    /// What `up` and `down` need to multiply and divide by four where numbers are above 2^22, or
+    /// None where none is.
+    fn loud(self) -> Option<Self>;
+    /// Divided, and rounded with halves upwards.
+    fn down(self, loud: Self) -> Self;
+    fn up(self, loud: Self) -> Self;
+
+    /// The product with one, as a factor of 23 bits.
+    fn wide(self) -> Self::Wide;
+    fn times(self, by: Num) -> Self::Wide;
+    /// Add the product to `sum`.
+    fn times_add(self, by: Num, sum: Self::Wide) -> Self::Wide;
+    fn add_wide(a: Self::Wide, b: Self::Wide) -> Self::Wide;
+    fn sub_wide(a: Self::Wide, b: Self::Wide) -> Self::Wide;
+    /// Sums of products with factors of `BITS` bits, rounded with halves upwards.
+    fn round<const BITS: i32>(sum: Self::Wide) -> Self;
+}
+
+/// For any processor.
+#[derive(Clone, Copy)]
+pub struct Plain(Lanes);
+
+#[inline(always)]
+fn each<A: Copy, B: Copy, C>(a: [A; LANES], b: [B; LANES], f: impl Fn(A, B) -> C) -> [C; LANES] {
+    std::array::from_fn(|t| f(a[t], b[t]))
+}
+
+impl Eight for Plain {
+    type Wide = [Wide; LANES];
+
+    #[inline(always)]
+    fn load(from: &Lanes) -> Self {
+        Plain(*from)
+    }
+    #[inline(always)]
+    fn store(self, to: &mut Lanes) {
+        *to = self.0;
+    }
+    #[inline(always)]
+    fn add(self, b: Self) -> Self {
+        Plain(each(self.0, b.0, |a, b| a + b))
+    }
+    #[inline(always)]
+    fn sub(self, b: Self) -> Self {
+        Plain(each(self.0, b.0, |a, b| a - b))
+    }
+    #[inline(always)]
+    fn abs(self) -> Self {
+        Plain(self.0.map(|v| v.abs()))
+    }
+    #[inline(always)]
+    fn clip(self) -> Self {
+        Plain(self.0.map(clip))
+    }
+    #[inline(always)]
+    fn whole(self) -> [i32; LANES] {
+        self.0.map(whole)
+    }
+    #[inline(always)]
+    fn loud(self) -> Option<Self> {
+        let limit = number(1 << 22);
+        self.0.iter().any(|v| *v > limit).then(|| Plain(self.0.map(|v| if v > limit { number(4) } else { number(1) })))
+    }
+    #[inline(always)]
+    fn down(self, loud: Self) -> Self {
+        Plain(each(self.0, loud.0, |v, l| if l > number(1) { quarter(v) } else { v }))
+    }
+    #[inline(always)]
+    fn up(self, loud: Self) -> Self {
+        Plain(each(self.0, loud.0, |v, l| v * l))
+    }
+    #[inline(always)]
+    fn wide(self) -> Self::Wide {
+        self.0.map(wide::<23>)
+    }
+    #[inline(always)]
+    fn times(self, by: Num) -> Self::Wide {
+        self.0.map(|v| product(v, by))
+    }
+    #[inline(always)]
+    fn times_add(self, by: Num, sum: Self::Wide) -> Self::Wide {
+        each(self.0, sum, |v, s| product(v, by) + s)
+    }
+    #[inline(always)]
+    fn add_wide(a: Self::Wide, b: Self::Wide) -> Self::Wide {
+        each(a, b, |a, b| a + b)
+    }
+    #[inline(always)]
+    fn sub_wide(a: Self::Wide, b: Self::Wide) -> Self::Wide {
+        each(a, b, |a, b| a - b)
+    }
+    #[inline(always)]
+    fn round<const BITS: i32>(sum: Self::Wide) -> Self {
+        Plain(sum.map(round::<BITS>))
+    }
+}
+
+/// The same with AVX2 and with AVX-512. Their functions may only be used where `$have` is there,
+/// and all of `f64`'s rules above hold for them.
+#[cfg(target_arch = "x86_64")]
+macro_rules! x86 {
+    ($name:ident, $type:ty, $vectors:literal: $($q:literal)+, $lanes:literal, $have:literal: $load:ident $store:ident $set:ident $add:ident $sub:ident $mul:ident $fma:ident $min:ident $max:ident $abs:ident, $whole:ident) => {
+        #[doc = concat!("With ", $have, ".")]
+        #[derive(Clone, Copy)]
+        pub struct $name([$type; $vectors]);
+
+        // SAFETY: whoever uses this has made sure that the processor has it.
+        impl Eight for $name {
+            type Wide = Self;
+
+            #[inline(always)]
+            fn load(from: &Lanes) -> Self {
+                Self([$(unsafe { $load(from[$lanes * $q..$lanes * ($q + 1)].as_ptr()) }),+])
+            }
+            #[inline(always)]
+            fn store(self, to: &mut Lanes) {
+                for (to, v) in to.chunks_exact_mut($lanes).zip(self.0) {
+                    unsafe { $store(to.as_mut_ptr(), v) };
+                }
+            }
+            #[inline(always)]
+            fn add(self, b: Self) -> Self {
+                Self([$(unsafe { $add(self.0[$q], b.0[$q]) }),+])
+            }
+            #[inline(always)]
+            fn sub(self, b: Self) -> Self {
+                Self([$(unsafe { $sub(self.0[$q], b.0[$q]) }),+])
+            }
+            #[inline(always)]
+            fn abs(self) -> Self {
+                Self([$(unsafe { $abs!(self.0[$q]) }),+])
+            }
+            #[inline(always)]
+            fn clip(self) -> Self {
+                Self([$(unsafe { $min($max(self.0[$q], $set(-8_388_608.0)), $set(8_388_607.0)) }),+])
+            }
+            #[inline(always)]
+            fn whole(self) -> [i32; LANES] {
+                let v = Self([$(unsafe { $add(self.0[$q], $set(WHOLE)) }),+]);
+                $whole!(v.0)
+            }
+            #[inline(always)]
+            fn loud(self) -> Option<Self> {
+                let mut all = [0.0; LANES];
+                self.store(&mut all);
+                all.iter().any(|v| *v > 4_194_304.0).then(|| Self::load(&all.map(|v| if v > 4_194_304.0 { 4.0 } else { 1.0 })))
+            }
+            #[inline(always)]
+            fn down(self, loud: Self) -> Self {
+                // One quarter for four, and one for one.
+                let by = Self([$(unsafe { $fma(loud.0[$q], $set(-0.25), $set(1.25)) }),+]);
+                Self::round::<2>(Self([$(unsafe { $mul(self.0[$q], by.0[$q]) }),+]))
+            }
+            #[inline(always)]
+            fn up(self, loud: Self) -> Self {
+                Self([$(unsafe { $mul(self.0[$q], loud.0[$q]) }),+])
+            }
+            #[inline(always)]
+            fn wide(self) -> Self {
+                self
+            }
+            #[inline(always)]
+            fn times(self, by: f64) -> Self {
+                Self([$(unsafe { $mul(self.0[$q], $set(by)) }),+])
+            }
+            #[inline(always)]
+            fn times_add(self, by: f64, sum: Self) -> Self {
+                Self([$(unsafe { $fma(self.0[$q], $set(by), sum.0[$q]) }),+])
+            }
+            #[inline(always)]
+            fn add_wide(a: Self, b: Self) -> Self {
+                a.add(b)
+            }
+            #[inline(always)]
+            fn sub_wide(a: Self, b: Self) -> Self {
+                a.sub(b)
+            }
+            #[inline(always)]
+            fn round<const BITS: i32>(sum: Self) -> Self {
+                // Adding the little to a constant would lose it.
+                Self([$(unsafe { $sub($add($add(sum.0[$q], $set(1.0 / (2u64 << BITS) as f64)), $set(WHOLE)), $set(WHOLE)) }),+])
+            }
+        }
+    };
+}
+
+#[cfg(target_arch = "x86_64")]
+mod x86 {
+    use super::{Eight, Lanes, LANES, WHOLE};
+    use std::arch::x86_64::*;
+
+    macro_rules! abs_256 {
+        ($v:expr) => { _mm256_andnot_pd(_mm256_set1_pd(-0.0), $v) };
+    }
+    /// The lower halves of all.
+    macro_rules! whole_256 {
+        ($v:expr) => {
+            unsafe {
+                let low = _mm256_castps_si256(_mm256_shuffle_ps::<0x88>(_mm256_castpd_ps($v[0]), _mm256_castpd_ps($v[1])));
+                std::mem::transmute::<__m256i, [i32; LANES]>(_mm256_permute4x64_epi64::<0xd8>(low))
+            }
+        };
+    }
+    macro_rules! abs_512 {
+        ($v:expr) => { _mm512_abs_pd($v) };
+    }
+    macro_rules! whole_512 {
+        ($v:expr) => { unsafe { std::mem::transmute::<__m256i, [i32; LANES]>(_mm512_cvtepi64_epi32(_mm512_castpd_si512($v[0]))) } };
+    }
+
+    x86!(Avx2, __m256d, 2: 0 1, 4, "AVX2 and FMA": _mm256_loadu_pd _mm256_storeu_pd _mm256_set1_pd _mm256_add_pd _mm256_sub_pd _mm256_mul_pd _mm256_fmadd_pd _mm256_min_pd _mm256_max_pd abs_256, whole_256);
+    x86!(Avx512, __m512d, 1: 0, 8, "AVX-512": _mm512_loadu_pd _mm512_storeu_pd _mm512_set1_pd _mm512_add_pd _mm512_sub_pd _mm512_mul_pd _mm512_fmadd_pd _mm512_min_pd _mm512_max_pd abs_512, whole_512);
+}
+#[cfg(target_arch = "x86_64")]
+pub use x86::*;
+
+/// With NEON.
+#[cfg(target_arch = "aarch64")]
+mod neon {
+    use super::{Eight, Lanes, LANES};
+    use std::arch::aarch64::*;
+
+    #[derive(Clone, Copy)]
+    pub struct Neon([int32x4_t; 2]);
+
+    // SAFETY: NEON is always there.
+    impl Eight for Neon {
+        type Wide = [int64x2_t; 4];
+
+        #[inline(always)]
+        fn load(from: &Lanes) -> Self {
+            Neon([unsafe { vld1q_s32(from[0..4].as_ptr()) }, unsafe { vld1q_s32(from[4..8].as_ptr()) }])
+        }
+        #[inline(always)]
+        fn store(self, to: &mut Lanes) {
+            for (to, v) in to.chunks_exact_mut(4).zip(self.0) {
+                unsafe { vst1q_s32(to.as_mut_ptr(), v) };
+            }
+        }
+        #[inline(always)]
+        fn add(self, b: Self) -> Self {
+            Neon([unsafe { vaddq_s32(self.0[0], b.0[0]) }, unsafe { vaddq_s32(self.0[1], b.0[1]) }])
+        }
+        #[inline(always)]
+        fn sub(self, b: Self) -> Self {
+            Neon([unsafe { vsubq_s32(self.0[0], b.0[0]) }, unsafe { vsubq_s32(self.0[1], b.0[1]) }])
+        }
+        #[inline(always)]
+        fn abs(self) -> Self {
+            Neon([unsafe { vabsq_s32(self.0[0]) }, unsafe { vabsq_s32(self.0[1]) }])
+        }
+        #[inline(always)]
+        fn clip(self) -> Self {
+            Neon([unsafe { vminq_s32(vmaxq_s32(self.0[0], vdupq_n_s32(-(1 << 23))), vdupq_n_s32((1 << 23) - 1)) }, unsafe { vminq_s32(vmaxq_s32(self.0[1], vdupq_n_s32(-(1 << 23))), vdupq_n_s32((1 << 23) - 1)) }])
+        }
+        #[inline(always)]
+        fn whole(self) -> [i32; LANES] {
+            let mut to = [0; LANES];
+            self.store(&mut to);
+            to
+        }
+        #[inline(always)]
+        fn loud(self) -> Option<Self> {
+            // The bits to shift by.
+            let loud = [unsafe { vandq_s32(vreinterpretq_s32_u32(vcgtq_s32(self.0[0], vdupq_n_s32(1 << 22))), vdupq_n_s32(2)) }, unsafe { vandq_s32(vreinterpretq_s32_u32(vcgtq_s32(self.0[1], vdupq_n_s32(1 << 22))), vdupq_n_s32(2)) }];
+            (unsafe { vmaxvq_s32(vorrq_s32(loud[0], loud[1])) } > 0).then_some(Neon(loud))
+        }
+        #[inline(always)]
+        fn down(self, loud: Self) -> Self {
+            Neon([unsafe { vrshlq_s32(self.0[0], vnegq_s32(loud.0[0])) }, unsafe { vrshlq_s32(self.0[1], vnegq_s32(loud.0[1])) }])
+        }
+        #[inline(always)]
+        fn up(self, loud: Self) -> Self {
+            Neon([unsafe { vshlq_s32(self.0[0], loud.0[0]) }, unsafe { vshlq_s32(self.0[1], loud.0[1]) }])
+        }
+        #[inline(always)]
+        fn wide(self) -> Self::Wide {
+            let [a, b] = self.0;
+            unsafe { [vshll_n_s32::<23>(vget_low_s32(a)), vshll_high_n_s32::<23>(a), vshll_n_s32::<23>(vget_low_s32(b)), vshll_high_n_s32::<23>(b)] }
+        }
+        #[inline(always)]
+        fn times(self, by: i32) -> Self::Wide {
+            let [a, b] = self.0;
+            unsafe { [vmull_n_s32(vget_low_s32(a), by), vmull_high_n_s32(a, by), vmull_n_s32(vget_low_s32(b), by), vmull_high_n_s32(b, by)] }
+        }
+        #[inline(always)]
+        fn times_add(self, by: i32, sum: Self::Wide) -> Self::Wide {
+            let [a, b] = self.0;
+            unsafe {
+                [
+                    vmlal_n_s32(sum[0], vget_low_s32(a), by),
+                    vmlal_high_n_s32(sum[1], a, by),
+                    vmlal_n_s32(sum[2], vget_low_s32(b), by),
+                    vmlal_high_n_s32(sum[3], b, by),
+                ]
+            }
+        }
+        #[inline(always)]
+        fn add_wide(a: Self::Wide, b: Self::Wide) -> Self::Wide {
+            [unsafe { vaddq_s64(a[0], b[0]) }, unsafe { vaddq_s64(a[1], b[1]) }, unsafe { vaddq_s64(a[2], b[2]) }, unsafe { vaddq_s64(a[3], b[3]) }]
+        }
+        #[inline(always)]
+        fn sub_wide(a: Self::Wide, b: Self::Wide) -> Self::Wide {
+            [unsafe { vsubq_s64(a[0], b[0]) }, unsafe { vsubq_s64(a[1], b[1]) }, unsafe { vsubq_s64(a[2], b[2]) }, unsafe { vsubq_s64(a[3], b[3]) }]
+        }
+        #[inline(always)]
+        fn round<const BITS: i32>(sum: Self::Wide) -> Self {
+            let [a, b, c, d] = sum;
+            unsafe { Neon([vrshrn_high_n_s64::<BITS>(vrshrn_n_s64::<BITS>(a), b), vrshrn_high_n_s64::<BITS>(vrshrn_n_s64::<BITS>(c), d)]) }
+        }
+    }
+}
+#[cfg(target_arch = "aarch64")]
+pub use neon::Neon;
+
+/// Makes a function that runs `$plain` with the best kind of `Eight` the processor has.
+macro_rules! by_eight {
+    ($(#[$doc:meta])* $vis:vis $name:ident = $plain:ident($($arg:ident: $type:ty),*)) => {
+        $(#[$doc])*
+        $vis fn $name($($arg: $type),*) {
+            #[cfg(target_arch = "x86_64")]
+            {
+                #[target_feature(enable = "avx2,fma")]
+                unsafe fn avx2($($arg: $type),*) {
+                    $plain::<$crate::dts::fast::Avx2>($($arg),*)
+                }
+                #[target_feature(enable = "avx512f,avx2,fma")]
+                unsafe fn avx512($($arg: $type),*) {
+                    $plain::<$crate::dts::fast::Avx512>($($arg),*)
+                }
+                // SAFETY: the processor has them.
+                match $crate::dts::fast::level() {
+                    2 => return unsafe { avx512($($arg),*) },
+                    1 => return unsafe { avx2($($arg),*) },
+                    _ => {}
+                }
+            }
+            #[cfg(target_arch = "aarch64")]
+            if $crate::dts::fast::neon() {
+                return $plain::<$crate::dts::fast::Neon>($($arg),*);
+            }
+            $plain::<$crate::dts::fast::Plain>($($arg),*)
+        }
+    };
+}
+pub(crate) use by_eight;
+
+/// What numbers are multiplied by, and then rounded and clipped to 24 bits. They may have 24 bits,
+/// and the factor 23.
+#[derive(Clone, Copy, Default)]
+pub struct Scale {
+    by: f64,
+    little: f64,
+}
+
+impl Scale {
+    /// `by` over 2^`bits`.
+    #[inline(always)]
+    pub fn new(by: i32, bits: u32) -> Self {
+        let one = 1.0 / (1u64 << bits) as f64;
+        // Half of the last place, so that halves are rounded upwards. A whole number has none.
+        Scale { by: by as f64 * one, little: if bits > 0 { one / 2.0 } else { 0.0 } }
+    }
+
+    #[inline(always)]
+    pub fn of<const FMA: bool>(&self, v: i32) -> i32 {
+        /// See `num`.
+        const WHOLE: f64 = (3u64 << 51) as f64;
+        const LEAST: f64 = WHOLE - 8_388_608.0;
+        const MOST: f64 = WHOLE + 8_388_607.0;
+        let v = if FMA { (v as f64).mul_add(self.by, self.little) } else { v as f64 * self.by + self.little } + WHOLE;
+        let v = if v > LEAST { v } else { LEAST };
+        (if v < MOST { v } else { MOST }).to_bits() as i32
+    }
+}
+
+/// Eight rows of eight as eight columns.
+#[inline(always)]
+pub fn turn(from: [&[i32; 8]; 8]) -> [[i32; 8]; 8] {
+    let mut to = [[0; 8]; 8];
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: SSE2 is always there, and four numbers are read or written where there are as many.
+    unsafe {
+        use std::arch::x86_64::*;
+        for (i, half) in [(0, 0), (0, 4), (4, 0), (4, 4)] {
+            let v: [__m128i; 4] = std::array::from_fn(|k| _mm_loadu_si128(from[i + k][half..half + 4].as_ptr().cast()));
+            let (a, b) = (_mm_unpacklo_epi32(v[0], v[1]), _mm_unpackhi_epi32(v[0], v[1]));
+            let (c, d) = (_mm_unpacklo_epi32(v[2], v[3]), _mm_unpackhi_epi32(v[2], v[3]));
+            let all = [_mm_unpacklo_epi64(a, c), _mm_unpackhi_epi64(a, c), _mm_unpacklo_epi64(b, d), _mm_unpackhi_epi64(b, d)];
+            for (k, v) in all.into_iter().enumerate() {
+                _mm_storeu_si128(to[half + k][i..i + 4].as_mut_ptr().cast(), v);
+            }
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: NEON is always there, and four numbers are read or written where there are as many.
+    unsafe {
+        use std::arch::aarch64::*;
+        for (i, half) in [(0, 0), (0, 4), (4, 0), (4, 4)] {
+            let v: [int32x4_t; 4] = std::array::from_fn(|k| vld1q_s32(from[i + k][half..half + 4].as_ptr()));
+            let (a, b) = (vreinterpretq_s64_s32(vzip1q_s32(v[0], v[1])), vreinterpretq_s64_s32(vzip2q_s32(v[0], v[1])));
+            let (c, d) = (vreinterpretq_s64_s32(vzip1q_s32(v[2], v[3])), vreinterpretq_s64_s32(vzip2q_s32(v[2], v[3])));
+            let all = [vzip1q_s64(a, c), vzip2q_s64(a, c), vzip1q_s64(b, d), vzip2q_s64(b, d)];
+            for (k, v) in all.into_iter().enumerate() {
+                vst1q_s32(to[half + k][i..i + 4].as_mut_ptr(), vreinterpretq_s32_s64(v));
+            }
+        }
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    for (i, row) in from.iter().enumerate() {
+        for (to, v) in to.iter_mut().zip(*row) {
+            to[i] = *v;
+        }
+    }
+    to
+}
+
+compiled! {
+    /// Put the channels' samples in order, one of each at a time, left-justified. Each is shifted by
+    /// its own number of bits first, and clipped to `bits`.
+    pub interleave = plain_interleave(from: &[(&[i32], u32)], bits: u32, to: &mut [i32])
+}
+
+#[inline(always)]
+fn plain_interleave<const FMA: bool>(from: &[(&[i32], u32)], bits: u32, to: &mut [i32]) {
+    let (channels, most) = (from.len(), 1i32 << (bits - 1));
+    let one = |v: i32, shift: u32| v.wrapping_shl(shift).clamp(-most, most - 1) << (32 - bits);
+    let samples = to.len() / channels.max(1);
+    let mut at = 0;
+    if (3..=8).contains(&channels) {
+        // Eight are written at a time, of which the next ones overwrite what is too much.
+        while at + 8 <= samples && at * channels + 7 * channels + 8 <= to.len() {
+            let mut rows = [[0; 8]; 8];
+            for (row, (from, shift)) in rows.iter_mut().zip(from) {
+                let from: &[i32; 8] = from[at..].first_chunk().unwrap();
+                for t in 0..8 {
+                    row[t] = one(from[t], *shift);
+                }
+            }
+            for (t, row) in turn(std::array::from_fn(|c| &rows[c])).iter().enumerate() {
+                to[(at + t) * channels..][..8].copy_from_slice(row);
+            }
+            at += 8;
+        }
+    } else if let [(a, first), (b, second)] = from {
+        for ((to, a), b) in to.chunks_exact_mut(2).zip(*a).zip(*b) {
+            (to[0], to[1]) = (one(*a, *first), one(*b, *second));
+        }
+        return;
+    }
+    for (c, (from, shift)) in from.iter().enumerate().filter(|_| at < samples) {
+        for (to, v) in to[at * channels + c..].iter_mut().step_by(channels).zip(&from[at..]) {
+            *to = one(*v, *shift);
+        }
+    }
+}

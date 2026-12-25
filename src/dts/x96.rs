@@ -11,10 +11,11 @@
 //! They are coded as the core's are, but for bands of noise.
 
 use super::bits::{sound, word, Bits, Codes, CODES};
-use super::core::{dequantise, joint_scale, predict, quantised, scale, scale_index, take_joint, Header, CHANNELS, CHOICE_BITS, PART, PAST, ROW};
+use super::core::{joint_scale, predict, quantised, scale, scale_index, scaled, step, take_joint, vector, Header, CHANNELS, CHOICE_BITS, PART, PAST, ROW};
+use super::fast::compiled;
 use super::tables::{LOSSLESS_STEP, LOSSY_STEP};
 use super::vq::HIGH_BANDS;
-use super::{clip23, damaged, norm, Result};
+use super::{damaged, norm, Result};
 
 const SYNC: u32 = 0x1d95_f262;
 const BANDS: usize = 64;
@@ -153,7 +154,7 @@ impl X96 {
         let mut at = 0;
         for &parts in parts {
             self.read_side(b, h, codes, first, end)?;
-            self.read_samples(b, h, codes, first, end, parts, at)?;
+            read_samples(self, b, h, codes, first, end, parts, at)?;
             at += parts * PART;
         }
         if b.overran() {
@@ -269,67 +270,71 @@ impl X96 {
         }
         Ok(())
     }
+}
 
-    #[allow(clippy::too_many_arguments)]
-    fn read_samples(&mut self, b: &mut Bits, h: &Header, codes: &Codes, first: usize, end: usize, parts: usize, at: usize) -> Result<()> {
-        let (from, samples) = (self.first_band, parts * PART);
-        for ch in first..end {
-            let c = &self.set[ch];
-            for band in from..c.bands {
-                let scale = c.scales[band] as i64;
-                let to = &mut self.bands[row(ch, band) + at..][..samples];
-                match c.allocations[band] {
-                    0 if scale <= 1 => to.fill(0),
-                    0 => {
-                        for v in to {
-                            self.noise = self.noise.wrapping_mul(1_103_515_245).wrapping_add(12_345);
-                            let noise = (self.noise & 0x7fff_ffff) as i64 - 0x4000_0000;
-                            *v = norm(noise * scale, 31);
-                        }
-                    }
-                    1 => {
-                        for to in to.chunks_mut(16) {
-                            for (to, v) in to.iter_mut().zip(&HIGH_BANDS[b.get(10) as usize]) {
-                                *to = clip23((*v as i64 * scale + 8) >> 4);
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        let steps = if h.fine { &LOSSLESS_STEP } else { &LOSSY_STEP };
-        for part in 0..parts {
-            for ch in first..end {
-                let c = &self.set[ch];
-                for band in from..c.bands {
-                    let allocation = c.allocations[band] as usize;
-                    if allocation > 1 {
-                        let mut values = [0; PART];
-                        quantised(b, codes, &c.choice, allocation - 1, &mut values)?;
-                        dequantise(&values, steps[allocation - 1], c.scales[band], &mut self.bands[row(ch, band) + at + part * PART..]);
+compiled! {
+    /// Read the samples of a subframe of `parts` parts, which begins `at` that place of the frame.
+    read_samples = plain_read_samples(x96: &mut X96, b: &mut Bits, h: &Header, codes: &Codes, first: usize, end: usize, parts: usize, at: usize) -> Result<()>
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn plain_read_samples<const FMA: bool>(x96: &mut X96, b: &mut Bits, h: &Header, codes: &Codes, first: usize, end: usize, parts: usize, at: usize) -> Result<()> {
+    let (from, samples) = (x96.first_band, parts * PART);
+    for ch in first..end {
+        let c = &x96.set[ch];
+        for band in from..c.bands {
+            let scale = c.scales[band] as i64;
+            let to = &mut x96.bands[row(ch, band) + at..][..samples];
+            match c.allocations[band] {
+                0 if scale <= 1 => to.fill(0),
+                0 => {
+                    for v in to {
+                        x96.noise = x96.noise.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                        let noise = (x96.noise & 0x7fff_ffff) as i64 - 0x4000_0000;
+                        *v = norm(noise * scale, 31);
                     }
                 }
-            }
-            if (part + 1 == parts || h.part_syncs) && b.get(16) != 0xffff {
-                return damaged("X96 subframe's sync");
-            }
-        }
-        for ch in first..end {
-            for band in from..self.set[ch].bands {
-                if let Some(p) = self.set[ch].predictor[band] {
-                    predict(&mut self.bands[row(ch, band) + at - PAST..][..PAST + samples], p);
+                1 => {
+                    for to in to.chunks_mut(16) {
+                        vector(&HIGH_BANDS[b.get(10) as usize], c.scales[band], to);
+                    }
                 }
+                _ => {}
             }
         }
-        for ch in first..end {
-            let c = &self.set[ch];
-            if c.joint > 0 {
-                for band in c.bands..self.set[c.joint - 1].bands {
-                    take_joint(&mut self.bands, row(c.joint - 1, band) + at, row(ch, band) + at, samples, c.joint_scales[band]);
-                }
-            }
-        }
-        Ok(())
     }
+    let steps = if h.fine { &LOSSLESS_STEP } else { &LOSSY_STEP };
+    for part in 0..parts {
+        for ch in first..end {
+            let c = &x96.set[ch];
+            for band in from..c.bands {
+                let allocation = c.allocations[band] as usize;
+                if allocation > 1 {
+                    let mut values = [0; PART];
+                    quantised(b, codes, &c.choice, allocation - 1, &mut values)?;
+                    scaled::<FMA>(&values, step(steps[allocation - 1], c.scales[band]), &mut x96.bands[row(ch, band) + at + part * PART..]);
+                }
+            }
+        }
+        if (part + 1 == parts || h.part_syncs) && b.get(16) != 0xffff {
+            return damaged("X96 subframe's sync");
+        }
+    }
+    for ch in first..end {
+        for band in from..x96.set[ch].bands {
+            if let Some(p) = x96.set[ch].predictor[band] {
+                predict(&mut x96.bands[row(ch, band) + at - PAST..][..PAST + samples], p);
+            }
+        }
+    }
+    for ch in first..end {
+        let c = &x96.set[ch];
+        if c.joint > 0 {
+            for band in c.bands..x96.set[c.joint - 1].bands {
+                take_joint::<FMA>(&mut x96.bands, row(c.joint - 1, band) + at, row(ch, band) + at, samples, c.joint_scales[band]);
+            }
+        }
+    }
+    Ok(())
 }
