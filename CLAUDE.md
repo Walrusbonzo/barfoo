@@ -122,13 +122,13 @@ Official `wavpack` with its assembly, Zen 4, 16-bit: encode 664 / 553 / 437 / 33
 | A76 | 109 → 164 | 88 → 156 | 20 → 42 | 17 → 30 |
 | A55 | 42 → 52 | 33 → 55 | 7.2 → 11.5 | 6.1 → 10.0 |
 
-**DST**
+**DST** (128-tap filters)
 
 | | Stereo | 5.1 |
 |---|---|---|
-| Zen 4 | 22 → 121 | 7.1 → 32 |
-| A76 | 8.9 → 26 | 3.0 → 9.8 |
-| A55 | 3.6 → 6.4 | 0.8 → 2.0 |
+| Zen 4 | 22 → 128 | 7.1 → 37 |
+| A76 | 8.9 → 26 | 3.0 → 10 |
+| A55 | 3.6 → 6.6 | 0.8 → 3.2 |
 
 **MLP** (FFmpeg's encoder: stereo 16/44.1, 5.1 24/96; disc-like, with every feature: stereo 48 kHz, 5.1 96 kHz)
 
@@ -168,7 +168,7 @@ Official `wavpack` with its assembly, Zen 4, 16-bit: encode 664 / 553 / 437 / 33
 
 | FLAC | WavPack very high | WavPack hybrid | MLP | DTS-HD 7 channels | Atmos, 48 kHz: 7.1.4 / headphones | DST 5.1, decoder alone |
 |---|---|---|---|---|---|---|
-| 5.9 → 21 | 1.9 → 3.7 | 2.4 → 4.0 | 4.5 → 9.3 | 2.9 → 5.3 | 4.5 / 2.8 → 6.2 / 4.8 | 0.6 → 1.4 |
+| 5.9 → 21 | 1.9 → 3.7 | 2.4 → 4.0 | 4.5 → 9.3 | 2.9 → 5.3 | 4.5 / 2.8 → 6.2 / 4.8 | 0.6 → 1.5 |
 
 **Small 64-bit cores** (A55 at 1.11 GHz, whole decoding on one thread, made-up music at 192 kHz; one order for all cores → their own)
 
