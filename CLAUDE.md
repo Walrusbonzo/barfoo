@@ -65,7 +65,7 @@ Write what is the case, without dates or history. Figures are for one thread, in
 | DSD over DLNA | DSF made on the fly, 3.0 to 5.0 padded to 5.1 ([src/dsdpad.rs](src/dsdpad.rs)) | None |
 | MP3 repair, ReplayGain | [src/mp3fix.rs](src/mp3fix.rs), [src/rg.rs](src/rg.rs) | Decodes |
 | MP3 and AAC encoding | Drives it, in the process ([src/lossy.rs](src/lossy.rs)) | `libmp3lame`, `aac` |
-| HDMI passthrough | [src/spdif.rs](src/spdif.rs) | Makes the IEC 61937 bursts |
+| HDMI passthrough, Linux and Android | [src/spdif.rs](src/spdif.rs) | Makes the IEC 61937 bursts |
 | Everything else | | Demuxes and decodes |
 
 - Integer PCM is passed on unchanged, left-justified in i32 ([src/decode.rs](src/decode.rs)). Only lossy formats and DSD are
@@ -386,7 +386,16 @@ Official `wavpack` with its assembly, Zen 4, 16-bit: encode 664 / 553 / 437 / 33
   (32-bit devices; needs `rustup target add thumbv7neon-linux-androideabi`), `x86_64` (emulator). Needs rustup's toolchain in `~/.cargo/bin`.
 - Release: `gradle assembleRelease`, then `android/native/sign-release.sh`. The user types the key's password; never ask for it. A debug
   build won't install over a release build.
-- Output is AAudio ([src/output_android.rs](src/output_android.rs)), mixed to stereo by `convert::matrix`. No passthrough or USB bit-perfect mode.
+- Output ([src/output_android.rs](src/output_android.rs)): System in stereo is AAudio. HDMI, and System with more channels, are played by the app's `AudioSink`
+  through an `AudioTrack`, as a program without Java can't have several channels past the mixer, or IEC 61937. No USB bit-perfect mode.
+  - [src/applink.rs](src/applink.rs) speaks with it over a local socket (`BARFOO_SINK`), each message answered, and names the ways to lay out the channels,
+    best first; the app takes the first that Android plays. With too few speakers `convert::matrix` folds them.
+  - Android says that it has a way past its mixer, not that it used it: a driver that refuses PCM isn't noticed. Never call PCM direct for sure.
+  - Bitstreams are tried when the device lists the codec, and decoded when Android refuses (`Hdmi.refused`).
+  - Before Android 12 more than 16 bits go out as float, which holds 24.
+  - To test without an amp: on the rooted emulator bind-mount a `primary_audio_policy_configuration.xml` with an HDMI device over the vendor's and restart
+    `audioserver`. Its driver refuses HDMI, so nothing really plays there past the mixer.
+  - Not tried: a real HDMI device.
 - Shares: [src/smb.rs](src/smb.rs) (libsmb2) and [src/nfs.rs](src/nfs.rs) (libnfs), pooled in [src/vfs.rs](src/vfs.rs). After a failed call never
   `smb2_disconnect_share`: destroy the context. NFS servers must accept ports above 1023 (`insecure`). Not on shares: Blu-ray folders,
   folder art, writing tags.

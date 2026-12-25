@@ -155,6 +155,7 @@ impl Out {
             Out::Hdmi if cfg!(windows) => "Exclusive (bit-perfect)",
             Out::Hdmi => "HDMI (bit-perfect)",
             Out::PipeWire if cfg!(windows) => "System (Windows)",
+            Out::PipeWire if cfg!(target_os = "android") => "System (Android)",
             Out::PipeWire => "System (PipeWire)",
             Out::Dlna => "DLNA amp",
             Out::Phone => "Phone (barfoo app)",
@@ -962,6 +963,10 @@ impl Engine {
         self.gone.set(false);
         // Its decoding would slow down the next one's.
         self.cur = None;
+        // Android tells what is connected now, which may have changed.
+        if cfg!(target_os = "android") && !self.pipewire {
+            self.sink = crate::output::passthrough_codecs(&self.device);
+        }
         loop {
             let track = self.queue.lock().unwrap().get(idx).cloned();
             let Some(track) = track else { return self.stop(discard) };
@@ -993,6 +998,11 @@ impl Engine {
                 }
                 match DeviceOut::open(&self.device, &want, self.buffer_ms) {
                     Ok(o) => self.out = Some(o),
+                    // What Android says of a device isn't always so: then the track is decoded.
+                    Err(_) if cfg!(target_os = "android") && want.spdif.is_some() => {
+                        self.sink.clear();
+                        continue;
+                    }
                     Err(e) => {
                         self.emit(Event::Error(format!("{e:#}")));
                         return self.stop(true);
@@ -1000,8 +1010,9 @@ impl Engine {
                 }
             }
             let o = self.out.as_ref().unwrap();
+            let device = if cfg!(target_os = "android") && self.pipewire { "Android" } else { &self.device };
             let info = if dec.fmt().spdif.is_some() {
-                format!("{} bitstream (untouched) → {} {:?}", dec.codec().to_uppercase(), self.device, o.sample_format)
+                format!("{} bitstream (untouched) → {} {:?}", dec.codec().to_uppercase(), device, o.sample_format)
             } else {
                 format!(
                     "{} | {} Hz | {} bit | {} ch → {} {:?}",
@@ -1009,7 +1020,7 @@ impl Engine {
                     dec.fmt().rate,
                     dec.fmt().bits,
                     dec.fmt().channels,
-                    self.device,
+                    device,
                     o.sample_format
                 )
             };
@@ -1130,8 +1141,10 @@ impl Engine {
                     r => format!("DLNA {r}"),
                 },
                 Out::PipeWire if cfg!(windows) => "Windows (system output)".to_string(),
+                Out::PipeWire if cfg!(target_os = "android") => "Android (system output)".to_string(),
                 Out::PipeWire => "PipeWire (system output)".to_string(),
                 Out::Hdmi if cfg!(windows) => format!("{} (exclusive)", self.device),
+                Out::Hdmi if cfg!(target_os = "android") => self.device.clone(),
                 Out::Hdmi => format!("HDMI {}", self.device),
                 Out::Phone => "the phone running the barfoo app".to_string(),
             };

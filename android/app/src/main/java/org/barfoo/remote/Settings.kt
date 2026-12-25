@@ -128,7 +128,7 @@ fun SettingsScreen(remote: Remote, sources: () -> Unit, iso: () -> Unit, test: (
                     }
                 }
             }
-            Text("What Atmos in TrueHD is rendered for, from the next track. On this device, headphones or stereo.", Modifier.padding(start = 12.dp), style = MaterialTheme.typography.bodySmall)
+            Text("What Atmos in TrueHD is rendered for, from the next track: headphones, or the speakers there are. A bitstream sent over HDMI leaves Atmos to the amp either way.", Modifier.padding(start = 12.dp), style = MaterialTheme.typography.bodySmall)
         }
         HorizontalDivider()
         listOf(

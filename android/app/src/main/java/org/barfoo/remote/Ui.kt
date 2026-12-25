@@ -277,6 +277,8 @@ fun PlayerScreen(
     var asking by remember { mutableStateOf(false) }
     // The list of outputs is open.
     var outputs by remember { mutableStateOf(false) }
+    // Choosing how ReplayGain is applied.
+    var gains by remember { mutableStateOf(false) }
     val context = LocalContext.current
     val me = remember { PhonePlayback.clientId(context) }
     val onPhone = status?.output == "phone"
@@ -319,7 +321,7 @@ fun PlayerScreen(
                 AssistChip(
                     onClick = { outputs = true },
                     label = {
-                        val name = if (local && status?.output != "dlna") "This device" else when (status?.output) {
+                        val name = when (status?.output) {
                             "dlna" -> status.device?.name ?: "DLNA amp"
                             "pipewire" -> "System"
                             "phone" -> when {
@@ -343,7 +345,14 @@ fun PlayerScreen(
                     )
                     val out = status?.output
                     if (local) {
-                        choice("This device", out == "pipewire" || out == "hdmi") { if (out != "pipewire") remote.act { it.output("pipewire") } }
+                        choice("System (Android)", out == "pipewire") {
+                            Engine.saveHdmi(context, false)
+                            if (out != "pipewire") remote.act { it.output("pipewire") }
+                        }
+                        if (out == "hdmi" || remember { Hdmi.offered(context) }) choice("HDMI (bit-perfect)", out == "hdmi") {
+                            Engine.saveHdmi(context, true)
+                            if (out != "hdmi") remote.act { it.output("hdmi") }
+                        }
                     } else {
                         choice("System (PipeWire)", out == "pipewire") { if (out != "pipewire") remote.act { it.output("pipewire") } }
                         choice("HDMI (bit-perfect)", out == "hdmi") { if (out != "hdmi") remote.act { it.output("hdmi") } }
@@ -367,6 +376,7 @@ fun PlayerScreen(
                     val name = remote.playlists.firstOrNull { it.id == selected }?.name ?: ""
                     (listOf(
                         item("Add music…", selected != null, browse),
+                        item("ReplayGain…", status?.gain != null) { gains = true },
                         item("New playlist") { naming = 1 },
                         item("Rename playlist", selected != null) { naming = 2 },
                         item("Clear playlist", selected != null) {
@@ -503,6 +513,31 @@ fun PlayerScreen(
             },
             confirmButton = {},
             dismissButton = { TextButton(onClick = { asking = false }) { Text("Cancel") } },
+        )
+    }
+    if (gains) {
+        AlertDialog(
+            onDismissRequest = { gains = false },
+            title = { Text("ReplayGain") },
+            text = {
+                Column {
+                    Text("On the System output only: the others play every sample as it is.")
+                    Spacer(Modifier.size(12.dp))
+                    listOf(
+                        Triple("off", "Off", "Tracks play as they are."),
+                        Triple("track", "Track", "Every track equally loud."),
+                        Triple("album", "Album", "Albums equally loud, their tracks as they were made."),
+                        Triple("auto", "By order", "Album gain in order, track gain on shuffle."),
+                    ).forEach { (key, label, about) ->
+                        QualityChoice(label, about, status?.gain == key) {
+                            gains = false
+                            remote.act { it.gain(key) }
+                        }
+                    }
+                }
+            },
+            confirmButton = {},
+            dismissButton = { TextButton(onClick = { gains = false }) { Text("Cancel") } },
         )
     }
     confirm?.let { (question, action) ->

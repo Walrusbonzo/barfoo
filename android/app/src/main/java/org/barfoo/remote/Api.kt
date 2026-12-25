@@ -36,6 +36,8 @@ data class Status(
     val name: String, val state: String, val playlist: Long?, val index: Int?, val track: Track?,
     val position: Double, val duration: Double, val info: String, val output: String,
     val shuffle: Boolean, val rev: Long, val error: String,
+    /** ReplayGain: "off", "track", "album" or "auto"; null from a barfoo too old to say. */
+    val gain: String?,
     /** The amp's volume (0-100) and mute, when the output is the DLNA amp and it answered. */
     val volume: Int?, val muted: Boolean?,
     /** Set while the output is a phone and something is playing. */
@@ -131,6 +133,7 @@ class Api(private val player: Player) {
             if (o.isNull("track")) null else track(o.getJSONObject("track")),
             o.getDouble("position"), o.getDouble("duration"), o.getString("info"),
             o.getString("output"), o.getBoolean("shuffle"), o.getLong("rev"), o.getString("error"),
+            if (o.isNull("gain")) null else o.getString("gain"),
             if (o.isNull("volume")) null else o.optInt("volume"),
             if (o.isNull("muted")) null else o.optBoolean("muted"),
             o.optJSONObject("stream")?.let {
@@ -202,6 +205,7 @@ class Api(private val player: Player) {
 
     /** The address of a stream from the player. */
     fun streamUrl(s: Stream): String = "http://${if (player.host.contains(':')) "[${player.host}]" else player.host}:${s.port}${s.path}"
+    fun gain(mode: String) = post("gain", "gain" to mode)
     fun shuffle(on: Boolean) = post("shuffle", "on" to on)
     fun volume(level: Int) = post("volume", "level" to level)
     fun mute(on: Boolean) = post("volume", "muted" to on)

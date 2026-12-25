@@ -1,18 +1,16 @@
-//! Android output through AAudio, with the same interface as the ALSA output (output.rs).
+//! Android output, with the same interface as the ALSA output (output.rs).
 //!
-//! The System output (`config::PIPEWIRE_DEVICE`) is a shared stream: Android mixes it with
-//! other apps and resamples as it likes. Any other device name asks for an exclusive stream
-//! first and falls back to a shared one. Android 14 and later can be told to keep a USB DAC
-//! bit-perfect, but only from Java, and the app doesn't ask for it.
+//! The HDMI output, and more than two channels on the System one, go through the app (applink.rs), which plays
+//! them as they are when Android and the device can: several channels, 24 bits, bitstreams. All else is played
+//! here through AAudio, in stereo: a shared stream, which Android mixes with other apps and resamples as it
+//! likes.
 //!
-//! No bitstream passthrough (AAudio has IEC 61937 only from Android 14), so compressed
-//! formats are decoded.
-//!
-//! More than two channels are downmixed to stereo here, with the converter's matrix
+//! Where the device has fewer channels, they are folded down here with the converter's matrix
 //! (`convert::matrix`: ITU-R BS.775, centre and surrounds at -3 dB, LFE dropped, scaled so it
 //! can't clip), rather than left to Android's mixer, whose coefficients vary by version and
 //! maker.
 
+use crate::applink::Link;
 use crate::decode::PcmFormat;
 use anyhow::{bail, Result};
 use std::ffi::c_void;
@@ -69,6 +67,102 @@ fn text(r: i32) -> String {
     unsafe { std::ffi::CStr::from_ptr(p) }.to_string_lossy().into_owned()
 }
 
+/// How the samples are played, for the description of the output.
+pub enum Played {
+    Here(SampleFormat),
+    /// By the app: its description.
+    There(String),
+}
+
+impl std::fmt::Debug for Played {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self {
+            Played::Here(s) => s.fmt(f),
+            Played::There(s) => f.write_str(s),
+        }
+    }
+}
+
+enum To {
+    Here(Native),
+    There(Link),
+}
+
+pub struct DeviceOut {
+    to: To,
+    pub fmt: PcmFormat,
+    pub sample_format: Played,
+}
+
+impl DeviceOut {
+    pub fn open(device: &str, fmt: &PcmFormat, buffer_ms: u32) -> Result<Self> {
+        let exact = device != crate::config::PIPEWIRE_DEVICE;
+        if exact || fmt.channels > 2 {
+            match Link::open(fmt, exact, buffer_ms) {
+                Ok(Some(l)) => {
+                    let mut how = format!("{:?}", l.samples).replace("Float", "float");
+                    let (n, folded) = l.plays();
+                    if fmt.spdif.is_none() {
+                        how += &format!(" {n} ch");
+                    }
+                    if folded {
+                        how += &format!(", downmixed from {} ch", fmt.channels);
+                    }
+                    if !l.name.is_empty() {
+                        how += &format!(" to {}", l.name);
+                    }
+                    // It may have used its mixer all the same, and doesn't say so.
+                    how += if fmt.spdif.is_some() { " (direct)" } else if l.direct { " (direct, if the device agrees)" } else { " (mixed by Android)" };
+                    return Ok(DeviceOut { to: To::There(l), fmt: fmt.clone(), sample_format: Played::There(how) });
+                }
+                // The System output can do without, in stereo.
+                Err(e) if exact => return Err(e.context(format!("{device} output"))),
+                _ => {}
+            }
+        }
+        let n = Native::open(device, fmt, buffer_ms)?;
+        Ok(DeviceOut { fmt: fmt.clone(), sample_format: Played::Here(n.sample_format), to: To::Here(n) })
+    }
+
+    pub fn write(&mut self, samples: &[i32]) -> Result<()> {
+        match &mut self.to {
+            To::Here(n) => n.write(samples),
+            To::There(l) => l.write(samples),
+        }
+    }
+
+    /// Seconds of audio queued in the device and not yet heard.
+    pub fn delay_secs(&self) -> f64 {
+        match &self.to {
+            To::Here(n) => n.delay_secs(),
+            To::There(l) => l.delay_secs(),
+        }
+    }
+
+    pub fn pause(&mut self, on: bool) {
+        match &mut self.to {
+            To::Here(n) => n.pause(on),
+            To::There(l) => l.pause(on),
+        }
+    }
+
+    /// Discard queued audio (seek, stop, manual track change).
+    pub fn flush(&mut self) {
+        match &mut self.to {
+            To::Here(n) => n.flush(),
+            To::There(l) => l.flush(),
+        }
+    }
+
+    /// Play out queued audio (end of playlist, format change).
+    pub fn drain(&mut self) {
+        match &mut self.to {
+            To::Here(n) => n.drain(),
+            To::There(l) => l.drain(),
+        }
+    }
+}
+
 /// Samples as handed to the stream.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct SampleFormat {
@@ -92,10 +186,10 @@ impl std::fmt::Debug for SampleFormat {
     }
 }
 
-pub struct DeviceOut {
+struct Native {
     stream: *mut Stream,
-    pub fmt: PcmFormat,
-    pub sample_format: SampleFormat,
+    fmt: PcmFormat,
+    sample_format: SampleFormat,
     /// For each stream channel, the source channel feeding it.
     map: Vec<usize>,
     /// Downmixing: for each stream channel (left, right), the weight of each source channel.
@@ -108,7 +202,7 @@ pub struct DeviceOut {
 }
 
 // The stream is used by one thread at a time; AAudio streams aren't tied to a thread.
-unsafe impl Send for DeviceOut {}
+unsafe impl Send for Native {}
 
 fn open_stream(rate: u32, channels: u16, format: i32, sharing: i32, buffer_ms: u32) -> Result<*mut Stream, i32> {
     unsafe {
@@ -138,8 +232,8 @@ fn open_stream(rate: u32, channels: u16, format: i32, sharing: i32, buffer_ms: u
     }
 }
 
-impl DeviceOut {
-    pub fn open(device: &str, fmt: &PcmFormat, buffer_ms: u32) -> Result<Self> {
+impl Native {
+    fn open(device: &str, fmt: &PcmFormat, buffer_ms: u32) -> Result<Self> {
         if fmt.spdif.is_some() {
             bail!("{device} can't take a bitstream");
         }
@@ -161,7 +255,7 @@ impl DeviceOut {
                         // FFmpeg channel id.
                         let mut map: Vec<usize> = (0..fmt.channels as usize).collect();
                         map.sort_by_key(|&i| fmt.chmap.get(i).copied().unwrap_or(i as i32));
-                        return Ok(DeviceOut {
+                        return Ok(Native {
                             stream,
                             fmt: fmt.clone(),
                             sample_format: SampleFormat { format, exclusive, downmixed: mix.is_some().then_some(fmt.channels) },
@@ -216,7 +310,7 @@ impl DeviceOut {
         self.channels * if self.sample_format.format == FORMAT_I16 { 2 } else { 4 }
     }
 
-    pub fn write(&mut self, samples: &[i32]) -> Result<()> {
+    fn write(&mut self, samples: &[i32]) -> Result<()> {
         self.pack(samples);
         let fb = self.frame_bytes();
         let mut off = 0;
@@ -251,12 +345,12 @@ impl DeviceOut {
     }
 
     /// Seconds of audio queued in the device and not yet heard.
-    pub fn delay_secs(&self) -> f64 {
+    fn delay_secs(&self) -> f64 {
         let q = unsafe { AAudioStream_getFramesWritten(self.stream) - AAudioStream_getFramesRead(self.stream) };
         q.max(0) as f64 / self.fmt.rate as f64
     }
 
-    pub fn pause(&mut self, on: bool) {
+    fn pause(&mut self, on: bool) {
         self.paused = on;
         unsafe {
             if on {
@@ -285,7 +379,7 @@ impl DeviceOut {
 
     /// Discard queued audio (seek, stop, manual track change). AAudio flushes only a paused
     /// stream (or one stopped or not yet started), so the pause has to have happened first.
-    pub fn flush(&mut self) {
+    fn flush(&mut self) {
         if unsafe { AAudioStream_requestPause(self.stream) } == OK {
             self.wait_for(STATE_PAUSED);
         }
@@ -297,7 +391,7 @@ impl DeviceOut {
     }
 
     /// Play out queued audio (end of playlist, format change).
-    pub fn drain(&mut self) {
+    fn drain(&mut self) {
         if !self.running {
             unsafe { AAudioStream_requestStart(self.stream) };
             self.running = true;
@@ -312,7 +406,7 @@ impl DeviceOut {
     }
 }
 
-impl Drop for DeviceOut {
+impl Drop for Native {
     fn drop(&mut self) {
         unsafe {
             AAudioStream_requestStop(self.stream);
@@ -321,9 +415,14 @@ impl Drop for DeviceOut {
     }
 }
 
-/// Codecs the device takes as IEC 61937 bitstreams: none.
-pub fn passthrough_codecs(_device: &str) -> Vec<String> {
-    Vec::new()
+/// Codecs the device takes as IEC 61937 bitstreams, unless BARFOO_PASSTHROUGH=1 (everything) or =0 (nothing) overrides.
+pub fn passthrough_codecs(device: &str) -> Vec<String> {
+    match std::env::var("BARFOO_PASSTHROUGH").ok().as_deref() {
+        Some("1") => ["ac3", "eac3", "dts", "dtshd", "truehd"].map(String::from).to_vec(),
+        Some("0") => Vec::new(),
+        _ if device == crate::config::PIPEWIRE_DEVICE || !crate::config::PASSTHROUGH => Vec::new(),
+        _ => crate::applink::sink().map(|s| s.codecs).unwrap_or_default(),
+    }
 }
 
 pub struct HdmiPort {
@@ -334,11 +433,17 @@ pub struct HdmiPort {
     pub connected: bool,
 }
 
-/// No separate HDMI devices: Android routes its output to whatever is connected.
+/// What the app says is connected.
 pub fn hdmi_ports() -> Vec<HdmiPort> {
-    Vec::new()
+    crate::applink::sink()
+        .map(|s| HdmiPort { codecs: s.codecs, device: HDMI.to_string(), monitor: s.name, channels: s.channels, connected: true })
+        .into_iter()
+        .collect()
 }
 
+/// The device of the HDMI output: there is only the one that Android names.
+const HDMI: &str = "HDMI";
+
 pub fn auto_device() -> Option<String> {
-    Some(crate::config::PIPEWIRE_DEVICE.to_string())
+    Some(HDMI.to_string())
 }

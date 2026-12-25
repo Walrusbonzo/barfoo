@@ -74,6 +74,13 @@ object Engine {
         )
     }
 
+    private fun prefs(context: Context) = context.getSharedPreferences("barfoo", Context.MODE_PRIVATE)
+
+    /** Whether this device's output last chosen is HDMI, not the System one. */
+    fun hdmi(context: Context) = prefs(context).getBoolean("hdmi", false)
+
+    fun saveHdmi(context: Context, on: Boolean) = prefs(context).edit().putBoolean("hdmi", on).apply()
+
     /** What Dolby Atmos is rendered for, by the names in barfoo's settings and as shown; "" is off. */
     val atmosLayouts = listOf(
         "" to "Off", "headphones" to "Headphones", "2.0" to "Stereo", "5.1" to "5.1", "7.1" to "7.1",
@@ -148,6 +155,8 @@ class EngineService : Service() {
     }
 
     private var process: Process? = null
+    /** Plays what the engine can't by itself. */
+    private var sink: AudioSink? = null
     private var wake: PowerManager.WakeLock? = null
     private var wifi: WifiManager.WifiLock? = null
     /** DLNA renderers answer a search on the network's multicast address. */
@@ -167,6 +176,7 @@ class EngineService : Service() {
     override fun onCreate() {
         super.onCreate()
         running = true
+        sink = runCatching { AudioSink(applicationContext) }.onFailure { Log.e("barfoo", "no HDMI output", it) }.getOrNull()
         getSystemService(NotificationManager::class.java)
             .createNotificationChannel(NotificationChannel(CHANNEL, "Player", NotificationManager.IMPORTANCE_LOW))
         // Shares are read over Wi-Fi while the screen is off.
@@ -191,6 +201,7 @@ class EngineService : Service() {
     override fun onDestroy() {
         running = false
         kill()
+        sink?.close()
         main.removeCallbacks(letSleep)
         wake?.takeIf { it.isHeld }?.release()
         wifi?.takeIf { it.isHeld }?.release()
@@ -221,8 +232,9 @@ class EngineService : Service() {
             put("LD_LIBRARY_PATH", lib)
             put("TMPDIR", cacheDir.path)
             put("BARFOO_LISTEN", "127.0.0.1")
-            // Start on this device's own output; the amp is one tap away in the outputs list.
-            put("BARFOO_OUTPUT", "pipewire")
+            sink?.let { put("BARFOO_SINK", it.name) }
+            // Start on this device's own output, the one last chosen; the amp is one tap away in the outputs list.
+            put("BARFOO_OUTPUT", if (Engine.hdmi(this@EngineService) && Hdmi.offered(this@EngineService)) "hdmi" else "pipewire")
         }
         val p = try {
             pb.start()

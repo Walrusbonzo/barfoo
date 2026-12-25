@@ -39,6 +39,9 @@ mod musicbrainz;
 mod fileops;
 mod formattest;
 mod httpd;
+#[cfg(any(target_os = "android", all(test, target_os = "linux")))]
+#[cfg_attr(test, allow(dead_code))]
+mod applink;
 #[cfg_attr(windows, path = "output_windows.rs")]
 #[cfg_attr(target_os = "android", path = "output_android.rs")]
 mod output;

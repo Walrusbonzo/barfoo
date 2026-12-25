@@ -6,7 +6,7 @@
 
 use crate::db::Db;
 use crate::dlna::Device;
-use crate::engine::{Cmd, Event, Out, PhoneState, PhoneStream, Player};
+use crate::engine::{Cmd, Event, Gain, Out, PhoneState, PhoneStream, Player};
 use crate::formattest;
 use crate::httpd::{head_line, Quality, MAX_HEADERS};
 use crate::profile::{Answer, Options};
@@ -43,6 +43,8 @@ pub enum Call {
     /// The phone output's app reporting on its stream.
     PhoneReport { client: String, gen: u64, position: f64, state: PhoneState },
     Shuffle(bool),
+    /// ReplayGain on playback.
+    Gain(Gain),
     /// Amp volume (0-100) and/or mute.
     Volume(Option<u32>, Option<bool>),
     /// Tracks matching a query, in one playlist or (None) in all of them.
@@ -113,6 +115,7 @@ pub struct Snapshot<'a> {
     /// The amp's volume and mute, once known.
     pub volume: Option<(u32, bool)>,
     pub shuffle: bool,
+    pub gain: Gain,
     /// Changes whenever a playlist or the list of playlists changes.
     pub rev: u64,
     pub error: &'a str,
@@ -133,7 +136,7 @@ pub fn state_json(s: &Snapshot) -> Value {
         "duration": s.track.map(|t| t.duration).unwrap_or(0.0), "info": s.info,
         "output": s.output.key(), "device": s.device,
         "devices": s.devices.iter().map(|(id, name)| json!({ "id": id, "name": name })).collect::<Vec<_>>(),
-        "shuffle": s.shuffle, "rev": s.rev,
+        "shuffle": s.shuffle, "gain": s.gain.key(), "rev": s.rev,
         "volume": s.volume.map(|v| v.0), "muted": s.volume.map(|v| v.1),
         "error": s.error, "testing": formattest::running(),
         "stream": s.phone.map(|p| json!({
@@ -305,6 +308,7 @@ fn route(method: &str, path: &str, body: &Value, tx: &Sender<Request>) -> Reply 
             position: body["position"].as_f64().unwrap_or(0.0),
             state: body["state"].as_str().and_then(PhoneState::from_key).ok_or("state is not one of the known ones")?,
         },
+        ("POST", ["api", "gain"]) => Call::Gain(body["gain"].as_str().and_then(Gain::from_key).ok_or("gain must be off, track, album or auto")?),
         ("POST", ["api", "shuffle"]) => Call::Shuffle(body["on"].as_bool().ok_or("on is required")?),
         // {"level": 0-100} and/or {"muted": bool}: the amp's own volume (DLNA output).
         ("POST", ["api", "volume"]) => {
@@ -518,6 +522,7 @@ struct Headless {
     device: Option<Device>,
     volume: Option<(u32, bool)>,
     shuffle: bool,
+    gain: Gain,
     rev: u64,
     error: String,
     phone: Option<PhoneStream>,
@@ -570,9 +575,11 @@ pub fn run_headless() -> anyhow::Result<()> {
         player.send(Cmd::Renderer(d.clone()));
     }
     player.send(Cmd::Output(output));
+    let gain = db.setting("ui.replaygain").and_then(|g| Gain::from_key(&g)).unwrap_or(Gain::Off);
+    player.send(Cmd::ReplayGain(gain));
     let mut h = Headless {
         db, player, loaded: 0, now: None, index: None, position: 0.0, paused: false, info: String::new(), output, device, volume: None,
-        shuffle: false, rev: 1, error: String::new(), phone: None, adding: 0, wake: wake.clone(),
+        shuffle: false, gain, rev: 1, error: String::new(), phone: None, adding: 0, wake: wake.clone(),
     };
     pass_on(start(), &wake, Wake::Call, Some(Wake::NoCalls));
     println!("barfoo: remote control on port {} as \"{}\"", crate::config::REMOTE_PORT, host_name());
@@ -667,6 +674,7 @@ impl Headless {
                     device: Some(self.device.as_ref().map(|d| d.id.clone()).unwrap_or_default()),
                     volume: self.volume,
                     shuffle: self.shuffle,
+                    gain: self.gain,
                     rev: self.rev,
                     error: &self.error,
                     phone: self.phone.as_ref(),
@@ -742,6 +750,12 @@ impl Headless {
             }
             Call::PhoneReport { client, gen, position, state } => {
                 self.player.send(Cmd::PhoneReport { client, gen, position, state });
+                return ok;
+            }
+            Call::Gain(g) => {
+                self.gain = g;
+                self.player.send(Cmd::ReplayGain(g));
+                self.db.set_setting("ui.replaygain", g.key());
                 return ok;
             }
             Call::Shuffle(on) => {

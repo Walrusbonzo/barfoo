@@ -156,6 +156,12 @@ runs on the phone or tablet: it plays music from SMB and NFS shares and from the
 storage, on the device or on a DLNA renderer. **⋮ > Settings…** holds the music sources, the
 DLNA devices, Dolby Atmos and ISO Track Loading. Converting and tag writing aren't available there.
 
+Player mode has the outputs of the PC version: **System**, **HDMI** and your DLNA devices, with ReplayGain on the System
+output. Over HDMI it plays up to 7.1.4 channels at their own rate, past Android's mixer where the device allows, and sends
+Dolby TrueHD, E-AC-3, AC-3, DTS and DTS-HD untouched to an amp that takes them. How much of that works is up to the
+device: what Android refuses is decoded, or mixed down to the speakers there are, and the line under the track says how
+it is being played.
+
 ## Building
 
 barfoo needs Rust and the development packages for FFmpeg, ALSA, GTK 4, libbluray and SQLite.

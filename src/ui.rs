@@ -1400,6 +1400,7 @@ impl Ui {
                     },
                     volume: self.amp_volume.get(),
                     shuffle: self.shuffle.is_active(),
+                    gain: Gain::ALL[(self.gain.selected() as usize).min(3)],
                     rev: self.rev.get(),
                     error: &self.error.borrow(),
                     phone: self.phone.borrow().as_ref(),
@@ -1484,6 +1485,7 @@ impl Ui {
                 self.player.send(Cmd::PhoneReport { client, gen, position, state });
                 ok
             }
+            Call::Gain(g) => { self.gain.set_selected(Gain::ALL.iter().position(|x| *x == g).unwrap_or(0) as u32); ok }
             Call::Shuffle(on) => { self.shuffle.set_active(on); ok }
             Call::Volume(level, muted) => {
                 if let Some(v) = level {
