@@ -1406,6 +1406,7 @@ impl Ui {
                     phone: self.phone.borrow().as_ref(),
                 }))
             }
+            Call::File(id) => Ok(self.db.borrow().path_of(id).map_or(serde_json::Value::Null, serde_json::Value::from)),
             Call::Playlists => Ok(self
                 .tabs
                 .borrow()

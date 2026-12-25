@@ -176,7 +176,7 @@ fn identity(path: &str) -> Result<Identity> {
 }
 
 /// A disc: an ISO image, or a Blu-ray folder (added by its BDMV/index.bdmv).
-fn is_iso(path: &str) -> bool {
+pub fn is_iso(path: &str) -> bool {
     path.to_lowercase().ends_with(".iso") || crate::bluray::is_folder_disc(path)
 }
 

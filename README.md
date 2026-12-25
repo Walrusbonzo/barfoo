@@ -166,7 +166,8 @@ it is being played.
 
 On a TV or a TV box the app has a screen like the PC's, made for a remote: playlists as tabs, tracks in columns, and what
 plays below. Up and down move along the tracks, left and right change the playlist, OK plays or pauses, and holding OK (or
-the menu button) opens a menu with everything else. Back returns to the playing track. In Player mode the remote's play,
+the menu button) opens a menu with everything else. Back returns to the playing track. Search, adding music and the settings work
+with the remote too. In Player mode the remote's play,
 pause and skip buttons work with the app in the background too. **TV interface** and **Phone interface** in the menus
 switch by hand.
 

@@ -4,6 +4,8 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -31,6 +33,11 @@ class Remote(private val scope: CoroutineScope, private val foreground: () -> Bo
     /** Goes up each time the playing track changes, so the list can scroll to it. */
     var follow by mutableStateOf(0L)
         private set
+
+    /** The playing track's cover, if it has one. */
+    var cover by mutableStateOf<ImageBitmap?>(null)
+        private set
+    private var covered: Long? = null
 
     /** On a television, kept while another screen is open: the row that is marked in each playlist, and the playlist and row last followed. */
     val rows = mutableStateMapOf<Long, Int>()
@@ -83,6 +90,8 @@ class Remote(private val scope: CoroutineScope, private val foreground: () -> Bo
         selected = null
         rev = -1
         followed = null
+        cover = null
+        covered = null
         rows.clear()
         row = null
     }
@@ -97,6 +106,11 @@ class Remote(private val scope: CoroutineScope, private val foreground: () -> Bo
         val s = withContext(Dispatchers.IO) { a.status() }
         if (api !== a) return
         status = s
+        val track = s.track?.id
+        if (track != covered) {
+            covered = track
+            showCover(a, track)
+        }
         // Follow playback: a new track brings its playlist up and the list to it.
         val playing = if (s.playlist != null && s.track != null) s.playlist to s.track.id else null
         val moved = playing != null && playing != followed
@@ -120,6 +134,14 @@ class Remote(private val scope: CoroutineScope, private val foreground: () -> Bo
             }
         }
         if (moved) follow++
+    }
+
+    /** The last one stays until this one is there, as they are often the same. */
+    private fun showCover(a: Api, track: Long?) {
+        scope.launch {
+            val found = if (track == null) null else withContext(Dispatchers.IO) { runCatching { a.cover(track)?.let { picture(it) } }.getOrNull() }
+            if (api === a && covered == track) cover = found?.asImageBitmap()
+        }
     }
 
     fun select(playlist: Long) {

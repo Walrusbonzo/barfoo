@@ -184,6 +184,11 @@ impl Db {
     }
 
     /// Remembered dialog choices.
+    /// The file that a playlist's entry plays.
+    pub fn path_of(&self, id: i64) -> Option<String> {
+        self.conn.query_row("SELECT path FROM tracks WHERE id=?1", [id], |r| r.get(0)).ok()
+    }
+
     pub fn setting(&self, key: &str) -> Option<String> {
         self.conn.query_row("SELECT value FROM settings WHERE key=?1", [key], |r| r.get(0)).ok()
     }

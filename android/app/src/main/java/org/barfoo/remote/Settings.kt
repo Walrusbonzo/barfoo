@@ -16,16 +16,13 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -55,7 +52,7 @@ fun SettingsScreen(remote: Remote, sources: () -> Unit, iso: () -> Unit, test: (
     Column(Modifier.fillMaxSize().padding(16.dp).verticalScroll(rememberScrollState())) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text("Settings", style = MaterialTheme.typography.headlineSmall, modifier = Modifier.weight(1f))
-            TextButton(onClick = close) { Text("Done") }
+            PlainButton(onClick = close, modifier = Modifier.begin()) { Text("Done") }
         }
         Spacer(Modifier.size(12.dp))
 
@@ -71,8 +68,8 @@ fun SettingsScreen(remote: Remote, sources: () -> Unit, iso: () -> Unit, test: (
         devices.forEach { d ->
             Row(Modifier.fillMaxWidth().padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                 Text(d.name, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                TextButton(onClick = { test(d) }) { Text("Test formats") }
-                TextButton(onClick = {
+                PlainButton(onClick = { test(d) }) { Text("Test formats") }
+                PlainButton(onClick = {
                     scope.launch {
                         note = runCatching { remote.call { it.dlnaForget(d) } }.exceptionOrNull()?.message
                     }
@@ -82,7 +79,7 @@ fun SettingsScreen(remote: Remote, sources: () -> Unit, iso: () -> Unit, test: (
         }
         Spacer(Modifier.size(8.dp))
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Button(enabled = !searching, onClick = {
+            MainButton(enabled = !searching, onClick = {
                 searching = true
                 note = null
                 scope.launch {
@@ -115,7 +112,7 @@ fun SettingsScreen(remote: Remote, sources: () -> Unit, iso: () -> Unit, test: (
         var choosing by remember { mutableStateOf(false) }
         Column(Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
             Box {
-                TextButton(onClick = { choosing = true }) {
+                PlainButton(onClick = { choosing = true }) {
                     Text("Dolby Atmos: " + (Engine.atmosLayouts.find { it.first == atmos } ?: Engine.atmosLayouts[0]).second, style = MaterialTheme.typography.titleMedium)
                 }
                 DropdownMenu(expanded = choosing, onDismissRequest = { choosing = false }) {
@@ -136,7 +133,7 @@ fun SettingsScreen(remote: Remote, sources: () -> Unit, iso: () -> Unit, test: (
             Triple("ISO Track Loading…", "Which versions of SACD, DVD-Audio and Blu-ray discs are added", iso),
         ).forEach { (label, about, open) ->
             Column(Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
-                TextButton(onClick = open) { Text(label, style = MaterialTheme.typography.titleMedium) }
+                PlainButton(onClick = open) { Text(label, style = MaterialTheme.typography.titleMedium) }
                 Text(about, Modifier.padding(start = 12.dp), style = MaterialTheme.typography.bodySmall)
             }
             HorizontalDivider()
@@ -175,7 +172,7 @@ fun IsoScreen(remote: Remote, close: () -> Unit) {
     Column(Modifier.fillMaxSize().padding(16.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text("ISO Track Loading", style = MaterialTheme.typography.headlineSmall, modifier = Modifier.weight(1f))
-            TextButton(onClick = close) { Text("Done") }
+            PlainButton(onClick = close, modifier = Modifier.begin()) { Text("Done") }
         }
         Text(
             "Which version of an SACD, DVD-Audio or Blu-ray disc is loaded when it is added to a playlist: the " +
@@ -236,9 +233,11 @@ private fun Ranking(title: String, items: List<String>, enabled: Boolean, modifi
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     Text("${i + 1}.", Modifier.width(32.dp), style = MaterialTheme.typography.bodySmall)
                     Text(label, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    OutlinedButton(onClick = { move(i, -1) }, enabled = enabled && i > 0) { Text("↑") }
+                    // A button that goes off under a remote would lose it.
+                    val tv = LocalTv.current
+                    LineButton(onClick = { move(i, -1) }, enabled = enabled && (tv || i > 0)) { Text("↑") }
                     Spacer(Modifier.width(4.dp))
-                    OutlinedButton(onClick = { move(i, 1) }, enabled = enabled && i < items.size - 1) { Text("↓") }
+                    LineButton(onClick = { move(i, 1) }, enabled = enabled && (tv || i < items.size - 1)) { Text("↓") }
                 }
             }
         }

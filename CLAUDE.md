@@ -396,16 +396,20 @@ Official `wavpack` with its assembly, Zen 4, 16-bit: encode 664 / 553 / 437 / 33
   - To test without an amp: on the rooted emulator bind-mount a `primary_audio_policy_configuration.xml` with an HDMI device over the vendor's and restart
     `audioserver`. Its driver refuses HDMI, so nothing really plays there past the mixer.
   - Not tried: a real HDMI device.
+- Covers: `GET /api/art/<track id>`, the file as it is ([src/art.rs](src/art.rs), `of_track`): the folder's picture, on shares too, else the one in the track.
 - Shares: [src/smb.rs](src/smb.rs) (libsmb2) and [src/nfs.rs](src/nfs.rs) (libnfs), pooled in [src/vfs.rs](src/vfs.rs). After a failed call never
   `smb2_disconnect_share`: destroy the context. NFS servers must accept ports above 1023 (`insecure`). Not on shares: Blu-ray folders,
-  folder art, writing tags.
+  writing tags.
 - The engine prints `barfoo: busy` and `barfoo: idle`; the service holds its locks only while busy. What the engine must react to goes
   through `remote::Wake`. Settings are changed in its file, then `POST /api/reload`.
 - The app uses its own colours (Ui.kt): white text on the primary blue at 4.5:1 or better.
 - The app has no screens for converting or tagging.
 - **TV interface** ([Tv.kt](android/app/src/main/java/org/barfoo/remote/Tv.kt)): the main screen for a remote, in both modes, on devices that `television` takes
-  for one or when chosen in the menu. The other screens are the phone's, not yet made for a remote.
-  - The list has the focus as a whole and moves its own mark, from `Remote.rows` as it is at each press: presses come faster than the screen is drawn.
+  for one or when chosen in the menu. Search, adding music and the folder picker have their own there ([TvScreens.kt](android/app/src/main/java/org/barfoo/remote/TvScreens.kt));
+  the others are the phone's, made usable by [Controls.kt](android/app/src/main/java/org/barfoo/remote/Controls.kt).
+  - `TvList` has the focus as a whole and moves its own mark, from where that is at each press: presses come faster than the screen is drawn.
+  - In shared screens use `MainButton`, `LineButton` and `PlainButton`, not Material's, `Modifier.begin()` where the remote is to start, and
+    `Modifier.remoteField()` on text fields, which otherwise keep the arrows.
   - Everything must be reachable from the menu (OK held, or the menu button). A button still held when a menu opens isn't for the menu.
 - Media buttons: `Buttons` has Player mode's media session, told by the engine's `barfoo: now` lines (only what is new: `Session` in remote.rs).
   With the TV screen up it takes them itself.

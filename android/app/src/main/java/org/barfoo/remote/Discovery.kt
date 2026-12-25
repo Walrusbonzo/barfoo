@@ -10,8 +10,8 @@ import androidx.compose.runtime.mutableStateListOf
 import java.net.Inet4Address
 import java.net.InetAddress
 
-/** Finds barfoo players on the local network (mDNS / DNS-SD service `_barfoo._tcp`). */
-class Discovery(context: Context) {
+/** Finds barfoo players on the local network (mDNS / DNS-SD service `_barfoo._tcp`), or the servers of another [service]. */
+class Discovery(context: Context, private val service: String = "_barfoo._tcp") {
     val players = mutableStateListOf<Player>()
 
     private val nsd = context.getSystemService(Context.NSD_SERVICE) as NsdManager
@@ -41,7 +41,7 @@ class Discovery(context: Context) {
             }
         }
         listener = l
-        nsd.discoverServices("_barfoo._tcp", NsdManager.PROTOCOL_DNS_SD, l)
+        nsd.discoverServices(service, NsdManager.PROTOCOL_DNS_SD, l)
     }
 
     fun stop() {

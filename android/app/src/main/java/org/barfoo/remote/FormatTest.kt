@@ -14,15 +14,12 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.toggleable
-import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -98,7 +95,7 @@ fun FormatTestScreen(remote: Remote, fixed: Device? = null, close: () -> Unit) {
 
     Column(Modifier.fillMaxSize()) {
         Row(Modifier.padding(4.dp), verticalAlignment = Alignment.CenterVertically) {
-            TextButton(onClick = close) { Text("←", style = MaterialTheme.typography.titleLarge) }
+            PlainButton(onClick = close) { Text("←", style = MaterialTheme.typography.titleLarge) }
             Text(
                 if (fixed != null) "Test formats on ${fixed.name}" else "Test formats",
                 style = MaterialTheme.typography.titleMedium,
@@ -107,7 +104,7 @@ fun FormatTestScreen(remote: Remote, fixed: Device? = null, close: () -> Unit) {
                 modifier = Modifier.weight(1f),
             )
             if (running) {
-                TextButton(enabled = t?.stage != "stopping", onClick = { send { it.stopTest() } }) { Text("Stop test") }
+                PlainButton(enabled = t?.stage != "stopping", onClick = { send { it.stopTest() } }) { Text("Stop test") }
             }
         }
         HorizontalDivider()
@@ -135,7 +132,7 @@ fun FormatTestScreen(remote: Remote, fixed: Device? = null, close: () -> Unit) {
                 }
                 Option("Quick", "Test only the best version of each format, and take it that lesser ones play too.", quick) { quick = it }
                 Option("Start over", "Test again what was tested before.", fresh) { fresh = it }
-                Button(modifier = Modifier.fillMaxWidth(), onClick = { send { it.startTest(device, quick, fresh) } }) { Text("Start") }
+                MainButton(modifier = Modifier.fillMaxWidth().begin(), onClick = { send { it.startTest(device, quick, fresh) } }) { Text("Start") }
             } else {
                 val of = if (t.n > 0 && t.total > 0) "  ·  ${t.n} of ${t.total}" else ""
                 if (t.stage == "finding" || t.stage == "survey" || t.total == 0) {
@@ -159,19 +156,19 @@ fun FormatTestScreen(remote: Remote, fixed: Device? = null, close: () -> Unit) {
                             answered = q
                             send({ answered = -1 }) { it.answerTest(q, a) }
                         }
-                        Button(
-                            modifier = Modifier.fillMaxWidth().heightIn(min = 64.dp),
+                        MainButton(
+                            modifier = Modifier.fillMaxWidth().heightIn(min = 64.dp).begin(t.question, asking),
                             enabled = asking,
                             onClick = { answer("plays") },
                         ) { Text("Sounds right", style = MaterialTheme.typography.titleMedium) }
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            OutlinedButton(modifier = Modifier.weight(1f).heightIn(min = 56.dp), enabled = asking, onClick = { answer("silent") }) { Text("Silent") }
-                            OutlinedButton(modifier = Modifier.weight(1f).heightIn(min = 56.dp), enabled = asking, onClick = { answer("wrong") }) { Text("Noise or wrong speakers") }
+                            LineButton(modifier = Modifier.weight(1f).heightIn(min = 56.dp), enabled = asking, onClick = { answer("silent") }) { Text("Silent") }
+                            LineButton(modifier = Modifier.weight(1f).heightIn(min = 56.dp), enabled = asking, onClick = { answer("wrong") }) { Text("Noise or wrong speakers") }
                         }
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            TextButton(modifier = Modifier.weight(1f), enabled = asking, onClick = { answer("again") }) { Text("Play again") }
-                            TextButton(modifier = Modifier.weight(1f), enabled = asking, onClick = { answer("ahead") }) { Text("Skip ahead") }
-                            TextButton(modifier = Modifier.weight(1f), enabled = asking, onClick = { answer("skip") }) { Text("Skip format") }
+                            PlainButton(modifier = Modifier.weight(1f), enabled = asking, onClick = { answer("again") }) { Text("Play again") }
+                            PlainButton(modifier = Modifier.weight(1f), enabled = asking, onClick = { answer("ahead") }) { Text("Skip ahead") }
+                            PlainButton(modifier = Modifier.weight(1f), enabled = asking, onClick = { answer("skip") }) { Text("Skip format") }
                         }
                     }
                 }

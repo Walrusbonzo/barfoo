@@ -1,5 +1,7 @@
 package org.barfoo.remote
 
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
@@ -92,6 +94,15 @@ private fun <T> JSONArray.map(f: (JSONObject) -> T): List<T> = (0 until length()
 
 private fun entries(a: JSONArray) = a.map { Entry(it.getString("name"), it.getString("path")) }
 
+/** A picture no larger than it needs to be: at least [size] pixels a side, where it has them. */
+fun picture(data: ByteArray, size: Int = 400): Bitmap? = runCatching {
+    val o = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeByteArray(data, 0, data.size, o)
+    var by = 1
+    while (minOf(o.outWidth, o.outHeight) / (by * 2) >= size) by *= 2
+    BitmapFactory.decodeByteArray(data, 0, data.size, BitmapFactory.Options().apply { inSampleSize = by })
+}.getOrNull()
+
 /** Blocking calls to barfoo's remote-control API; run them off the main thread. */
 class Api(private val player: Player) {
     private fun call(method: String, path: String, body: JSONObject? = null): String {
@@ -146,6 +157,18 @@ class Api(private val player: Player) {
             devices,
             if (o.isNull("device")) null else devices.firstOrNull { it.id == o.getString("device") },
         )
+    }
+
+    /** A track's cover, as it is on the player's disk; null when it has none, or the player is too old to say. */
+    fun cover(track: Long): ByteArray? {
+        val c = URL("${player.base}/art/$track").openConnection() as HttpURLConnection
+        return try {
+            c.connectTimeout = 3000
+            c.readTimeout = 20000
+            if (c.responseCode == 200) c.inputStream.use { it.readBytes() } else null
+        } finally {
+            c.disconnect()
+        }
     }
 
     fun playlists(): List<Playlist> =

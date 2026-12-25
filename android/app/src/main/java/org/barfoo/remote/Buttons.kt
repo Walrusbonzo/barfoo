@@ -6,6 +6,9 @@ import android.content.Intent
 import android.media.MediaMetadata
 import android.media.session.MediaSession
 import android.media.session.PlaybackState
+import android.graphics.Bitmap
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import org.json.JSONObject
 import java.util.concurrent.Executors
@@ -26,6 +29,11 @@ class Buttons(private val service: EngineService, private val changed: () -> Uni
     private val calls = Executors.newSingleThreadExecutor()
     private var track = false
     private var paused = false
+    private val main = Handler(Looper.getMainLooper())
+    /** The track that the cover is, or will be, of. */
+    private var covered: Long? = null
+    private var cover: Bitmap? = null
+    private var closed = false
     /** What played last, to begin again with after a stop. */
     private var last: Pair<Long, Int>? = null
     var title: String? = null
@@ -77,14 +85,15 @@ class Buttons(private val service: EngineService, private val changed: () -> Uni
         artist = t?.let { listOf(it.getString("artist"), it.getString("album")).filter { s -> s.isNotEmpty() }.joinToString(" · ") }
         if (t != null) {
             if (!o.isNull("index")) last = o.getLong("playlist") to o.getInt("index")
-            session.setMetadata(
-                MediaMetadata.Builder()
-                    .putString(MediaMetadata.METADATA_KEY_TITLE, title)
-                    .putString(MediaMetadata.METADATA_KEY_ARTIST, t.getString("artist"))
-                    .putString(MediaMetadata.METADATA_KEY_ALBUM, t.getString("album"))
-                    .putLong(MediaMetadata.METADATA_KEY_DURATION, (t.getDouble("duration") * 1000).toLong())
-                    .build(),
-            )
+            val id = t.getLong("id")
+            if (id != covered) {
+                covered = id
+                calls.execute {
+                    val found = runCatching { api.cover(id)?.let { picture(it) } }.getOrNull()
+                    main.post { if (covered == id && !closed) { cover = found; describe(t); changed() } }
+                }
+            }
+            describe(t)
         }
         val state = if (!track) PlaybackState.STATE_STOPPED else if (paused) PlaybackState.STATE_PAUSED else PlaybackState.STATE_PLAYING
         session.setPlaybackState(
@@ -99,6 +108,16 @@ class Buttons(private val service: EngineService, private val changed: () -> Uni
         if (session.isActive) changed()
     }
 
+    private fun describe(t: JSONObject) = session.setMetadata(
+        MediaMetadata.Builder()
+            .putString(MediaMetadata.METADATA_KEY_TITLE, t.getString("title"))
+            .putString(MediaMetadata.METADATA_KEY_ARTIST, t.getString("artist"))
+            .putString(MediaMetadata.METADATA_KEY_ALBUM, t.getString("album"))
+            .putLong(MediaMetadata.METADATA_KEY_DURATION, (t.getDouble("duration") * 1000).toLong())
+            .apply { cover?.let { putBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART, it) } }
+            .build(),
+    )
+
     /** Puts the buttons and the session on the notification, while something plays. */
     fun show(note: Notification.Builder) {
         if (!track) return
@@ -111,10 +130,12 @@ class Buttons(private val service: EngineService, private val changed: () -> Uni
         action(android.R.drawable.ic_media_previous, "Previous", PREVIOUS, 2)
         if (paused) action(android.R.drawable.ic_media_play, "Play", TOGGLE, 3) else action(android.R.drawable.ic_media_pause, "Pause", TOGGLE, 3)
         action(android.R.drawable.ic_media_next, "Next", NEXT, 4)
+        cover?.let { note.setLargeIcon(it) }
         note.setStyle(Notification.MediaStyle().setMediaSession(session.sessionToken).setShowActionsInCompactView(0, 1, 2))
     }
 
     fun close() {
+        closed = true
         session.isActive = false
         session.release()
         calls.shutdown()

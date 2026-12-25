@@ -25,6 +25,8 @@ pub enum Call {
     State,
     Playlists,
     Tracks(i64),
+    /// The file of a track, by its id: not told to the app, but looked into for its cover.
+    File(i64),
     Create(String),
     Rename(i64, String),
     Delete(i64),
@@ -234,6 +236,18 @@ fn serve(conn: TcpStream, tx: &Sender<Request>) {
         return;
     }
     let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    if let ("GET", Some(id)) = (method.as_str(), path.strip_prefix("/api/art/")) {
+        let art = id.parse().map_err(|_| "bad track id".to_string()).and_then(|id| ask(Call::File(id), tx));
+        return match art.map(|file| file.as_str().and_then(crate::art::of_track)) {
+            Ok(Some(data)) => {
+                let head = format!("HTTP/1.1 200 OK\r\nContent-Type: image/*\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", data.len());
+                let mut w = &conn;
+                let _ = w.write_all(head.as_bytes()).and_then(|_| w.write_all(&data));
+            }
+            Ok(None) => reply("404 Not Found", json!({ "error": "no cover" })),
+            Err(e) => reply("400 Bad Request", json!({ "error": e })),
+        };
+    }
     let (code, out) = match route(&method, &path, &body, tx) {
         Ok(v) => ("200 OK", v),
         Err(e) => ("400 Bad Request", json!({ "error": e })),
@@ -362,6 +376,11 @@ fn route(method: &str, path: &str, body: &Value, tx: &Sender<Request>) -> Reply 
         }
         _ => return Err(format!("no such call: {method} {path}")),
     };
+    ask(call, tx)
+}
+
+/// Has the player answer a call.
+fn ask(call: Call, tx: &Sender<Request>) -> Reply {
     let (reply, answer) = channel();
     tx.send(Request { call, reply }).map_err(|_| "player has gone away".to_string())?;
     answer.recv_timeout(Duration::from_secs(10)).map_err(|_| "player did not answer".to_string())?
@@ -721,6 +740,7 @@ impl Headless {
                 return Ok(lists.iter().map(|(id, name)| json!({ "id": id, "name": name })).collect());
             }
             Call::Tracks(id) => return Ok(self.db.tracks(id).map_err(e)?.iter().map(track_json).collect()),
+            Call::File(id) => return Ok(self.db.path_of(id).map_or(Value::Null, Value::from)),
             Call::Create(name) => {
                 let id = self.db.create_playlist(&name).map_err(e)?;
                 self.rev += 1;

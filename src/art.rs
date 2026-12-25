@@ -16,7 +16,6 @@ const DEFAULT_NAMES: &[&str] = &["folder", "cover", "front"];
 pub const THUMB: i32 = 500;
 
 /// The folder a track's picture is looked for in.
-#[cfg(feature = "gui")]
 pub fn folder_of(track_path: &str) -> String {
     // A Blu-ray folder's picture sits beside BDMV/, not in it.
     if crate::bluray::is_folder_disc(track_path) {
@@ -37,6 +36,27 @@ pub fn images(dir: &str) -> Vec<String> {
         .collect();
     out.sort_by_key(|n| n.to_lowercase());
     out
+}
+
+/// A track's picture as the file it is, for the app: the folder's default one, on a share too, else the one in the
+/// track's file.
+pub fn of_track(path: &str) -> Option<Vec<u8>> {
+    /// Larger ones are no covers.
+    const MOST: u64 = 24 << 20;
+    let dir = folder_of(path);
+    let names: Vec<String> = crate::vfs::list(&dir).unwrap_or_default().into_iter().filter(|(_, folder)| !folder).map(|(name, _)| name).collect();
+    if let Some(name) = default_image(&names) {
+        let file = crate::vfs::join(&dir, &name);
+        if (1..=MOST).contains(&crate::vfs::size(&file)) {
+            if let Ok(data) = crate::vfs::read(&file) {
+                return Some(data);
+            }
+        }
+    }
+    if crate::metabase::is_iso(path) || path.to_lowercase().ends_with(".cue") {
+        return None;
+    }
+    crate::tags::embedded_cover(path).ok().flatten().map(|(data, _)| data)
 }
 
 /// Is this file name one of the default pictures?
@@ -95,6 +115,40 @@ pub fn load(db: &rusqlite::Connection, dir: &str, chosen: Option<&str>) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn covers_of_tracks() {
+        let dir = std::env::temp_dir().join(format!("barfoo-covers-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (track, png) = (dir.join("a.flac"), dir.join("x.png"));
+        let track_path = track.to_string_lossy().into_owned();
+        let made = |args: &[&str], to: &std::path::Path| {
+            crate::config::tool("ffmpeg").args(["-v", "error", "-y"]).args(args).arg(to).status().is_ok_and(|s| s.success())
+        };
+        if !made(&["-f", "lavfi", "-i", "color=red:size=16x16", "-frames:v", "1"], &png) {
+            eprintln!("ffmpeg can't make a picture here: not tested");
+            return;
+        }
+        let sine = ["-f", "lavfi", "-i", "sine=duration=0.1"];
+        let mut with = sine.to_vec();
+        let png_path = png.to_string_lossy().into_owned();
+        with.extend(["-i", &png_path, "-map", "0", "-map", "1", "-c:v", "copy", "-disposition:v", "attached_pic"]);
+        assert!(made(&with, &track));
+        let picture = std::fs::read(&png).unwrap();
+        // In a FLAC, and in a file that FFmpeg reads.
+        assert_eq!(of_track(&track_path).as_deref(), Some(&picture[..]));
+        let mp3 = dir.join("b.mp3");
+        if made(&with, &mp3) {
+            assert_eq!(of_track(&mp3.to_string_lossy()).as_deref(), Some(&picture[..]));
+        }
+        // The folder's own comes first.
+        std::fs::write(dir.join("Cover.jpg"), b"not looked into").unwrap();
+        assert_eq!(of_track(&track_path).as_deref(), Some(&b"not looked into"[..]));
+        std::fs::remove_file(dir.join("Cover.jpg")).unwrap();
+        assert!(made(&sine, &track));
+        assert_eq!(of_track(&track_path), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn defaults() {

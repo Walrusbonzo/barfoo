@@ -18,17 +18,17 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Button
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -36,6 +36,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
@@ -54,6 +55,9 @@ fun SourcesScreen(close: () -> Unit) {
     var addingShare by remember { mutableStateOf(false) }
     var addingNfs by remember { mutableStateOf(false) }
     var removing by remember { mutableStateOf<String?>(null) }
+    var picking by remember { mutableStateOf(false) }
+    var problem by remember { mutableStateOf<String?>(null) }
+    val tv = LocalTv.current
     fun save(s: Sources) {
         sources = s
         Engine.saveSources(context, s)
@@ -72,11 +76,18 @@ fun SourcesScreen(close: () -> Unit) {
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { filesAccess = hasFilesAccess() }
     val askStorage = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {}
 
+    if (picking) {
+        FolderPicker { path ->
+            picking = false
+            if (path != null && path !in sources.folders) save(sources.copy(folders = sources.folders + path))
+        }
+        return
+    }
     BackHandler(onBack = close)
     Column(Modifier.fillMaxSize().padding(16.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text("Music sources", style = MaterialTheme.typography.headlineSmall, modifier = Modifier.weight(1f))
-            TextButton(onClick = close) { Text("Done") }
+            PlainButton(onClick = close) { Text("Done") }
         }
         Text(
             "Folders that Add music… can add from: on SMB or NFS shares, or on this device.",
@@ -93,7 +104,7 @@ fun SourcesScreen(close: () -> Unit) {
                         Text(f.trimEnd('/').substringAfterLast('/'), style = MaterialTheme.typography.titleMedium)
                         Text(f, style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
                     }
-                    TextButton(onClick = { removing = f }) { Text("Remove") }
+                    PlainButton(onClick = { removing = f }) { Text("Remove") }
                 }
                 HorizontalDivider()
             }
@@ -105,19 +116,26 @@ fun SourcesScreen(close: () -> Unit) {
                 style = MaterialTheme.typography.bodySmall,
             )
         }
+        problem?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Button(onClick = { addingShare = true }, modifier = Modifier.weight(1f)) { Text("Add SMB share") }
-            Button(onClick = { addingNfs = true }, modifier = Modifier.weight(1f)) { Text("Add NFS share") }
-            OutlinedButton(
+            MainButton(onClick = { addingShare = true }, modifier = Modifier.weight(1f).begin()) { Text("Add SMB share") }
+            MainButton(onClick = { addingNfs = true }, modifier = Modifier.weight(1f)) { Text("Add NFS share") }
+            LineButton(
                 onClick = {
-                    if (Build.VERSION.SDK_INT >= 30 && !Environment.isExternalStorageManager()) {
-                        context.startActivity(
+                    if (!hasFilesAccess()) {
+                        // Where the screen for this app is missing, the one for all; a television may have neither.
+                        val screens = listOf(
                             Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:${context.packageName}")),
+                            Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION),
                         )
+                        if (screens.none { runCatching { context.startActivity(it) }.isSuccess }) {
+                            problem = "This device has no screen for giving All files access. From a computer: adb shell appops set ${context.packageName} MANAGE_EXTERNAL_STORAGE allow"
+                        }
                     } else if (Build.VERSION.SDK_INT < 30) {
                         askStorage.launch(android.Manifest.permission.READ_EXTERNAL_STORAGE)
                     }
-                    pick.launch(null)
+                    // Televisions often have no picker: barfoo's own there.
+                    if (tv) picking = true else if (runCatching { pick.launch(null) }.isFailure) picking = true
                 },
                 modifier = Modifier.weight(1f),
             ) { Text("Add device folder") }
@@ -150,7 +168,7 @@ fun SourcesScreen(close: () -> Unit) {
             title = { Text("Remove this source?") },
             text = { Text("$f\n\nTracks already in playlists stay there.") },
             confirmButton = {
-                TextButton(onClick = {
+                PlainButton(onClick = {
                     removing = null
                     val folders = sources.folders - f
                     // A share's login goes once no folder on that share is left.
@@ -160,7 +178,7 @@ fun SourcesScreen(close: () -> Unit) {
                     save(Sources(folders, logins, exports))
                 }) { Text("Remove") }
             },
-            dismissButton = { TextButton(onClick = { removing = null }) { Text("Cancel") } },
+            dismissButton = { PlainButton(onClick = { removing = null }) { Text("Cancel") } },
         )
     }
 }
@@ -194,6 +212,25 @@ private fun localPath(tree: Uri): String? {
     return if (rest.isEmpty()) base else "$base/$rest"
 }
 
+/** The keyboard's button goes on to the next field. */
+private val next = KeyboardOptions(imeAction = ImeAction.Next)
+
+/** Servers that make themselves known on the network, to be chosen instead of typed. Not all do. */
+@Composable
+private fun Servers(service: String, choose: (String) -> Unit) {
+    val context = LocalContext.current
+    val found = remember { Discovery(context.applicationContext, service) }
+    DisposableEffect(Unit) {
+        found.start()
+        onDispose { found.stop() }
+    }
+    if (found.players.isEmpty()) return
+    Text("Found on the network:", style = MaterialTheme.typography.bodySmall)
+    found.players.forEach { p ->
+        PlainButton(onClick = { choose(p.host) }) { Text("${p.name} (${p.host})", maxLines = 1, overflow = TextOverflow.Ellipsis) }
+    }
+}
+
 /** Asks for a share: its server, share name, folder and login. Gives back (folder, login). */
 @Composable
 private fun ShareDialog(done: (Pair<String, Engine.Login?>?) -> Unit) {
@@ -208,27 +245,28 @@ private fun ShareDialog(done: (Pair<String, Engine.Login?>?) -> Unit) {
         onDismissRequest = { done(null) },
         title = { Text("Add an SMB share") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                OutlinedTextField(server, { server = it }, label = { Text("Server (name or address)") }, singleLine = true)
-                OutlinedTextField(share, { share = it }, label = { Text("Share") }, singleLine = true)
-                OutlinedTextField(folder, { folder = it }, label = { Text("Folder in the share (optional)") }, singleLine = true)
-                OutlinedTextField(user, { user = it }, label = { Text("User (empty: guest)") }, singleLine = true)
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Servers("_smb._tcp") { server = it }
+                OutlinedTextField(server, { server = it }, Modifier.begin().remoteField(), label = { Text("Server (name or address)") }, singleLine = true, keyboardOptions = next)
+                OutlinedTextField(share, { share = it }, Modifier.remoteField(), label = { Text("Share") }, singleLine = true, keyboardOptions = next)
+                OutlinedTextField(folder, { folder = it }, Modifier.remoteField(), label = { Text("Folder in the share (optional)") }, singleLine = true, keyboardOptions = next)
+                OutlinedTextField(user, { user = it }, Modifier.remoteField(), label = { Text("User (empty: guest)") }, singleLine = true, keyboardOptions = next)
                 OutlinedTextField(
-                    password, { password = it }, label = { Text("Password") }, singleLine = true,
+                    password, { password = it }, Modifier.remoteField(), label = { Text("Password") }, singleLine = true,
                     visualTransformation = PasswordVisualTransformation(),
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done),
                 )
             }
         },
         confirmButton = {
-            TextButton(enabled = ok, onClick = {
+            PlainButton(enabled = ok, onClick = {
                 val root = "//${bare(server)}/${bare(share)}"
                 val path = "smb:$root" + bare(folder).let { if (it.isEmpty()) "" else "/$it" }
                 val login = if (user.isBlank()) null else Engine.Login(root, user.trim(), password)
                 done(path to login)
             }) { Text("Add") }
         },
-        dismissButton = { TextButton(onClick = { done(null) }) { Text("Cancel") } },
+        dismissButton = { PlainButton(onClick = { done(null) }) { Text("Cancel") } },
     )
 }
 
@@ -248,10 +286,11 @@ private fun NfsDialog(done: (Pair<String, String>?) -> Unit) {
         onDismissRequest = { done(null) },
         title = { Text("Add an NFS share") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                OutlinedTextField(server, { server = it }, label = { Text("Server (name or address)") }, singleLine = true)
-                OutlinedTextField(export, { export = it }, label = { Text("Export (e.g. /srv/music)") }, singleLine = true)
-                OutlinedTextField(folder, { folder = it }, label = { Text("Folder in the export (optional)") }, singleLine = true)
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Servers("_nfs._tcp") { server = it }
+                OutlinedTextField(server, { server = it }, Modifier.begin().remoteField(), label = { Text("Server (name or address)") }, singleLine = true, keyboardOptions = next)
+                OutlinedTextField(export, { export = it }, Modifier.remoteField(), label = { Text("Export (e.g. /srv/music)") }, singleLine = true, keyboardOptions = next)
+                OutlinedTextField(folder, { folder = it }, Modifier.remoteField(), label = { Text("Folder in the export (optional)") }, singleLine = true)
                 Text(
                     "The server must let apps connect: on Linux, the export needs the insecure option.",
                     style = MaterialTheme.typography.bodySmall,
@@ -259,11 +298,11 @@ private fun NfsDialog(done: (Pair<String, String>?) -> Unit) {
             }
         },
         confirmButton = {
-            TextButton(enabled = ok, onClick = {
+            PlainButton(enabled = ok, onClick = {
                 val root = "//${bare(server)}/${bare(export)}"
                 done("nfs:$root" + bare(folder).let { if (it.isEmpty()) "" else "/$it" } to root)
             }) { Text("Add") }
         },
-        dismissButton = { TextButton(onClick = { done(null) }) { Text("Cancel") } },
+        dismissButton = { PlainButton(onClick = { done(null) }) { Text("Cancel") } },
     )
 }

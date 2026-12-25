@@ -575,56 +575,48 @@ pub fn clear_pictures(path: &str) -> Result<()> {
 /// (named for what the picture is), unless the folder already has a picture of its own
 /// (folder, cover or front, in any of those formats). Returns the file written, if any.
 pub fn extract_cover(path: &str) -> Result<Option<std::path::PathBuf>> {
-    use ffmpeg_next::codec::Id;
     let Some(dir) = Path::new(path).parent() else { return Ok(None) };
     if crate::art::default_image(&crate::art::images(&dir.to_string_lossy())).is_some() {
         return Ok(None);
     }
-    if let Some(i) = flac_info(path)? {
-        let front = i.pictures.iter().find(|p| p.picture_type == 3);
-        let Some(pic) = front.or(i.pictures.first()) else { return Ok(None) };
-        // Named for what it is, which isn't always what the file calls it.
-        let ext = match pic.data.as_slice() {
-            [0xff, 0xd8, 0xff, ..] => "jpg",
-            [0x89, b'P', b'N', b'G', ..] => "png",
-            [b'B', b'M', ..] => "bmp",
-            _ => bail!("the embedded picture is {}, which barfoo doesn't use as album art", if pic.mime_type.is_empty() { "of an unknown kind" } else { &pic.mime_type }),
-        };
-        let dest = dir.join(format!("folder.{ext}"));
-        use std::io::Write;
-        let mut out = std::fs::File::create_new(&dest).with_context(|| format!("create {}", dest.display()))?;
-        if let Err(e) = out.write_all(&pic.data) {
-            let _ = std::fs::remove_file(&dest);
-            return Err(e).with_context(|| format!("write {}", dest.display()));
-        }
-        return Ok(Some(dest));
-    }
-    let Some(ictx) = ff_input(path) else { return Ok(None) };
-    let pictures: Vec<_> = ictx.streams().filter(|s| s.disposition().contains(ffmpeg_next::format::stream::Disposition::ATTACHED_PIC)).collect();
-    // FFmpeg gives the picture's type as the stream's comment.
-    let front = pictures.iter().find(|s| s.metadata().get("comment") == Some("Cover (front)"));
-    let Some(pic) = front.or(pictures.first()) else { return Ok(None) };
-    let ext = match pic.parameters().id() {
-        Id::MJPEG => "jpg",
-        Id::PNG => "png",
-        Id::BMP => "bmp",
-        other => bail!("the embedded picture is {other:?}, which barfoo doesn't use as album art"),
-    };
-    let index = pic.index().to_string();
-    drop(pictures);
-    drop(ictx);
+    let Some((data, ext)) = embedded_cover(path)? else { return Ok(None) };
     let dest = dir.join(format!("folder.{ext}"));
-    let out = crate::config::tool("ffmpeg")
-        .args(["-nostdin", "-v", "error", "-n", "-i"])
-        .arg(path)
-        .args(["-map", &format!("0:{index}"), "-c", "copy", "-frames:v", "1", "-f", "image2"])
-        .arg(&dest)
-        .output()
-        .context("run ffmpeg")?;
-    if !out.status.success() {
-        bail!("ffmpeg: {}", String::from_utf8_lossy(&out.stderr).trim());
+    use std::io::Write;
+    let mut out = std::fs::File::create_new(&dest).with_context(|| format!("create {}", dest.display()))?;
+    if let Err(e) = out.write_all(&data) {
+        let _ = std::fs::remove_file(&dest);
+        return Err(e).with_context(|| format!("write {}", dest.display()));
     }
     Ok(Some(dest))
+}
+
+/// The front cover in the file (or, without one, its first picture), and the ending that a file of it would have.
+pub fn embedded_cover(path: &str) -> Result<Option<(Vec<u8>, &'static str)>> {
+    let (data, called) = if let Some(i) = flac_info(path)? {
+        let front = i.pictures.iter().position(|p| p.picture_type == 3).unwrap_or(0);
+        let Some(pic) = i.pictures.into_iter().nth(front) else { return Ok(None) };
+        (pic.data, pic.mime_type)
+    } else {
+        let Some(ictx) = ff_input(path) else { return Ok(None) };
+        let pictures: Vec<_> = ictx.streams().filter(|s| s.disposition().contains(ffmpeg_next::format::stream::Disposition::ATTACHED_PIC)).collect();
+        // FFmpeg gives the picture's type as the stream's comment.
+        let front = pictures.iter().find(|s| s.metadata().get("comment") == Some("Cover (front)"));
+        let Some(pic) = front.or(pictures.first()) else { return Ok(None) };
+        // SAFETY: the packet belongs to the stream, which is there as long as `ictx`.
+        let data = unsafe {
+            let packet = &(*pic.as_ptr()).attached_pic;
+            if packet.data.is_null() { Vec::new() } else { std::slice::from_raw_parts(packet.data, packet.size.max(0) as usize).to_vec() }
+        };
+        (data, format!("{:?}", pic.parameters().id()))
+    };
+    // Named for what it is, which isn't always what the file calls it.
+    let ext = match data.as_slice() {
+        [0xff, 0xd8, 0xff, ..] => "jpg",
+        [0x89, b'P', b'N', b'G', ..] => "png",
+        [b'B', b'M', ..] => "bmp",
+        _ => bail!("the embedded picture is {}, which barfoo doesn't use as album art", if called.is_empty() { "of an unknown kind" } else { &called }),
+    };
+    Ok(Some((data, ext)))
 }
 
 /// Utilities > Sanitize tags.
