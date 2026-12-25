@@ -46,6 +46,7 @@ Write what is the case, without dates or history. Figures are for one thread, in
   - `madd`, shifts by a register and stores of pairs can't start together, nor can two whole-vector instructions, `ld1` or vector stores.
   - Tables and models foretell a loop's time only roughly. The orders in the `small.rs` files, `rice64.rs` and WavPack's `word!` are the best
     of thousands that ran on one: changing a line by hand easily costs 10%.
+    [tools/order](tools/order/README.md) finds them: change what a loop does there.
 - Asking `in_order` takes a microsecond: once a frame or batch (`in_order_lately` where that is too often), never for each partition.
 - Not run on a Zen 2. The assembly hasn't been built or run on Windows.
 
