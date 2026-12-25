@@ -20,7 +20,11 @@ pub(crate) mod neon;
 // Decoder side.
 mod bitreader;
 #[cfg(target_arch = "arm")]
-pub(crate) mod rice32;
+#[path = "rice32.rs"]
+pub(crate) mod rice;
+#[cfg(target_arch = "aarch64")]
+#[path = "rice64.rs"]
+pub(crate) mod rice;
 pub mod decoder;
 mod metadata_read;
 
@@ -42,7 +46,7 @@ pub use md5::{update_all, Md5, ABREAST};
 #[cfg(target_arch = "x86_64")]
 pub(crate) use md5::groups as md5_groups;
 #[cfg(target_arch = "aarch64")]
-pub(crate) use cores::in_order;
+pub(crate) use cores::{in_order, in_order_lately};
 #[cfg(target_arch = "aarch64")]
 pub(crate) use cores::{straight, woven, woven_two};
 pub(crate) use md5::Deferred;

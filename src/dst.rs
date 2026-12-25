@@ -339,7 +339,11 @@ impl DstDecoder {
 
     /// Decode one DST frame into `out` (`frame_bytes()` long).
     pub fn decode(&mut self, data: &[u8], out: &mut [u8]) -> Result<()> {
-        self.decode_with(data, out, Tier::best())
+        let tier = Tier::best();
+        // Asked for every frame, as threads move between cores.
+        #[cfg(target_arch = "aarch64")]
+        let tier = if tier == Tier::Neon && crate::flac::in_order() { Tier::NeonSmall } else { tier };
+        self.decode_with(data, out, tier)
     }
 
     /// `tier`: which copy of the bit loop to use. The CPU must be able to run it.
@@ -553,6 +557,10 @@ impl DstDecoder {
         // newest bit.
         let work = &mut *self.work;
         work.at = 0;
+        #[cfg(target_arch = "aarch64")]
+        {
+            work.small = tier == Tier::NeonSmall;
+        }
         work.near = [0xaaaa; MAX_CHANNELS];
         for samples in &mut work.samples[..ch_count] {
             for (m, v) in samples[..LAGS].iter_mut().enumerate() {
@@ -792,6 +800,9 @@ struct Work {
     /// `samples[at + LAGS]`. After `WINDOW` steps the last `LAGS` are moved to the start.
     samples: [[i16; LAGS + WINDOW]; MAX_CHANNELS],
     ch: [ChanWork; MAX_CHANNELS],
+    /// Whether to run the assembly for small cores.
+    #[cfg(target_arch = "aarch64")]
+    small: bool,
 }
 
 impl Work {
@@ -821,6 +832,8 @@ impl Work {
             sums: [[0; WINDOW + SPILL]; MAX_CHANNELS],
             samples: [[0; LAGS + WINDOW]; MAX_CHANNELS],
             ch: [chan; MAX_CHANNELS],
+            #[cfg(target_arch = "aarch64")]
+            small: false,
         }
     }
 }
@@ -946,6 +959,9 @@ enum Tier {
     /// Assembly for whole groups, with NEON, which every 64-bit ARM CPU has, and those that 32-bit builds are for.
     #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
     Neon,
+    /// The same in another order, for the small cores that run instructions in the order given.
+    #[cfg(target_arch = "aarch64")]
+    NeonSmall,
 }
 
 impl Tier {
@@ -958,6 +974,8 @@ impl Tier {
         }
         #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
         tiers.push(Tier::Neon);
+        #[cfg(target_arch = "aarch64")]
+        tiers.push(Tier::NeonSmall);
         tiers.push(Tier::Plain);
         tiers
     }

@@ -204,10 +204,10 @@ impl<'a> Bits<'a> {
     pub fn rice(&mut self, k: u32, to: &mut [i32]) {
         // FLAC's codes are the same.
         #[cfg(target_arch = "arm")]
-        if k <= crate::flac::rice32::MOST_K && super::fast::neon() {
+        if k <= crate::flac::rice::MOST_K && super::fast::neon() {
             let mut to = to;
             while !to.is_empty() {
-                let (done, at) = crate::flac::rice32::read(self.data, self.at, to, k);
+                let (done, at) = crate::flac::rice::read(self.data, self.at, to, k);
                 self.at = at;
                 // What stopped it: a long code, or the end.
                 let few = (to.len() - done).min(4);

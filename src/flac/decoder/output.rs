@@ -231,6 +231,15 @@ pub(super) fn interleave(out: &mut Vec<i32>, planes: &[&[i32]], shift: u32) {
             let channels = planes.len();
             let count = planes.iter().map(|p| p.len()).min().unwrap_or(0);
             out.resize(start + channels * count, 0);
+            #[cfg(target_arch = "x86_64")]
+            let whole = if channels <= 8 && std::is_x86_feature_detected!("avx2") {
+                // SAFETY: the processor has AVX2.
+                unsafe { by_eights(&mut out[start..], planes, count, shift) }
+            } else {
+                0
+            };
+            #[cfg(target_arch = "x86_64")]
+            let (planes, start) = (&planes.iter().map(|p| &p[whole..count]).collect::<Vec<_>>()[..], start + channels * whole);
             #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
             let (planes, start) = (&by_pairs(&mut out[start..], planes, count, shift)[..], start + channels * (count / 4 * 4));
             for (channel, plane) in planes.iter().enumerate() {
@@ -241,6 +250,48 @@ pub(super) fn interleave(out: &mut Vec<i32>, planes: &[&[i32]], shift: u32) {
             }
         }
     }
+}
+
+/// `interleave` for eight rows at a time and up to eight channels. Gives how many rows are done: not the last few, as
+/// all of a row's eight places are written, the next row then going over those that are no channel's.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn by_eights(out: &mut [i32], planes: &[&[i32]], count: usize, shift: u32) -> usize {
+    use std::arch::x86_64::*;
+    let n = planes.len();
+    assert!((1..=8).contains(&n) && out.len() >= n * count && planes.iter().all(|p| p.len() >= count));
+    let silence = [0i32; 8];
+    let by = _mm_cvtsi32_si128(shift as i32);
+    let mut at = 0;
+    while at + 8 <= count && (at + 7) * n + 8 <= out.len() {
+        // SAFETY: rows `at` to `at + 7` are within the planes, and the last one's eight places within `out`.
+        unsafe {
+            // Channel `$c`'s first four samples and channel `$c + 4`'s, or from `$from` on.
+            macro_rules! load {
+                ($c:literal, $from:literal) => {{
+                    let of = |c: usize| if c < n { planes.get_unchecked(c).as_ptr().add(at + $from) } else { silence.as_ptr() };
+                    let low = _mm256_castsi128_si256(_mm_loadu_si128(of($c).cast()));
+                    _mm256_sll_epi32(_mm256_inserti128_si256::<1>(low, _mm_loadu_si128(of($c + 4).cast())), by)
+                }};
+            }
+            macro_rules! rows {
+                ($from:literal) => {{
+                    let (a, b, c, d) = (load!(0, $from), load!(1, $from), load!(2, $from), load!(3, $from));
+                    let (e, f) = (_mm256_unpacklo_epi32(a, b), _mm256_unpackhi_epi32(a, b));
+                    let (g, h) = (_mm256_unpacklo_epi32(c, d), _mm256_unpackhi_epi32(c, d));
+                    let to = out.as_mut_ptr().add((at + $from) * n);
+                    _mm256_storeu_si256(to.cast(), _mm256_unpacklo_epi64(e, g));
+                    _mm256_storeu_si256(to.add(n).cast(), _mm256_unpackhi_epi64(e, g));
+                    _mm256_storeu_si256(to.add(2 * n).cast(), _mm256_unpacklo_epi64(f, h));
+                    _mm256_storeu_si256(to.add(3 * n).cast(), _mm256_unpackhi_epi64(f, h));
+                }};
+            }
+            rows!(0);
+            rows!(4);
+        }
+        at += 8;
+    }
+    at
 }
 
 /// `interleave` for four rows at a time and two channels together, or one that is left over. Gives what is

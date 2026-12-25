@@ -128,6 +128,13 @@ impl Pass {
             unsafe { super::arm::passes::<ENCODE>(passes, frames, n) };
             return;
         }
+        #[cfg(target_arch = "aarch64")]
+        if !ENCODE {
+            for p in passes {
+                super::arm::undo(p, frames, n);
+            }
+            return;
+        }
         #[cfg(target_arch = "arm")]
         if !ENCODE && super::arm32::passes(passes, frames, n) {
             return;

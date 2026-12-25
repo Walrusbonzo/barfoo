@@ -32,6 +32,25 @@ pub(crate) fn in_order() -> bool {
     false
 }
 
+/// `in_order` for what is done very often: it is only asked now and then.
+#[cfg(target_arch = "aarch64")]
+#[inline]
+pub(crate) fn in_order_lately() -> bool {
+    use std::cell::Cell;
+    thread_local! {
+        /// How many times the answer still counts, and the answer.
+        static LAST: Cell<(u32, bool)> = const { Cell::new((0, false)) };
+    }
+    LAST.with(|last| {
+        let (left, small) = match last.get() {
+            (0, _) => (256, in_order()),
+            known => known,
+        };
+        last.set((left - 1, small));
+        small
+    })
+}
+
 /// The lines of a list of instructions.
 macro_rules! straight {
     ([$($line:literal)*]) => { concat!($($line, "\n"),*) };

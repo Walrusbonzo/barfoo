@@ -17,6 +17,10 @@ pub(crate) fn read(data: &[u8], at: usize, out: &mut [i32], k: u32) -> (usize, u
 /// How many bits are sure to be there wherever a word is loaded.
 const WHOLE: u32 = 25;
 pub(crate) const MOST_K: u32 = WHOLE - 3;
+/// Whether to read with this.
+pub(crate) fn wanted() -> bool {
+    true
+}
 /// More bytes than four codes take and are read from.
 const GROUP: usize = 4 * WHOLE as usize / 8 + 8;
 

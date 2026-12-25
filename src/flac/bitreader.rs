@@ -30,6 +30,9 @@ pub struct BitReader<'a> {
     window: u64,
     /// Number of bits of `window` that have been loaded and counted. At most 63.
     avail: u32,
+    /// Whether to read Rice codes in assembly: asked once a frame.
+    #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
+    assembly: bool,
 }
 
 /// Why a block of Rice codes could not be read.
@@ -45,7 +48,14 @@ impl<'a> BitReader<'a> {
     /// A reader positioned at the first bit of `data`.
     #[inline]
     pub fn new(data: &'a [u8]) -> BitReader<'a> {
-        BitReader { data, pos: 0, window: 0, avail: 0 }
+        BitReader {
+            data,
+            pos: 0,
+            window: 0,
+            avail: 0,
+            #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
+            assembly: super::rice::wanted(),
+        }
     }
 
     /// Number of bits consumed so far (counting any made-up bits past the end).
@@ -208,11 +218,11 @@ impl<'a> BitReader<'a> {
     #[inline(always)]
     pub fn read_rice_block(&mut self, out: &mut [i32], k: u32) -> Result<(), RiceError> {
         debug_assert!(k <= 30);
-        #[cfg(target_arch = "arm")]
-        if k <= super::rice32::MOST_K {
+        #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
+        if k <= super::rice::MOST_K && self.assembly {
             let mut out = out;
             loop {
-                let (done, at) = super::rice32::read(self.data, self.bit_position(), out, k);
+                let (done, at) = super::rice::read(self.data, self.bit_position(), out, k);
                 (self.pos, self.window, self.avail) = (at / 8, 0, 0);
                 self.read_bits(at as u32 % 8);
                 // What stopped it: a long code, or the end.
@@ -530,6 +540,15 @@ mod tests {
 
     #[test]
     fn rice_blocks_match_a_bitwise_writer() {
+        #[cfg(target_arch = "aarch64")]
+        for small in [true, false] {
+            super::super::rice::ALWAYS.set(small);
+            rice_blocks();
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        rice_blocks();
+    }
+    fn rice_blocks() {
         let mut rng = Lcg(7);
         for k in 0..=30u32 {
             for spread in [1u32, 3, 6, 12] {

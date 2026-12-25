@@ -39,6 +39,14 @@ Write what is the case, without dates or history. Figures are for one thread, in
 - No closures with vector instructions in a hot loop unless timed: whether they are inlined changes with unrelated code.
 - On ARM ask `in_order` ([src/flac/cores.rs](src/flac/cores.rs)) which kind of core the thread is on, now and then. What suits one
   kind slows the other. Phones change their clock: compare cycles there, not times.
+- What a Cortex-A55 does, measured, for assembly there:
+  - Loads of 16 bytes and of register pairs hold up what comes next. Use 8-byte loads, `ld1` for a vector's upper half, and single loads.
+  - A store across a multiple of 16 bytes costs 2.5 cycles instead of 1.
+  - A loaded value takes 3 cycles to arithmetic, 2 to an address. Shifts by a constant take 2, by a register 1.
+  - `madd`, shifts by a register and stores of pairs can't start together, nor can two whole-vector instructions, `ld1` or vector stores.
+  - Tables and models foretell a loop's time only roughly. The orders in the `small.rs` files, `rice64.rs` and WavPack's `word!` are the best
+    of thousands that ran on one: changing a line by hand easily costs 10%.
+- Asking `in_order` takes a microsecond: once a frame or batch (`in_order_lately` where that is too often), never for each partition.
 - Not run on a Zen 2. The assembly hasn't been built or run on Windows.
 
 ## Who decodes what
@@ -161,6 +169,12 @@ Official `wavpack` with its assembly, Zen 4, 16-bit: encode 664 / 553 / 437 / 33
 |---|---|---|---|---|---|---|
 | 5.9 → 21 | 1.9 → 3.7 | 2.4 → 4.0 | 4.5 → 9.3 | 2.9 → 5.3 | 4.5 / 2.8 → 6.2 / 4.8 | 0.6 → 1.4 |
 
+**Small 64-bit cores** (A55 at 1.11 GHz, whole decoding on one thread, made-up music at 192 kHz; one order for all cores → their own)
+
+| FLAC stereo / 5.1 | WavPack very high, stereo / 5.1 | WavPack hybrid 5.1 | DST 5.1 (DSD64, to PCM) |
+|---|---|---|---|
+| 71 / 21 → 84 / 25 | 11.6 / 3.4 → 15.4 / 4.4 | 4.6 → 5.0 | 0.88 → 1.14 |
+
 **DSD to PCM, playing on four threads** (A55 at 1.11 GHz, whole decoding)
 
 | | DSD64 5.1, DST | DSD256 5.1, DSF | DSD256, WavPack high | DSD512, DSF | DSD512, WavPack fast | DSD512, WavPack high |
@@ -192,7 +206,8 @@ Official `wavpack` with its assembly, Zen 4, 16-bit: encode 664 / 553 / 437 / 33
 | Residuals and partition sums | Input's range checked in one pass | AVX2, sums made with 16-bit residuals; AVX-512 VNNI for 24-bit | NEON |
 | Fixed predictors' estimate | | AVX2, AVX-512 | NEON |
 | Rice writer | Appends in groups | Assembly, two or four symbols at a time | Assembly, the next group prepared meanwhile |
-| Rice reader | One bounds test a group | Compiled for AVX2, BMI and MOVBE | Portable |
+| Rice reader | One bounds test a group | Compiled for AVX2, BMI and MOVBE | Assembly on small cores ([rice64.rs](src/flac/rice64.rs)), portable on large |
+| Channels side by side | Plain loops | AVX2, eight rows at once with 3 to 8 channels | NEON, two channels |
 | Undoing predictions | Plain loops | AVX2, two or four channels at once; AVX-512 for high orders in 24-bit | NEON, two channels |
 | CRC-16 | Tables | Carry-less multiplication | PMULL |
 
@@ -202,13 +217,13 @@ Official `wavpack` with its assembly, Zen 4, 16-bit: encode 664 / 553 / 437 / 33
 - `barfoo verify <files>` checks FLAC and WavPack against their MD5s.
 - Time the encoder with `Encoder::new_seekable`: `Encoder::new` makes no MD5.
 - No gain, don't add: AVX-512 MD5 for one stream, hand-written assembly for the LPC restore loop, VNNI for 16-bit residuals, loading
-  a group ahead in ARM's Rice reader, MD5 woven into ARM's four-channel autocorrelation.
+  a group ahead in ARM's Rice reader in Rust, MD5 woven into ARM's four-channel autocorrelation.
 
 ## WavPack ([src/wavpack](src/wavpack/mod.rs))
 
 | Part | Rust, all processors | x86-64 | ARM |
 |---|---|---|---|
-| Predictors | All in one loop, each a frame behind the one before ([wave.rs](src/wavpack/wave.rs)) | Assembly main loop, AVX2 | NEON with `rdm`, on large cores |
+| Predictors | All in one loop, each a frame behind the one before ([wave.rs](src/wavpack/wave.rs)) | Assembly main loop, AVX2 | NEON with `rdm`, on large cores; assembly on small ones, one predictor after the other ([small.rs](src/wavpack/arm/small.rs)) |
 | Entropy reader | Table of codes | Assembly | Assembly |
 | Entropy writer, stereo | Table of codes | Assembly, AVX2 and AVX-512 | Assembly |
 | MD5 | FLAC's | Woven into the encoder's prediction loop | FLAC's assembly |
@@ -253,7 +268,7 @@ Official `wavpack` with its assembly, Zen 4, 16-bit: encode 664 / 553 / 437 / 33
 
 | Part | Rust, all processors | x86-64 | ARM |
 |---|---|---|---|
-| Bit loop | Newest 16 bits from tables, the rest summed ahead from `Rows` | Assembly, AVX2: far predictions multiplied out while the arithmetic decoder waits | Assembly, 32-bit multiplications |
+| Bit loop | Newest 16 bits from tables, the rest summed ahead from `Rows` | Assembly, AVX2: far predictions multiplied out while the arithmetic decoder waits | Assembly, 32-bit multiplications; an order of its own for small cores from 3 channels on ([small.rs](src/dst/arm/small.rs)) |
 | Several frames | One by one | Eight at once, a lane each, AVX2 or AVX-512 ([many.rs](src/dst/many.rs)) | One by one |
 
 - Ported from libdstdec. `DstFrames` is what playback, the converter and the DSF stream use.
@@ -324,7 +339,7 @@ Official `wavpack` with its assembly, Zen 4, 16-bit: encode 664 / 553 / 437 / 33
 - Predictors in vectors only look for clipping, and make a block again where there was some.
 - Vectors must not be made in closures or `array::from_fn`: AVX2 was less than half as fast with them. Rice codes neither:
   a closure isn't compiled for BMI2.
-- No gain, don't add: the synthesis' history in 32 bits; on ARM two segments' Rice codes by turns (assembly, three ways), a Rice loop for
+- No gain, don't add: the synthesis' history in 32 bits; on 64-bit ARM FLAC's assembly for Rice codes; on ARM two segments' Rice codes by turns (assembly, three ways), a Rice loop for
   each parameter, `f64` for the synthesis. The window's loop there already keeps the multiplier busy.
 - Not tried on a real disc or the phone.
 

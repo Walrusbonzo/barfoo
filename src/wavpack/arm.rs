@@ -4,6 +4,9 @@
 //!
 //! It holds for predictions of up to 26 bits and weights of up to 15. An instruction whose result
 //! doesn't fit sets the processor's saturation flag; then the work is done again by the loops.
+mod small;
+pub(super) use small::undo;
+
 use super::{
     predict::Pass,
     words::{Entropy, Medians, Put, Words, MOST, MOVES},
@@ -323,41 +326,56 @@ struct WordChannel {
 /// One sample of channel `$c`, its medians in `$m` and its first class's width in `$first`.
 /// Leaves by `$out` with nothing of it used.
 ///
-/// A sample can't start before the last one's length is known, so what counts is how long that
-/// takes: from the bits to the class (w10), its shape (x16) and the shifts of the bits (x12). The
-/// medians and what is worked out from them have until the channel's next sample.
+/// What it does, one after the other:
+///   - refill: x12 the bits, w13 how many count, x14 the next byte;
+///   - the unary code, unless the last sample said this one has none (w15 is 0, else -1). Not here if it is long, or
+///     if both first medians are near the bottom: then zeros may come as runs;
+///   - the class, its shape and lowest value;
+///   - the value: some bits, and one more when that isn't enough; then the sign;
+///   - the medians are moved, and the classes worked out for the next time.
+///
+/// A sample can't start before the last one's length is known, so what counts is how long that takes. The medians and
+/// what is worked out from them have until the channel's next sample. The order of the instructions is the best of
+/// thousands that a program had run on a Cortex-A55. The large cores don't mind it.
 macro_rules! word {
     ($c:literal, $m:literal, $first:literal, $out:literal) => {
         concat!(
-            // Refill: x12 the bits, w13 how many count, x14 the next byte.
-            "ldr x8, [x14]\n eor w9, w13, #63\n lsl x8, x8, x13\n add x14, x14, x9, lsr #3\n orr x12, x12, x8\n orr w13, w13, #56\n",
-            // Unary code, unless the last sample said this one has none (w15 is 0, else -1). Not
-            // here if it is long, or if both first medians are near the bottom: then zeros may
-            // come as runs.
-            "mvn x8, x12\n add w7, w20, w21\n rbit x8, x8\n clz x8, x8\n and w8, w8, w15\n",
-            "cmp w7, #2\n ccmp w8, #15, #2, ne\n b.hi ", $out, "f\n",
-            "sub w9, w8, w15\n lsr w10, w8, #1\n lsr x12, x12, x9\n add w10, w10, w11\n sub w13, w13, w9\n",
-            "and w11, w8, #1\n mvn w15, w15\n sub w15, w15, w11\n",
-            // The class's shape and lowest value.
-            "ldp x16, x17, [x0, #{chan} + ", $c, "*{size}]\n ldr x9, [x0, #{chan} + ", $c, "*{size} + 16]\n",
-            "cmp w10, #1\n csel x16, x17, x16, hs\n csel x16, x9, x16, hi\n",
-            "cmp w10, #3\n csel w8, w10, w4, lo\n add x9, x0, #{chan} + ", $c, "*{size} + {low}\n sub w10, w10, w8\n",
-            "add x7, x0, x8, lsl #5\n ldr w9, [x9, x8, lsl #2]\n ldr w17, [x0, #{chan} + ", $c, "*{size} + {width} + 8]\n",
-            "ldp q2, q3, [x7]\n madd w10, w10, w17, w9\n",
-            // The value: n - 1 bits (w8), and one more when that isn't enough (w9 not negative).
-            "lsl x8, x23, x16\n lsr x9, x16, #32\n bic w8, w12, w8\n add v2.4s, v2.4s, ", $m, ".4s\n lsr x12, x12, x16\n",
-            "sub w13, w13, w16\n adds w9, w9, w8\n and w7, w12, #1\n ushl v2.4s, v2.4s, v27.4s\n add w7, w7, w8\n lsr x17, x12, #1\n",
-            "add w7, w7, w9\n csel x12, x17, x12, pl\n csel w7, w7, w8, pl\n cinc w9, w22, pl\n",
-            // Move the medians, and work out the classes for the next time.
-            "mla ", $m, ".4s, v2.4s, v3.4s\n",
-            // The sign.
-            "sbfx w8, w12, #0, #1\n sub w13, w13, w9\n add w10, w10, w7\n lsr x12, x12, #1\n eor w10, w10, w8\n str w10, [x1, #4*", $c, "]\n",
-            "ushr v2.4s, ", $m, ".4s, #4\n add v3.4s, v2.4s, v28.4s\n orr v5.16b, v2.16b, v28.16b\n",
-            "ext v4.16b, v31.16b, v3.16b, #12\n clz v5.4s, v5.4s\n fmov ", $first, ", s3\n",
-            "ext v6.16b, v31.16b, v4.16b, #12\n sub v5.4s, v30.4s, v5.4s\n ext v7.16b, v31.16b, v4.16b, #8\n",
-            "add v4.4s, v4.4s, v6.4s\n ushl v6.4s, v29.4s, v5.4s\n add v4.4s, v4.4s, v7.4s\n sub v6.4s, v3.4s, v6.4s\n",
-            "stp q4, q3, [x0, #{chan} + ", $c, "*{size} + {low}]\n",
-            "zip1 v7.4s, v5.4s, v6.4s\n zip2 v5.4s, v5.4s, v6.4s\n stp q7, q5, [x0, #{chan} + ", $c, "*{size}]\n",
+            "ldr x6, [x14]\n add w7, w20, w21\n cmp w7, #2\n eor w8, w13, #63\n",
+            "ldr x9, [x0, #{chan} + ", $c, "*{size} + 16]\n",
+            "ldr x17, [x0, #{chan} + ", $c, "*{size}]\n",
+            "lsl x10, x6, x13\n orr w13, w13, #56\n orr x12, x12, x10\n",
+            "ldr x6, [x0, #{chan} + ", $c, "*{size} + 8]\n",
+            "mvn x16, x12\n rbit x7, x16\n add x14, x14, x8, lsr #3\n clz x10, x7\n and w8, w10, w15\n",
+            "ccmp w8, #15, #2, ne\n",
+            "b.hi ", $out, "f\n",
+            "sub w10, w8, w15\n lsr w16, w8, #1\n lsr x12, x12, x10\n add w7, w16, w11\n and w11, w8, #1\n",
+            "cmp w7, #1\n csel x16, x6, x17, hs\n csel x8, x9, x16, hi\n cmp w7, #3\n",
+            "add x6, x0, #{chan} + ", $c, "*{size} + {low}\n",
+            "csel w17, w7, w4, lo\n sub w16, w7, w17\n ldr w9, [x6, x17, lsl #2]\n add x7, x0, x17, lsl #5\n",
+            "mvn w15, w15\n ldr q2, [x7]\n sub w13, w13, w10\n ldr q3, [x7, #16]\n sub w15, w15, w11\n",
+            "add v4.4s, v2.4s, ", $m, ".4s\n",
+            "lsl x6, x23, x8\n lsr x17, x8, #32\n bic w10, w12, w6\n lsr x12, x12, x8\n adds w7, w17, w10\n",
+            "ushl v5.4s, v4.4s, v27.4s\n",
+            "ldr w6, [x0, #{chan} + ", $c, "*{size} + {width} + 8]\n",
+            "sub w13, w13, w8\n",
+            "mla ", $m, ".4s, v5.4s, v3.4s\n",
+            "lsr x17, x12, #1\n madd w8, w16, w6, w9\n and w16, w12, #1\n cinc w9, w22, pl\n add w6, w16, w10\n",
+            "add w16, w6, w7\n csel x12, x17, x12, pl\n",
+            "ushr v6.4s, ", $m, ".4s, #4\n",
+            "csel w6, w16, w10, pl\n add w17, w8, w6\n sbfx w7, w12, #0, #1\n add v16.4s, v6.4s, v28.4s\n",
+            "eor w10, w17, w7\n orr v7.16b, v6.16b, v28.16b\n clz v17.4s, v7.4s\n",
+            "str w10, [x1, #4*", $c, "]\n",
+            "ext v18.16b, v31.16b, v16.16b, #12\n sub w13, w13, w9\n sub v19.4s, v30.4s, v17.4s\n",
+            "ext v22.16b, v31.16b, v18.16b, #8\n ext v20.16b, v31.16b, v18.16b, #12\n",
+            "ushl v21.4s, v29.4s, v19.4s\n lsr x12, x12, #1\n sub v23.4s, v16.4s, v21.4s\n",
+            "add v24.4s, v18.4s, v20.4s\n",
+            "str q16, [x0, #{chan} + ", $c, "*{size} + {width}]\n",
+            "zip2 v25.4s, v19.4s, v23.4s\n zip1 v26.4s, v19.4s, v23.4s\n",
+            "str q26, [x0, #{chan} + ", $c, "*{size}]\n",
+            "add v2.4s, v24.4s, v22.4s\n",
+            "fmov ", $first, ", s16\n",
+            "str q25, [x0, #{chan} + ", $c, "*{size} + 16]\n",
+            "str q2, [x0, #{chan} + ", $c, "*{size} + {low}]\n",
         )
     };
 }
@@ -420,6 +438,8 @@ fn words<const N: usize>(w: &mut Words, frames: &mut [[i32; 2]]) -> (usize, usiz
                     inout("x9") &medians => _, inout("x10") &shifts => _, out("x7") _, out("x16") _, out("x17") _,
                     inout("w20") first[0] => _, inout("w21") first[1] => _, in("w22") 1, in("x23") u64::MAX,
                     out("v0") _, out("v1") _, out("v2") _, out("v3") _, out("v4") _, out("v5") _, out("v6") _, out("v7") _,
+                    out("x6") _, out("v16") _, out("v17") _, out("v18") _, out("v19") _,
+                    out("v20") _, out("v21") _, out("v22") _, out("v23") _, out("v24") _, out("v25") _, out("v26") _,
                     out("v27") _, out("v28") _, out("v29") _, out("v30") _, out("v31") _,
                     options(nostack),
                 )

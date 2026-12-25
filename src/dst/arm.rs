@@ -75,6 +75,8 @@ macro_rules! finished {
     ($c:tt) => { newest!($c) };
 }
 
+mod small;
+
 /// Channel `$c`'s sums at x8, and the row to add at x7: that of its last group, `$k` bits back.
 macro_rules! row {
     ($c:tt, $k:tt) => {
@@ -353,6 +355,10 @@ pub(super) unsafe fn decode_groups<const N: usize>(work: &mut Work) {
     unsafe {
         match N {
             2 => groups_2(work),
+            3 if work.small => small::groups_3(work),
+            4 if work.small => small::groups_4(work),
+            5 if work.small => small::groups_5(work),
+            6 if work.small => small::groups_6(work),
             3 => groups_3(work),
             4 => groups_4(work),
             5 => groups_5(work),
