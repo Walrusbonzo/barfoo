@@ -403,6 +403,13 @@ Official `wavpack` with its assembly, Zen 4, 16-bit: encode 664 / 553 / 437 / 33
   through `remote::Wake`. Settings are changed in its file, then `POST /api/reload`.
 - The app uses its own colours (Ui.kt): white text on the primary blue at 4.5:1 or better.
 - The app has no screens for converting or tagging.
+- **TV interface** ([Tv.kt](android/app/src/main/java/org/barfoo/remote/Tv.kt)): the main screen for a remote, in both modes, on devices that `television` takes
+  for one or when chosen in the menu. The other screens are the phone's, not yet made for a remote.
+  - The list has the focus as a whole and moves its own mark, from `Remote.rows` as it is at each press: presses come faster than the screen is drawn.
+  - Everything must be reachable from the menu (OK held, or the menu button). A button still held when a menu opens isn't for the menu.
+- Media buttons: `Buttons` has Player mode's media session, told by the engine's `barfoo: now` lines (only what is new: `Session` in remote.rs).
+  With the TV screen up it takes them itself.
+- Try it on the emulator with `wm size 1920x1080`, `wm density 320` and `input keyevent DPAD_DOWN` and so on.
 - FFmpeg must find libsoxr by relative paths, as it keeps its configure options.
 - Emulator: the host is `10.0.2.2`. Running the arm64 engine there by hand needs `-C link-arg=-Wl,-rpath,<folder>`, and `barfoo convert` may
   crash in `libndk_translation.so` as it exits, after its files are finished.

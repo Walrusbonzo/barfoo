@@ -1,6 +1,7 @@
 package org.barfoo.remote
 
 import android.Manifest
+import android.app.Activity
 import android.content.Context
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -68,10 +69,14 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import kotlinx.coroutines.CancellationException
@@ -120,16 +125,30 @@ fun App(discovery: Discovery, foreground: () -> Boolean) {
     val scope = rememberCoroutineScope()
     val remote = remember { Remote(scope, foreground) }
     val context = LocalContext.current
+    val prefs = remember { context.getSharedPreferences("barfoo", Context.MODE_PRIVATE) }
+    // Of a television: what was chosen, else what this device looks like.
+    var tv by remember { mutableStateOf(if (prefs.contains("tv")) prefs.getBoolean("tv", false) else television(context)) }
+    fun interfaceIs(television: Boolean) {
+        prefs.edit().putBoolean("tv", television).apply()
+        tv = television
+    }
+    // A television's screen is all for the app; a box may have bars like a tablet's.
+    val view = LocalView.current
+    LaunchedEffect(tv) {
+        val bars = (context as? Activity)?.window?.let { WindowCompat.getInsetsController(it, view) } ?: return@LaunchedEffect
+        bars.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        if (tv) bars.hide(WindowInsetsCompat.Type.systemBars()) else bars.show(WindowInsetsCompat.Type.systemBars())
+    }
     val dark = isSystemInDarkTheme()
     val colors = when {
-        dark -> DarkColors
+        dark || tv -> DarkColors
         else -> LightColors
     }
     MaterialTheme(colorScheme = colors) {
         Surface(Modifier.fillMaxSize()) {
-            Box(Modifier.fillMaxSize().safeDrawingPadding()) {
+            // Televisions may cut the picture's edges off.
+            Box(Modifier.fillMaxSize().safeDrawingPadding().then(if (tv) Modifier.padding(horizontal = 32.dp, vertical = 18.dp) else Modifier)) {
                 // "remote": control a barfoo on the network. "player": barfoo runs on this device.
-                val prefs = remember { context.getSharedPreferences("barfoo", Context.MODE_PRIVATE) }
                 var mode by remember { mutableStateOf(prefs.getString("mode", null)) }
                 // 0 = playlists, 1 = adding music, 2 = search, 3 = format test, 4 = music sources,
                 // 5 = settings (Player mode), 6 = ISO Track Loading
@@ -172,9 +191,13 @@ fun App(discovery: Discovery, foreground: () -> Boolean) {
                     screen == 2 -> Search(remote) { screen = 0 }
                     // In Player mode the format test opens from Settings, and goes back there.
                     screen == 3 -> FormatTestScreen(remote, if (local) testing else null) { screen = if (local) 5 else 0 }
+                    tv -> TvScreen(
+                        remote, local, browse = { screen = 1 }, search = { screen = 2 }, test = { screen = 3 }, settings = { screen = 5 },
+                        changeMode = { choose(null) }, phone = { interfaceIs(false) },
+                    )
                     else -> PlayerScreen(
                         remote, browse = { screen = 1 }, search = { screen = 2 }, test = { screen = 3 },
-                        local = local, settings = { screen = 5 }, changeMode = { choose(null) },
+                        local = local, settings = { screen = 5 }, changeMode = { choose(null) }, television = { interfaceIs(true) },
                     )
                 }
             }
@@ -254,6 +277,51 @@ fun PlayerList(discovery: Discovery, remote: Remote, changeMode: () -> Unit) {
     }
 }
 
+/** An output to choose. */
+class Output(val label: String, val current: Boolean, val choose: () -> Unit)
+
+/** The outputs of the player, all but this phone. [local]: it is the one on this device. */
+fun outputs(remote: Remote, local: Boolean, context: Context): List<Output> {
+    val status = remote.status
+    val out = status?.output
+    fun own(label: String, key: String) = Output(label, out == key) {
+        if (local) Engine.saveHdmi(context, key == "hdmi")
+        if (out != key) remote.act { it.output(key) }
+    }
+    val list = mutableListOf(own(if (local) "System (Android)" else "System (PipeWire)", "pipewire"))
+    if (!local || out == "hdmi" || Hdmi.offered(context)) list += own("HDMI (bit-perfect)", "hdmi")
+    // In Player mode only the renderers found by a search (Settings), by name; the
+    // engine's stand-in for "whichever answers first" (no id) isn't offered.
+    val devices = (status?.devices ?: listOf()).filter { !local || it.id.isNotEmpty() }
+    devices.forEach { d ->
+        val current = out == "dlna" && status?.device == d
+        list += Output(d.name, current) { if (!current) remote.act { it.dlnaOutput(d) } }
+    }
+    // None found yet, or a barfoo too old to list them.
+    if (devices.isEmpty() && !local) list += Output("DLNA amp", out == "dlna") { if (out != "dlna") remote.act { it.output("dlna") } }
+    return list
+}
+
+/** The output in use, in a word or two. [mine]: it is a phone, this one. */
+fun outputName(status: Status?, mine: Boolean): String = when (status?.output) {
+    "dlna" -> status.device?.name ?: "DLNA amp"
+    "pipewire" -> "System"
+    "phone" -> when {
+        mine -> "This phone"
+        status.stream != null -> "Another phone"
+        else -> "Phone"
+    }
+    else -> "HDMI"
+}
+
+/** ReplayGain's modes: barfoo's names for them, those shown, and what they do. */
+val gainModes = listOf(
+    Triple("off", "Off", "Tracks play as they are."),
+    Triple("track", "Track", "Every track equally loud."),
+    Triple("album", "Album", "Albums equally loud, their tracks as they were made."),
+    Triple("auto", "By order", "Album gain in order, track gain on shuffle."),
+)
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun PlayerScreen(
@@ -266,6 +334,8 @@ fun PlayerScreen(
     /** Player mode's Settings screen (DLNA devices, music sources, ISO Track Loading, format test). */
     settings: () -> Unit = {},
     changeMode: () -> Unit = {},
+    /** Go over to the television's interface. */
+    television: () -> Unit = {},
 ) {
     val status = remote.status
     val selected = remote.selected
@@ -321,16 +391,7 @@ fun PlayerScreen(
                 AssistChip(
                     onClick = { outputs = true },
                     label = {
-                        val name = when (status?.output) {
-                            "dlna" -> status.device?.name ?: "DLNA amp"
-                            "pipewire" -> "System"
-                            "phone" -> when {
-                                mine -> "This phone"
-                                status.stream != null -> "Another phone"
-                                else -> "Phone"
-                            }
-                            else -> "HDMI"
-                        }
+                        val name = outputName(status, mine)
                         Row {
                             Text(name, Modifier.widthIn(max = 110.dp), maxLines = 1, overflow = TextOverflow.Ellipsis)
                             Text(" ▾")
@@ -343,29 +404,7 @@ fun PlayerScreen(
                         text = { Text(if (current) "$label ✓" else label) },
                         onClick = { outputs = false; choose() },
                     )
-                    val out = status?.output
-                    if (local) {
-                        choice("System (Android)", out == "pipewire") {
-                            Engine.saveHdmi(context, false)
-                            if (out != "pipewire") remote.act { it.output("pipewire") }
-                        }
-                        if (out == "hdmi" || remember { Hdmi.offered(context) }) choice("HDMI (bit-perfect)", out == "hdmi") {
-                            Engine.saveHdmi(context, true)
-                            if (out != "hdmi") remote.act { it.output("hdmi") }
-                        }
-                    } else {
-                        choice("System (PipeWire)", out == "pipewire") { if (out != "pipewire") remote.act { it.output("pipewire") } }
-                        choice("HDMI (bit-perfect)", out == "hdmi") { if (out != "hdmi") remote.act { it.output("hdmi") } }
-                    }
-                    // In Player mode only the renderers found by a search (Settings), by name; the
-                    // engine's stand-in for "whichever answers first" (no id) isn't offered.
-                    val devices = (status?.devices ?: listOf()).filter { !local || it.id.isNotEmpty() }
-                    devices.forEach { d ->
-                        val current = out == "dlna" && status?.device == d
-                        choice(d.name, current) { if (!current) remote.act { it.dlnaOutput(d) } }
-                    }
-                    // None found yet, or a barfoo too old to list them.
-                    if (devices.isEmpty() && !local) choice("DLNA amp", out == "dlna") { if (out != "dlna") remote.act { it.output("dlna") } }
+                    outputs(remote, local, context).forEach { choice(it.label, it.current, it.choose) }
                     if (!local) choice("This phone…", mine) { asking = true }
                 }
             }
@@ -388,7 +427,7 @@ fun PlayerScreen(
                     ) + (
                         if (local) listOf(item("Settings…", action = settings), item("Change mode", action = changeMode))
                         else listOf(item("Test formats…", action = test), item("Disconnect") { remote.disconnect() })
-                    )).forEach { (label, enabled, action) ->
+                    ) + item("TV interface", action = television)).forEach { (label, enabled, action) ->
                         DropdownMenuItem(text = { Text(label) }, enabled = enabled, onClick = { menu = false; action() })
                     }
                 }
@@ -523,12 +562,7 @@ fun PlayerScreen(
                 Column {
                     Text("On the System output only: the others play every sample as it is.")
                     Spacer(Modifier.size(12.dp))
-                    listOf(
-                        Triple("off", "Off", "Tracks play as they are."),
-                        Triple("track", "Track", "Every track equally loud."),
-                        Triple("album", "Album", "Albums equally loud, their tracks as they were made."),
-                        Triple("auto", "By order", "Album gain in order, track gain on shuffle."),
-                    ).forEach { (key, label, about) ->
+                    gainModes.forEach { (key, label, about) ->
                         QualityChoice(label, about, status?.gain == key) {
                             gains = false
                             remote.act { it.gain(key) }

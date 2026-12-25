@@ -17,7 +17,7 @@ use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const SERVICE: &str = "_barfoo._tcp.local.";
 
@@ -584,12 +584,17 @@ pub fn run_headless() -> anyhow::Result<()> {
     pass_on(start(), &wake, Wake::Call, Some(Wake::NoCalls));
     println!("barfoo: remote control on port {} as \"{}\"", crate::config::REMOTE_PORT, host_name());
     let mut told = None;
+    let mut session = Session::default();
     loop {
         // The Android app holds the device awake only while there is something to do, by this
         // line in the engine's output.
         let busy = h.busy();
         if cfg!(target_os = "android") && told.replace(busy) != Some(busy) {
             println!("barfoo: {}", if busy { "busy" } else { "idle" });
+        }
+        // And shows what plays to Android, for the remote's buttons and the notification.
+        if cfg!(target_os = "android") && session.tell(&h.playing(), h.position, Instant::now()) {
+            println!("barfoo: now {}", h.playing_json());
         }
         match woken.recv_timeout(LOOK) {
             Ok(Wake::Call(req)) => {
@@ -627,7 +632,38 @@ pub fn run_headless() -> anyhow::Result<()> {
     }
 }
 
+/// What was last told of what plays: the track's id, whether it is paused, and where it was when.
+#[derive(Default)]
+struct Session(Option<(Option<i64>, bool, f64, Option<Instant>)>);
+
+impl Session {
+    /// Whether there is something new: another track, a pause, or a position that time alone doesn't explain.
+    fn tell(&mut self, (track, paused): &(Option<i64>, bool), position: f64, now: Instant) -> bool {
+        let same = self.0.is_some_and(|(t, p, at, when)| {
+            let went = when.map_or(0.0, |w| if p { 0.0 } else { now.duration_since(w).as_secs_f64() });
+            t == *track && p == *paused && (track.is_none() || (at + went - position).abs() < 2.0)
+        });
+        if !same {
+            self.0 = Some((*track, *paused, position, Some(now)));
+        }
+        !same
+    }
+}
+
 impl Headless {
+    fn playing(&self) -> (Option<i64>, bool) {
+        (self.now.as_ref().map(|t| t.id), self.paused)
+    }
+
+    fn playing_json(&self) -> Value {
+        match &self.now {
+            Some(t) => json!({
+                "track": track_json(t), "paused": self.paused, "position": self.position, "playlist": self.loaded, "index": self.index,
+            }),
+            None => json!({}),
+        }
+    }
+
     /// Is there anything to do without being asked: playing (paused on a renderer too, which
     /// can carry on by itself from its own remote), adding, or testing formats?
     fn busy(&self) -> bool {
@@ -822,6 +858,21 @@ mod tests {
         assert_eq!(v["hits"].as_array().unwrap().len(), SEARCH_SHOWN);
         assert_eq!((v["hits"][1]["playlist"].as_i64(), v["hits"][1]["index"].as_u64()), (Some(7), Some(2)));
         assert_eq!(v["hits"][0]["track"]["title"], "Time");
+    }
+
+    #[test]
+    fn told_only_what_is_new() {
+        let t = Instant::now();
+        let after = |s: f64| t + Duration::from_secs_f64(s);
+        let mut s = Session::default();
+        assert!(s.tell(&(None, false), 0.0, t) && !s.tell(&(None, false), 0.0, after(9.0)));
+        assert!(s.tell(&(Some(1), false), 0.0, t));
+        // It plays on, a little late.
+        assert!(!s.tell(&(Some(1), false), 9.5, after(10.0)));
+        assert!(s.tell(&(Some(1), true), 9.5, after(10.0)) && !s.tell(&(Some(1), true), 9.5, after(60.0)));
+        // Sought.
+        assert!(s.tell(&(Some(1), false), 9.5, after(60.0)) && s.tell(&(Some(1), false), 100.0, after(61.0)));
+        assert!(!s.tell(&(Some(1), false), 101.0, after(62.0)) && s.tell(&(Some(2), false), 101.0, after(62.0)));
     }
 
     /// `serve` answering `request` over a socket on 127.0.0.1, with no player behind it.

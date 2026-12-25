@@ -1,9 +1,11 @@
 package org.barfoo.remote
 
+import android.app.UiModeManager
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.media.AudioAttributes
 import android.media.AudioDeviceInfo
 import android.media.AudioFormat
@@ -11,6 +13,7 @@ import android.media.AudioManager
 import android.media.AudioTrack
 import android.net.LocalServerSocket
 import android.net.LocalSocket
+import android.os.BatteryManager
 import android.os.Build
 import android.os.Process
 import android.os.SystemClock
@@ -131,6 +134,12 @@ private fun format(rate: Int, mask: Int, encoding: Int): AudioFormat =
 private fun direct(f: AudioFormat): Boolean =
     Build.VERSION.SDK_INT >= 29 && runCatching { AudioTrack.isDirectPlaybackSupported(f, attributes) }.getOrDefault(false)
 
+/** A television, or a box that needs one: it says so, or has no battery. */
+fun television(context: Context): Boolean =
+    context.getSystemService(UiModeManager::class.java).currentModeType == Configuration.UI_MODE_TYPE_TELEVISION ||
+        context.packageManager.hasSystemFeature(PackageManager.FEATURE_LEANBACK) ||
+        context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))?.getBooleanExtra(BatteryManager.EXTRA_PRESENT, true) == false
+
 /** The HDMI device, by what Android knows of it. */
 class Hdmi private constructor(
     /** None: none that Android calls one. Some boxes don't, whose only output it is. */
@@ -181,9 +190,7 @@ class Hdmi private constructor(
 
         /** Whether to offer the HDMI output: there is a device, or this is a box that needs one. */
         fun offered(context: Context): Boolean =
-            of(context).device != null || context.packageManager.hasSystemFeature(PackageManager.FEATURE_LEANBACK) ||
-                context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
-                    ?.getBooleanExtra(android.os.BatteryManager.EXTRA_PRESENT, true) == false
+            of(context).device != null || television(context)
     }
 }
 

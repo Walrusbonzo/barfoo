@@ -157,6 +157,7 @@ class EngineService : Service() {
     private var process: Process? = null
     /** Plays what the engine can't by itself. */
     private var sink: AudioSink? = null
+    private var buttons: Buttons? = null
     private var wake: PowerManager.WakeLock? = null
     private var wifi: WifiManager.WifiLock? = null
     /** DLNA renderers answer a search on the network's multicast address. */
@@ -176,6 +177,7 @@ class EngineService : Service() {
     override fun onCreate() {
         super.onCreate()
         running = true
+        buttons = Buttons(this) { if (running) goForeground() }
         sink = runCatching { AudioSink(applicationContext) }.onFailure { Log.e("barfoo", "no HDMI output", it) }.getOrNull()
         getSystemService(NotificationManager::class.java)
             .createNotificationChannel(NotificationChannel(CHANNEL, "Player", NotificationManager.IMPORTANCE_LOW))
@@ -192,6 +194,7 @@ class EngineService : Service() {
         goForeground()
         when (intent?.action) {
             ACTION_QUIT -> { stopSelf(); return START_NOT_STICKY }
+            Buttons.PREVIOUS, Buttons.TOGGLE, Buttons.NEXT -> { buttons?.press(intent.action!!); return START_NOT_STICKY }
             ACTION_RESTART -> { kill(); launch() }
             else -> if (process?.isAlive != true) launch()
         }
@@ -202,6 +205,7 @@ class EngineService : Service() {
         running = false
         kill()
         sink?.close()
+        buttons?.close()
         main.removeCallbacks(letSleep)
         wake?.takeIf { it.isHeld }?.release()
         wifi?.takeIf { it.isHeld }?.release()
@@ -249,9 +253,10 @@ class EngineService : Service() {
         Thread {
             runCatching {
                 p.inputStream.bufferedReader().forEachLine { line ->
-                    when (line) {
-                        "barfoo: busy" -> main.post { if (process === p) stayAwake(true) }
-                        "barfoo: idle" -> main.post { if (process === p) stayAwake(false) }
+                    when {
+                        line.startsWith("barfoo: now ") -> main.post { if (process === p) buttons?.playing(line.removePrefix("barfoo: now ")) }
+                        line == "barfoo: busy" -> main.post { if (process === p) stayAwake(true) }
+                        line == "barfoo: idle" -> main.post { if (process === p) stayAwake(false) }
                         else -> Log.i("barfoo", line)
                     }
                 }
@@ -284,6 +289,7 @@ class EngineService : Service() {
 
     private fun kill() {
         main.removeCallbacks(relaunch)
+        buttons?.playing("{}")
         process?.let { p ->
             p.destroy()
             runCatching { p.waitFor(2, java.util.concurrent.TimeUnit.SECONDS) }
@@ -301,10 +307,11 @@ class EngineService : Service() {
         )
         val note = Notification.Builder(this, CHANNEL)
             .setSmallIcon(android.R.drawable.ic_media_play)
-            .setContentTitle("barfoo player")
-            .setContentText("barfoo is running on this device")
+            .setContentTitle(buttons?.title ?: "barfoo player")
+            .setContentText(buttons?.artist ?: "barfoo is running on this device")
             .setContentIntent(open)
             .setOngoing(true)
+            .apply { buttons?.show(this) }
             .addAction(Notification.Action.Builder(null, "Quit", quit).build())
             .build()
         if (Build.VERSION.SDK_INT >= 29) {

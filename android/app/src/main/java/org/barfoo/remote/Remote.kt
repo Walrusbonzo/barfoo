@@ -1,6 +1,7 @@
 package org.barfoo.remote
 
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import kotlinx.coroutines.CoroutineScope
@@ -30,6 +31,10 @@ class Remote(private val scope: CoroutineScope, private val foreground: () -> Bo
     /** Goes up each time the playing track changes, so the list can scroll to it. */
     var follow by mutableStateOf(0L)
         private set
+
+    /** On a television, kept while another screen is open: the row that is marked in each playlist, and the playlist and row last followed. */
+    val rows = mutableStateMapOf<Long, Int>()
+    var row: Pair<Long, Int>? = null
 
     private var api: Api? = null
     private var poll: Job? = null
@@ -78,6 +83,8 @@ class Remote(private val scope: CoroutineScope, private val foreground: () -> Bo
         selected = null
         rev = -1
         followed = null
+        rows.clear()
+        row = null
     }
 
     /**

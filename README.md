@@ -162,6 +162,14 @@ Dolby TrueHD, E-AC-3, AC-3, DTS and DTS-HD untouched to an amp that takes them. 
 device: what Android refuses is decoded, or mixed down to the speakers there are, and the line under the track says how
 it is being played.
 
+### On a television
+
+On a TV or a TV box the app has a screen like the PC's, made for a remote: playlists as tabs, tracks in columns, and what
+plays below. Up and down move along the tracks, left and right change the playlist, OK plays or pauses, and holding OK (or
+the menu button) opens a menu with everything else. Back returns to the playing track. In Player mode the remote's play,
+pause and skip buttons work with the app in the background too. **TV interface** and **Phone interface** in the menus
+switch by hand.
+
 ## Building
 
 barfoo needs Rust and the development packages for FFmpeg, ALSA, GTK 4, libbluray and SQLite.
