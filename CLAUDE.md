@@ -24,7 +24,17 @@ Write what is the case, without dates or history. Figures are for one thread, in
 - Every fast path has a portable one beside it with the same results, and tests that compare them. Change them together.
   `BARFOO_DST`, `BARFOO_WAVPACK` (PCM only), `BARFOO_MLP`, `BARFOO_DTS` and `BARFOO_RENDER` set to `plain` force
   the portable code.
-- One thread per track: the converter runs a track per thread.
+- 32-bit ARM with NEON (`thumbv7neon-linux-androideabi`) builds too, but the app doesn't ship it. Its intrinsics aren't stable: `RUSTC_BOOTSTRAP=barfoo`
+  is needed for that build alone. ffmpeg-sys-next's Vulkan stub needs its size check changed (240 becomes 228).
+  - [neon.rs](src/flac/neon.rs) has the intrinsics of both kinds of ARM, so FLAC's predictors, DTS, Atmos and part of MLP are the same code. The long
+    multiplications there are assembly: the compiler takes `vmull` and `vmlal` apart and is several times slower.
+  - Assembly of its own: FLAC's codes ([rice32.rs](src/flac/rice32.rs)), DST ([arm32.rs](src/dst/arm32.rs)), WavPack's predictors, codes and hybrid words
+    ([arm32.rs](src/wavpack/arm32.rs), [words.rs](src/wavpack/arm32/words.rs)) and both DSD modes ([arm32.rs](src/wavpack/dsd/arm32.rs)). MLP has
+    [arm32.rs](src/mlp/arm32.rs), with intrinsics. Encoders, checksums and MD5 are the portable code.
+  - Bit readers there load a word for each code: shifting 64 bits takes several instructions.
+  - Run its tests with `qemu-arm-static` and small process numbers (`unshare --user --pid --fork`), each run with a `TMPDIR` of its own. FFmpeg's
+    own MLP decoder is wrong there in one of `random_streams_as_ffmpeg`'s streams.
+- One thread per track in the converter, which runs a track per thread. Playback and streaming may use more (see Playback threads).
 - No closures with vector instructions in a hot loop unless timed: whether they are inlined changes with unrelated code.
 - On ARM ask `in_order` ([src/flac/cores.rs](src/flac/cores.rs)) which kind of core the thread is on, now and then. What suits one
   kind slows the other. Phones change their clock: compare cycles there, not times.
@@ -144,6 +154,26 @@ Official `wavpack` with its assembly, Zen 4, 16-bit: encode 664 / 553 / 437 / 33
 | A76 | 85 → 189 | 47 → 86 | 23 → 38 | 770 → 1150 |
 | A55 | 24 → 44 | 12.6 → 20.5 | 6.0 → 10.0 | 196 → 292 |
 
+**DSD to PCM, playing** (one thread → four, whole decoding; made-up music; 32-bit is the portable code)
+
+| | DSD64 5.1, DST | DSD256 5.1, DSF | DSD256, WavPack high | DSD512, DSF | DSD512, WavPack high |
+|---|---|---|---|---|---|
+| A55, 64-bit | 1.2 → 4.0 | 1.3 → 4.4 | 1.7 → 4.6 | 2.1 → 3.9 | 0.9 → 2.3 |
+| A55, 32-bit | 0.7 → 2.6 | 0.8 → 2.7 | 0.8 → 2.4 | 1.3 → 2.4 | 0.4 → 1.2 |
+
+## Playback threads ([src/ahead.rs](src/ahead.rs), [src/spread.rs](src/spread.rs))
+
+- The engine reads from `Ahead`: a thread that decodes up to 3 s ahead of the output. Once it is at the end the next track is opened (`prepare_next`), as
+  that can take longer than the device's buffer lasts.
+  `next` and `seek` wait for it. A seek must work after the end was decoded, as that is still to be heard.
+- Heavy work is shared out over up to four threads by `spread`, only where `Decoder::spread` or `DsfStream::spread` was called: by the engine and
+  the media server, never by the converter. What comes out must be the same with any number: `threads_change_nothing`, `dsd_threads_change_nothing`.
+- DSD to PCM ([src/dsdpcm.rs](src/dsdpcm.rs)) has a decoder and a resampler for each channel, whatever the number of threads. With more channels
+  than threads the stretch is cut into parts, so that no thread is idle.
+- DST frames and WavPack's DSD blocks are unpacked on several threads too; DST not where AVX2 does eight frames at once. After a seek WavPack
+  begins with one thread's worth, so that sound comes soon.
+- Everything else is decoded on the one thread.
+
 ## FLAC ([src/flac](src/flac/mod.rs))
 
 | Part | Rust, all processors | x86-64 | ARM |
@@ -204,6 +234,8 @@ Official `wavpack` with its assembly, Zen 4, 16-bit: encode 664 / 553 / 437 / 33
 - Tests: `vectors_do_as_the_loops_do`, `same_words`, `reference_presets`, `reference_hybrid`, `damaged_corrections`, `vectors_encode_as_pairs_do`, `nothing_lost_is_as_lossless`,
   `usual_files_as_all_others`, `weights_as_the_exact_ones`, `reference_dsd`, `dsd_together_as_one_by_one`,
   `dsd_encoders_agree`. Run ARM's on a large and a small core.
+- 32-bit ARM decodes eight blocks of the high mode at once, in assembly. Its filters stay in memory and shifting bytes out is a function of its own, as
+  there are only sixteen vector registers.
 - The order of ARM's DSD instructions comes from a search by a program: changing a line by hand easily costs 10%.
 - No gain, don't add: AVX-512 for `wave::fan` or the PCM decoder, MD5 woven in on ARM; for hybrid files a fixed number of halvings, vectors for noise moved
   up when decoding (it is nearly always moved down); for DSD gathers, sixteen lanes, eight lanes

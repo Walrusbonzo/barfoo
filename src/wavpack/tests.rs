@@ -527,7 +527,7 @@ fn dsd_playback_and_seek_through_barfoo() {
     let mut stream = crate::decode::Stream::open(&track, &[]).unwrap();
     let rate = stream.fmt().rate as usize;
     let whole = rest(&mut stream);
-    assert_eq!(whole.len() / 2, 400_000 * rate / 352_800);
+    assert_eq!(whole.len() / 2, (400_000 * rate as u64 / 352_800) as usize);
     for start in [30_000, 100_001, 5_000, 190_000] {
         stream.seek(start as f64 / rate as f64).unwrap();
         let got = rest(&mut stream);
@@ -536,6 +536,35 @@ fn dsd_playback_and_seek_through_barfoo() {
         // The filters have settled: at most the last bit of 24 differs.
         let most = got.iter().zip(from).map(|(a, b)| (a >> 8).abs_diff(b >> 8)).max();
         assert!(most <= Some(1), "{start}: {most:?}");
+    }
+}
+
+/// Any number of threads plays the same, from the start and after a seek.
+#[test]
+fn dsd_threads_change_nothing() {
+    crate::decode::init();
+    let file = Fixture::new("wv-dsd-threads");
+    for (order, high) in [(&[0, 1][..], false), (&[0, 1], true), (&[0, 1, 2, 3, 4, 5], true)] {
+        encode_dsd(&file, &dsd(900_000, order.len()), order, 352_800, high);
+        let play = |threads: usize| {
+            let mut d = crate::decode::Decoder::open(file.0.to_str().unwrap(), 0).unwrap();
+            d.spread(threads);
+            let mut got = Vec::new();
+            for from in [None, Some(1.2), Some(0.3)] {
+                if let Some(secs) = from {
+                    d.seek(secs).unwrap();
+                }
+                while let Some(chunk) = d.next().unwrap() {
+                    got.extend(chunk.data);
+                }
+            }
+            got
+        };
+        let one = play(1);
+        assert!(one.iter().any(|v| *v != 0));
+        for threads in 2..=5 {
+            assert!(play(threads) == one, "{} channels, {threads} threads", order.len());
+        }
     }
 }
 
@@ -794,4 +823,43 @@ fn channels_from_each_other() {
     d.data.iter().for_each(|v| h.update(&v.to_le_bytes()[2..]));
     let hex: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
     assert_eq!((d.data.len(), hex.as_str()), (1400, "ae283ec29a69f758e51a3921dea19117"));
+}
+
+/// `Pass::chain` does as one predictor after the other in the plain loops: every term and number of channels,
+/// numbers from quiet to far too large, and lengths that no vectors fit.
+#[test]
+fn chains_as_one_by_one() {
+    use super::predict::Pass;
+    let mut x = 9u32;
+    let mut random = move |below: u32| {
+        x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+        (x >> 8) % below
+    };
+    for round in 0..3000 {
+        let n = 1 + random(2) as usize;
+        let terms: Vec<i32> = (0..1 + random(5)).map(|_| [17, 18, 1, 2, 3, 4, 5, 6, 7, 8, -1, -2, -3][random(if n == 2 { 13 } else { 10 }) as usize]).collect();
+        let codes: Vec<u8> = terms.iter().map(|t| (t + 5) as u8 | (random(8) << 5) as u8).collect();
+        let weights: Vec<u8> = (0..n * terms.len()).map(|_| random(256) as u8).collect();
+        let bits = 1 + random(if round % 4 == 0 { 31 } else { 23 });
+        // A history of its own, not all of it small.
+        let count: usize = terms.iter().map(|&t| n * super::wave::reach(t)).sum();
+        let history: Vec<u8> = (0..count).flat_map(|_| ((random(bits.min(20) * 256) as i32 - random(2) as i32 * 128) as i16).to_le_bytes()).collect();
+        let mut a = Pass::parse(n, &codes, &weights, &history).unwrap();
+        let mut b = a.clone();
+        // Several batches, of which all but the last are whole.
+        for len in [2048, 8 * (1 + random(20) as usize), random(300) as usize] {
+            let mut frames: Vec<[i32; 2]> = (0..len)
+                .map(|i| std::array::from_fn(|c| if c >= n || i % 97 < 5 { 0 } else { (random(1 << 24) as i32 - (1 << 23)) >> (24 - bits.min(24)) << bits.saturating_sub(24) }))
+                .collect();
+            let mut want = frames.clone();
+            Pass::chain::<false>(&mut a, &mut frames, n, None);
+            for p in &mut b {
+                p.process::<false>(&mut want, n, 0);
+            }
+            assert!(frames == want, "round {round}: {n} channels, terms {terms:?}, {bits} bits, {len} frames");
+            for (a, b) in a.iter().zip(&b) {
+                assert_eq!(a.weights(), b.weights(), "round {round}, term {}", a.term());
+            }
+        }
+    }
 }

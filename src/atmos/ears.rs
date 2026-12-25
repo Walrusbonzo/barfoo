@@ -99,7 +99,7 @@ fn convolve(out: &mut [f32], filter: &[f32], past: &[f32], taps: usize) {
         // From the newest sample back.
         for (by, from) in filter.iter().zip(past.windows(N).rev()) {
             for (s, v) in sum.iter_mut().zip(from) {
-                // ARM does both in one instruction.
+                // 64-bit ARM does both in one instruction.
                 *s = if cfg!(target_arch = "aarch64") { v.mul_add(*by, *s) } else { *s + v * by };
             }
         }
@@ -115,7 +115,7 @@ fn convolve(out: &mut [f32], filter: &[f32], past: &[f32], taps: usize) {
     } else {
         out
     };
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
     let out = {
         let done = arm::convolve(out, filter, past, taps);
         at += done;
@@ -284,9 +284,9 @@ mod x86 {
     }
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
 mod arm {
-    use std::arch::aarch64::*;
+    use crate::flac::neon::*;
 
     /// Samples worked out at a time, as many as an access unit has at 48 kHz, and taps.
     const ROWS: usize = 40;
@@ -296,13 +296,19 @@ mod arm {
     pub fn convolve(out: &mut [f32], filter: &[f32], past: &[f32], taps: usize) -> usize {
         let count = out.len() / ROWS * ROWS;
         assert!(past.len() >= taps + count && filter.len() <= taps + 1);
+        #[cfg(target_arch = "aarch64")]
         let (many, rest) = filter.as_chunks::<TAPS>();
+        // There are no registers left to load ahead, and what follows for single taps is as fast.
+        #[cfg(target_arch = "arm")]
+        let (many, rest): (&[[f32; TAPS]], _) = (&[], filter);
         for at in (0..count).step_by(ROWS) {
             // SAFETY: `past` reaches from `filter.len() - 1` samples before the first one to the last.
             unsafe {
                 let mut from = past.as_ptr().add(taps + at);
                 let mut sums = [vdupq_n_f32(0.0); ROWS / 4];
+                #[cfg_attr(target_arch = "arm", allow(clippy::never_loop, unused_variables))]
                 for by in many {
+                    #[cfg(target_arch = "aarch64")]
                     add(&mut sums, by, from);
                     from = from.sub(TAPS);
                 }
@@ -326,6 +332,7 @@ mod arm {
     /// Four samples from any place on are the ones that several sums want, each for another tap. So they
     /// are loaded once, and added to all of those: a small core spends a cycle on each load. They are
     /// loaded two steps ahead.
+    #[cfg(target_arch = "aarch64")]
     #[inline]
     unsafe fn add(sums: &mut [float32x4_t; ROWS / 4], by: &[f32; TAPS], from: *const f32) {
         std::arch::asm!("

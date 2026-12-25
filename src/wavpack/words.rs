@@ -242,6 +242,10 @@ impl<'a> Words<'a> {
         if super::arm::neon() {
             return super::arm::read_words::<N>(self, frames);
         }
+        #[cfg(target_arch = "arm")]
+        if super::arm32::usable() {
+            return super::arm32::words::read_words::<N>(self, frames);
+        }
         self.read_any::<N>(frames, 0)
     }
     /// `read`, of whose first frame `have` samples are there already.

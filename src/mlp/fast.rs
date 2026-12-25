@@ -13,6 +13,8 @@ use super::*;
 
 #[cfg(target_arch = "aarch64")]
 use super::arm as here;
+#[cfg(target_arch = "arm")]
+use super::arm32 as here;
 #[cfg(target_arch = "x86_64")]
 use super::x86 as here;
 
@@ -93,6 +95,7 @@ impl Fast {
 /// How many residuals can go from one refill to the next, by the most bits each may take. A
 /// refill leaves 56 at least, which must last until the next one and hold the nine that are looked
 /// at before it. 0 when that isn't so even for one: those are looked at after it.
+#[cfg_attr(target_arch = "arm", allow(dead_code))]
 pub fn group(most: &[usize], bypass: usize) -> usize {
     // What there are versions of the loops for, by the number of channels.
     const GROUPS: [&[usize]; 8] = [&[1], &[2, 1], &[3, 1], &[2, 1], &[2, 1], &[3, 2, 1], &[2, 1], &[2, 1]];

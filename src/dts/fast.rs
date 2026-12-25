@@ -38,7 +38,7 @@ pub fn level() -> u8 {
     *LEVEL
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
 pub fn neon() -> bool {
     static NEON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| !wanted("plain"));
     #[cfg(test)]
@@ -50,9 +50,9 @@ pub fn neon() -> bool {
 /// Whether vectors are to be used in functions compiled for them: NEON may be turned off, for testing.
 #[inline(always)]
 pub fn vectors() -> bool {
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
     return neon();
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "arm")))]
     true
 }
 
@@ -74,7 +74,7 @@ macro_rules! compiled {
                     return unsafe { fast $(::<$($gen),*>)? ($($arg),*) };
                 }
             }
-            $plain::<{ cfg!(target_arch = "aarch64") } $($(, $gen)*)?>($($arg),*)
+            $plain::<{ cfg!(any(target_arch = "aarch64", target_arch = "arm")) } $($(, $gen)*)?>($($arg),*)
         }
     };
 }
@@ -89,7 +89,7 @@ pub use num::*;
 
 /// The numbers of the core's filters. Elsewhere than on ARM they are `f64`, as are the products: as
 /// long as nothing gets longer than 53 bits it is exact.
-#[cfg(not(target_arch = "aarch64"))]
+#[cfg(not(any(target_arch = "aarch64", target_arch = "arm")))]
 mod num {
     pub type Num = f64;
     pub type Wide = f64;
@@ -151,7 +151,7 @@ mod num {
 }
 
 /// On ARM they are whole numbers, whose products NEON adds up and rounds as easily.
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
 mod num {
     pub type Num = i32;
     pub type Wide = i64;
@@ -456,10 +456,10 @@ mod x86 {
 pub use x86::*;
 
 /// With NEON.
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
 mod neon {
     use super::{Eight, Lanes, LANES};
-    use std::arch::aarch64::*;
+    use crate::flac::neon::*;
 
     #[derive(Clone, Copy)]
     pub struct Neon([int32x4_t; 2]);
@@ -575,7 +575,7 @@ mod neon {
         }
     }
 }
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
 pub use neon::Neon;
 
 /// Makes a function that runs `$plain` with the best kind of `Eight` the processor has.
@@ -600,7 +600,7 @@ macro_rules! by_eight {
                     _ => {}
                 }
             }
-            #[cfg(target_arch = "aarch64")]
+            #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
             if $crate::dts::fast::neon() {
                 return $plain::<$crate::dts::fast::Neon>($($arg),*);
             }
@@ -627,7 +627,7 @@ impl Scale {
     /// Multiply a row.
     #[inline(always)]
     pub fn row<const FMA: bool>(self, row: &mut [i32]) {
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
         let row = if vectors() { self.eights(row) } else { row };
         #[cfg(target_arch = "x86_64")]
         // SAFETY: only true in functions for processors with AVX2 and FMA.
@@ -669,10 +669,10 @@ impl Scale {
         rest
     }
 
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
     #[inline(always)]
     fn eights(self, row: &mut [i32]) -> &mut [i32] {
-        use std::arch::aarch64::*;
+        use crate::flac::neon::*;
         let (eights, rest) = row.as_chunks_mut::<8>();
         // SAFETY: NEON is always there, and eight numbers are read and written where there are as many.
         unsafe {
@@ -710,10 +710,10 @@ pub fn turn(from: [&[i32; 8]; 8]) -> [[i32; 8]; 8] {
             }
         }
     }
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
     // SAFETY: NEON is always there, and four numbers are read or written where there are as many.
     unsafe {
-        use std::arch::aarch64::*;
+        use crate::flac::neon::*;
         for (i, half) in [(0, 0), (0, 4), (4, 0), (4, 4)] {
             let v: [int32x4_t; 4] = std::array::from_fn(|k| vld1q_s32(from[i + k][half..half + 4].as_ptr()));
             let (a, b) = (vreinterpretq_s64_s32(vzip1q_s32(v[0], v[1])), vreinterpretq_s64_s32(vzip2q_s32(v[0], v[1])));
@@ -724,7 +724,7 @@ pub fn turn(from: [&[i32; 8]; 8]) -> [[i32; 8]; 8] {
             }
         }
     }
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "arm")))]
     for (i, row) in from.iter().enumerate() {
         for (to, v) in to.iter_mut().zip(*row) {
             to[i] = *v;

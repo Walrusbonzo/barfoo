@@ -32,7 +32,11 @@ pub mod objects;
 pub mod tests;
 #[cfg(target_arch = "aarch64")]
 mod arm;
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(target_arch = "arm")]
+mod arm32;
+#[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
+mod neon;
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "arm"))]
 mod fast;
 #[cfg(target_arch = "x86_64")]
 mod x86;
@@ -61,9 +65,9 @@ const MAX_MATRICES: usize = 16;
 const MAX_SUBSTREAMS: usize = 3;
 
 /// Samples that decoding may write past the unit's own, for a moment.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "arm"))]
 const SPARE: usize = fast::SPARE;
-#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "arm")))]
 const SPARE: usize = 0;
 
 /// Why an access unit gives no audio.
@@ -382,7 +386,7 @@ struct Substream {
     check: u32,
     /// For `fast`, which keeps the past itself: a header came, a restart header came.
     changed: bool,
-    #[cfg_attr(not(any(target_arch = "x86_64", target_arch = "aarch64")), allow(dead_code))]
+    #[cfg_attr(not(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "arm")), allow(dead_code))]
     fresh: bool,
 }
 
@@ -447,7 +451,7 @@ pub struct Decoder {
     /// Atmos's substream, when it is wanted.
     objects: Option<Box<objects::Objects>>,
     /// The way for this processor, when there is one.
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "arm"))]
     fast: Option<Box<fast::Fast>>,
     /// Decode substreams whose checksum is wrong, to test what damaged data does.
     #[cfg(test)]
@@ -472,7 +476,7 @@ impl Decoder {
             slots: [0; MAX_CHANNELS],
             mismatch: false,
             objects: None,
-            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "arm"))]
             fast: fast::Fast::new(),
             #[cfg(test)]
             unchecked: false,
@@ -633,9 +637,9 @@ impl Decoder {
         let Some(objects) = &mut self.objects else { return Err(Error::Waiting) };
         objects.metadata.clear();
         let unit = format.unit();
-        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "arm"))]
         let fast = self.fast.as_deref_mut();
-        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "arm")))]
         let fast = None;
         let (ending, wrong) = objects.segment(data, unit, &mut self.rows, &mut self.past, &mut self.dither, fast)?;
         self.mismatch |= wrong;
@@ -655,9 +659,9 @@ impl Decoder {
         let mut done = 0;
         let mut end = End::default();
         s.next_unit(format.unit());
-        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "arm"))]
         let mut fast = self.fast.as_mut();
-        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "arm"))]
         if let Some(fast) = &mut fast {
             fast.load(data);
         }
@@ -693,7 +697,7 @@ impl Decoder {
             if bits.overran() {
                 return Err(Error::Damaged("a substream ends too early"));
             }
-            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "arm"))]
             if let Some(fast) = &mut fast {
                 const { assert!(fast::CHANNELS >= MAX_CHANNELS) };
                 fast::read(s, n, fast, &mut bits, done, to - done)?;

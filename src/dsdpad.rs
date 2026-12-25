@@ -404,6 +404,18 @@ impl DsfStream {
         Ok(Some(DsfStream { src, in_ch, out_ch, first, total, header, cached: None, ahead: Default::default(), label: crate::errlog::source(path, subtrack), bad: Default::default() }))
     }
 
+    /// Use this many threads for unpacking.
+    pub fn spread(&mut self, threads: usize) {
+        match &mut self.src {
+            Frames::WavPack { file, .. } => file.spread(threads),
+            src => {
+                if let Some(dst) = src.dst() {
+                    dst.spread(threads);
+                }
+            }
+        }
+    }
+
     /// Channels in the source, and in the DSF (3 to 5 become 5.1, the missing ones silent).
     pub fn channels(&self) -> (usize, usize) {
         (self.in_ch, self.out_ch)
@@ -836,21 +848,27 @@ mod tests {
                 want.extend(vec![SILENCE; BLOCK - block.len() / 2]);
             }
         }
-        let open = || DsfStream::open(&f.path(), 0).unwrap().expect("sent as DSD");
-        let mut s = open();
-        let mut out = Vec::new();
-        s.write_range(0, s.len(), &mut out).unwrap();
-        assert!(out[HEADER..] == want[..], "in order");
-        assert_eq!(std::mem::take(&mut s.bad).into_iter().collect::<Vec<_>>(), bad);
-        // One stream asked for pieces from all over.
-        let mut s = open();
-        for (start, len) in [(100_000, 50_000), (150_000, 60_000), (20_000, 90_000), (250_000, 40_000), (0, 200_000)] {
-            let (start, end) = (start as u64, (start + len).min(want.len()) as u64);
+        let open = |threads: usize| {
+            let mut s = DsfStream::open(&f.path(), 0).unwrap().expect("sent as DSD");
+            s.spread(threads);
+            s
+        };
+        for threads in [1, 4] {
+            let mut s = open(threads);
             let mut out = Vec::new();
-            s.write_range(HEADER as u64 + start, HEADER as u64 + end, &mut out).unwrap();
-            assert!(out == want[start as usize..end as usize], "from {start}");
+            s.write_range(0, s.len(), &mut out).unwrap();
+            assert!(out[HEADER..] == want[..], "in order");
+            assert_eq!(std::mem::take(&mut s.bad).into_iter().collect::<Vec<_>>(), bad);
+            // One stream asked for pieces from all over.
+            let mut s = open(threads);
+            for (start, len) in [(100_000, 50_000), (150_000, 60_000), (20_000, 90_000), (250_000, 40_000), (0, 200_000)] {
+                let (start, end) = (start as u64, (start + len).min(want.len()) as u64);
+                let mut out = Vec::new();
+                s.write_range(HEADER as u64 + start, HEADER as u64 + end, &mut out).unwrap();
+                assert!(out == want[start as usize..end as usize], "from {start}");
+            }
+            s.bad.clear();
         }
-        s.bad.clear();
     }
 
     #[test]

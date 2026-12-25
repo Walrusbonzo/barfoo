@@ -770,10 +770,10 @@ unsafe fn join_vectors<const BITS: i32>(low: &mut [i32], high: &mut [i32], by: &
     }
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
 #[inline(always)]
 unsafe fn join_vectors<const BITS: i32>(low: &mut [i32], high: &mut [i32], by: &[i32]) {
-    use std::arch::aarch64::*;
+    use crate::flac::neon::*;
     for (low, high) in low.chunks_exact_mut(8).zip(high.chunks_exact_mut(8)) {
         let (mut to, mut from) = ([vld1q_s32(low.as_ptr()), vld1q_s32(low[4..].as_ptr())], [vld1q_s32(high.as_ptr()), vld1q_s32(high[4..].as_ptr())]);
         for by in by {
@@ -794,7 +794,7 @@ unsafe fn join_vectors<const BITS: i32>(low: &mut [i32], high: &mut [i32], by: &
     }
 }
 
-#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "arm")))]
 unsafe fn join_vectors<const BITS: i32>(_: &mut [i32], _: &mut [i32], _: &[i32]) {
     unreachable!()
 }
@@ -1265,11 +1265,11 @@ fn restore_together<const PAIRS: usize>(rows: &mut Rows) {
     let orders: [usize; PAIRS] = std::array::from_fn(|p| rows[(2 * p + 1).min(rows.len() - 1)].2);
     let mut at = most;
     let none = [0; 8];
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "arm"))]
     let mut out: Block = [[0; 8]; ORDER + BLOCK];
     #[cfg(target_arch = "x86_64")]
     let mut sums = None;
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "arm"))]
     let halves = [rows[rows.len().min(4) - 1].2, if rows.len() > 4 { most } else { 0 }];
     while at < samples {
         let n = BLOCK.min(samples - at);
@@ -1290,13 +1290,13 @@ fn restore_together<const PAIRS: usize>(rows: &mut Rows) {
             let restore = if super::fast::level() > 1 { sums::avx512 } else { sums::avx2 };
             restore(&x, &mut out, &by, halves, sums, n)
         };
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
         // SAFETY: NEON is always there.
         let good = rows.len() > 6 && unsafe {
             out[..ORDER].copy_from_slice(&x[..ORDER]);
             unrolled::restore(&x, &mut out, &by, halves, n)
         };
-        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "arm")))]
         let good = false;
         #[cfg(target_arch = "x86_64")]
         if !good {
@@ -1306,9 +1306,9 @@ fn restore_together<const PAIRS: usize>(rows: &mut Rows) {
             // SAFETY: only called where AVX2 is there, or NEON.
             unsafe { restore_block::<PAIRS>(&mut x, &by, &orders, n) };
         }
-        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "arm"))]
         let done = if good { &out } else { &x };
-        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "arm")))]
         let done = &x;
         for i in (0..n).step_by(8) {
             if i + 8 <= n {
@@ -1330,7 +1330,7 @@ fn restore_together<const PAIRS: usize>(rows: &mut Rows) {
 
 /// Calls `$one` for the order `$order`, or the next larger one of those given, as its second
 /// constant.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "arm"))]
 macro_rules! second {
     ($a:literal: $($b:literal)*; $order:expr, $one:ident $with:tt) => {
         match $order { $(..=$b => second!(@ $one $a $b $with),)* _ => unreachable!() }
@@ -1340,7 +1340,7 @@ macro_rules! second {
 
 
 /// Calls `$one` for the orders of the first four rows and the others.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "arm"))]
 macro_rules! orders {
     ($orders:expr, $one:ident $with:tt) => {
         match $orders[0] {
@@ -1357,10 +1357,10 @@ macro_rules! orders {
 
 /// The same for ARM, where sums that move on would need more registers than there are: with loops
 /// unrolled for the orders, and clipping only looked for.
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
 mod unrolled {
     use super::{Block, ORDER};
-    use std::arch::aarch64::*;
+    use crate::flac::neon::*;
 
     /// Restore `n` samples to `to`, which has those before: the first four rows with predictors of
     /// up to `A`, the others with up to `B`. False when something had to be clipped.
@@ -1519,10 +1519,10 @@ unsafe fn restore_block<const PAIRS: usize>(x: &mut Block, by: &[[i32; 8]; ORDER
     }
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
 #[inline(always)]
 unsafe fn restore_block<const PAIRS: usize>(x: &mut Block, by: &[[i32; 8]; ORDER], orders: &[usize; PAIRS], n: usize) {
-    use std::arch::aarch64::*;
+    use crate::flac::neon::*;
     let pair = |v: &[i32; 8], p: usize| vld1_s32(v[2 * p..2 * p + 2].as_ptr());
     let (least, most) = (vdup_n_s32(-(1 << 23)), vdup_n_s32((1 << 23) - 1));
     let mut last: [int32x2_t; PAIRS] = std::array::from_fn(|p| pair(&x[ORDER - 1], p));
@@ -1545,7 +1545,7 @@ unsafe fn restore_block<const PAIRS: usize>(x: &mut Block, by: &[[i32; 8]; ORDER
     }
 }
 
-#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "arm")))]
 unsafe fn restore_block<const PAIRS: usize>(_: &mut Block, _: &[[i32; 8]; ORDER], _: &[usize; PAIRS], _: usize) {
     unreachable!()
 }

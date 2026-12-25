@@ -31,6 +31,8 @@ mod predict;
 mod wave;
 #[cfg(target_arch = "aarch64")]
 mod arm;
+#[cfg(target_arch = "arm")]
+mod arm32;
 #[cfg(target_arch = "x86_64")]
 mod x86;
 mod words;
@@ -578,7 +580,10 @@ pub struct Decoder {
     pending: Option<Block>,
     /// Blocks that were read ahead, to decode them with those before them.
     ahead: VecDeque<Block>,
-    pool: dsd::Pool,
+    /// One for each thread.
+    pools: Vec<dsd::Pool>,
+    /// How many threads have work the next time. It grows from one, so that sound comes soon after a seek.
+    busy: usize,
     skip: usize,
     /// Frames at which something was wrong since `damage` was last called.
     damaged: Vec<u64>,
@@ -618,7 +623,8 @@ impl Decoder {
             pos: 0,
             pending: None,
             ahead: VecDeque::new(),
-            pool: dsd::Pool::default(),
+            pools: vec![Default::default()],
+            busy: 1,
             skip: 0,
             damaged: Vec::new(),
             storage: 0,
@@ -687,6 +693,10 @@ impl Decoder {
         d.pending = Some(block);
         Ok(Some(d))
     }
+    /// Use this many threads for DSD.
+    pub fn spread(&mut self, threads: usize) {
+        self.pools.resize_with(threads.max(1), Default::default);
+    }
     pub fn duration(&self) -> Option<f64> {
         self.total.map(|n| n as f64 / self.fmt.rate as f64)
     }
@@ -742,7 +752,9 @@ impl Decoder {
         /// Far more than any file's blocks are, in bytes.
         const MOST: usize = 1 << 19;
         let n = b.coded();
-        let together = dsd::together(b.field(dsd::AUDIO), n);
+        let lot = dsd::together(b.field(dsd::AUDIO), n);
+        let together = lot * self.busy;
+        self.busy = (self.busy * 2).min(self.pools.len());
         let fits = |o: &Block| o.dsd.is_none() && o.h.frames > 0 && o.h.frames * o.coded() <= MOST && o.h.flags & DSD != 0;
         if together == 1 || !fits(b) {
             return;
@@ -761,11 +773,13 @@ impl Decoder {
             self.ahead.push_back(next);
         }
         let mut blocks: Vec<&mut Block> = std::iter::once(b).chain(self.ahead.iter_mut().filter(|o| alike(o))).take(together).collect();
-        let fields: Vec<(&[u8], usize)> = blocks.iter().map(|b| (b.field(dsd::AUDIO), b.h.frames * n)).collect();
-        let done = dsd::read_together(&fields, n, &mut self.pool).unwrap_or_default();
-        for (b, (data, crc)) in blocks.iter_mut().zip(done) {
-            b.dsd = (crc == b.h.crc).then_some(data);
-        }
+        crate::spread::spread(&mut self.pools, blocks.chunks_mut(lot), |pool, blocks| {
+            let fields: Vec<(&[u8], usize)> = blocks.iter().map(|b| (b.field(dsd::AUDIO), b.h.frames * n)).collect();
+            let done = dsd::read_together(&fields, n, pool).unwrap_or_default();
+            for (b, (data, crc)) in blocks.iter_mut().zip(done) {
+                b.dsd = (crc == b.h.crc).then_some(data);
+            }
+        });
     }
     /// The next block that is whole, wherever it is.
     fn block(&mut self) -> Result<Option<Block>> {
@@ -894,7 +908,10 @@ impl Decoder {
                 self.unpack_ahead(&mut b);
                 decode_dsd(&b, &mut self.dsd[offset..], channels, &mut self.plain)?;
                 if let Some(done) = b.dsd.take() {
-                    self.pool.put(done);
+                    // To the one that has the fewest.
+                    if let Some(pool) = self.pools.iter_mut().min_by_key(|p| p.held()) {
+                        pool.put(done);
+                    }
                 }
             } else {
                 let out = &mut self.data[offset..];
@@ -948,6 +965,7 @@ impl Decoder {
         let (mut low, mut high) = (0, self.file.seek(SeekFrom::End(0))?);
         self.pending = None;
         self.ahead.clear();
+        self.busy = 1;
         self.data.clear();
         self.dsd.clear();
         while high - low > 1 << 18 {

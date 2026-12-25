@@ -1,9 +1,9 @@
-//! Playback thread: decodes the queue and feeds the output device, or hands the tracks to a
-//! DLNA renderer or the companion app's phone to play. Consecutive tracks with the same PCM
+//! Playback thread: feeds the output device with the queue, decoded ahead of it (see `ahead`), or hands
+//! the tracks to a DLNA renderer or the companion app's phone to play. Consecutive tracks with the same PCM
 //! format share one open device stream, which is what makes playback gapless.
 #![cfg_attr(not(feature = "gui"), allow(dead_code))]
 
-use crate::decode::Stream;
+use crate::ahead::{Ahead, Opening};
 use crate::output::DeviceOut;
 use crate::track::Track;
 use crate::dlna::Renderer;
@@ -203,7 +203,7 @@ impl Player {
             .spawn(move || {
                 let sink = crate::output::passthrough_codecs(&device);
                 let mut e = Engine {
-                    rx, etx, queue: q, hdmi: (device.clone(), sink.clone()), device, buffer_ms, cur: None, sink, out: None,
+                    rx, etx, queue: q, hdmi: (device.clone(), sink.clone()), device, buffer_ms, cur: None, next: None, sink, out: None,
                     paused: false, toggled: None, dlna: false, link: None, renderer: None, remote: None, shuffle: false, order: Vec::new(),
                     pipewire: false, gain_mode: Gain::Off, gain: 1.0, gain_info: String::new(),
                     volume: None, volume_check: Instant::now(),
@@ -266,6 +266,11 @@ fn placed(old: &[Arc<Track>], new: &[Arc<Track>], playing: i64) -> Option<Result
     Some(Err(old[at + 1..].iter().find_map(|t| index.get(&t.id).copied()).unwrap_or(new.len())))
 }
 
+/// Whether both are the same piece of the same file.
+fn same_audio(a: &Track, b: &Track) -> bool {
+    a.path == b.path && a.subtrack == b.subtrack && a.start == b.start && a.end == b.end
+}
+
 struct Engine {
     rx: Receiver<Cmd>,
     etx: Sender<Event>,
@@ -275,7 +280,10 @@ struct Engine {
     /// The HDMI device and the bitstreams it accepts, kept while another output is chosen.
     hdmi: (String, Vec<String>),
     buffer_ms: u32,
-    cur: Option<(usize, Stream)>,
+    cur: Option<(usize, Ahead)>,
+    /// The track that comes next, opened while the end of the current one is still to be heard: opening
+    /// one can take longer than the device's buffer lasts.
+    next: Option<(Arc<Track>, Opening)>,
     /// Compressed formats the sink accepts as a bitstream.
     sink: Vec<String>,
     out: Option<DeviceOut>,
@@ -936,6 +944,7 @@ impl Engine {
 
     fn stop(&mut self, discard: bool) {
         self.cur = None;
+        self.next = None;
         self.paused = false;
         if let Some(mut o) = self.out.take() {
             if discard {
@@ -951,10 +960,16 @@ impl Engine {
     /// letting it play out (natural track transition).
     fn start(&mut self, mut idx: usize, discard: bool) {
         self.gone.set(false);
+        // Its decoding would slow down the next one's.
+        self.cur = None;
         loop {
             let track = self.queue.lock().unwrap().get(idx).cloned();
             let Some(track) = track else { return self.stop(discard) };
-            let dec = match Stream::open(&track, &self.sink) {
+            let opening = match self.next.take() {
+                Some((t, opening)) if same_audio(&t, &track) => Ok(opening),
+                _ => Ahead::begin(&track, &self.sink),
+            };
+            let dec = match opening.and_then(Opening::finish) {
                 Ok(d) => d,
                 Err(e) => {
                     self.emit(Event::Error(format!("{e:#}")));
@@ -1007,6 +1022,17 @@ impl Engine {
         }
     }
 
+    /// Opens the track after the current one, once that is decoded to its end.
+    fn prepare_next(&mut self) {
+        let Some((idx, dec)) = self.cur.as_ref() else { return };
+        if self.next.is_some() || !dec.ended() {
+            return;
+        }
+        let idx = self.following(*idx);
+        let track = self.queue.lock().unwrap().get(idx).cloned();
+        self.next = track.and_then(|t| Some((t.clone(), Ahead::begin(&t, &self.sink).ok()?)));
+    }
+
     fn handle(&mut self, cmd: Cmd) {
         if let Cmd::PhoneTarget { client, quality } = cmd {
             let changed = client != self.phone_client || quality != self.phone_quality;
@@ -1023,6 +1049,8 @@ impl Engine {
             return self.phone_report(&client, gen, position, state);
         }
         if let Cmd::Current(i) | Cmd::Gone(i) = cmd {
+            // Another track may come next now.
+            self.next = None;
             let playing = self.cur.is_some() || self.remote.is_some() || self.phone_now.is_some();
             self.gone.set(playing && matches!(cmd, Cmd::Gone(_)));
             if let Some(n) = self.phone_now.as_mut() {
@@ -1125,6 +1153,7 @@ impl Engine {
         if let Cmd::Shuffle(on) = cmd {
             self.shuffle = on;
             self.order.clear();
+            self.next = None;
             if self.remote.is_some() {
                 // The renderer already holds the old "next" track; queue the new choice.
                 self.remote_queue_next();
@@ -1245,6 +1274,7 @@ impl Engine {
                     let out = self.out.as_ref().unwrap();
                     let pos = chunk.pos + frames as f64 / out.fmt.rate as f64 - out.delay_secs();
                     self.emit(Event::Position(pos.max(0.0)));
+                    self.prepare_next();
                 }
                 Ok(None) => {
                     let next = self.following(idx);

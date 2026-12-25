@@ -1,3 +1,6 @@
+#![cfg_attr(target_arch = "arm", feature(stdarch_arm_neon_intrinsics))]
+
+mod ahead;
 mod atmos;
 mod art;
 mod bluray;
@@ -9,6 +12,7 @@ mod db;
 mod decode;
 mod dlna;
 mod dsdpad;
+mod dsdpcm;
 mod dsdsrc;
 mod dst;
 mod dts;
@@ -45,6 +49,7 @@ mod scan;
 mod smb;
 mod sort;
 mod spdif;
+mod spread;
 mod tags;
 mod titlefmt;
 mod track;

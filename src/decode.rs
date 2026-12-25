@@ -3,6 +3,7 @@
 //! in i32); only float-output codecs (lossy formats, DSD) are converted, and PCM above a rate
 //! limit (for DLNA).
 
+use crate::dsdpcm::{DsdPcm, Layout};
 use crate::dvda;
 use crate::flacsrc::Flac;
 use crate::sacd::{self, Frame, FrameReader};
@@ -59,7 +60,7 @@ pub fn tpdf24(v: i32, state: &mut u64) -> i32 {
 const DITHER_SEED: u64 = 0x2545_f491_4f6c_dd1d;
 
 /// Sample-rate reducer (SoX engine via libswresample) producing 24-bit samples in i32.
-struct Resampler {
+pub struct Resampler {
     swr: *mut ff::ffi::SwrContext,
     ch: usize,
     /// Linear gain (1.0 except for the optional DSD level adjustment).
@@ -73,7 +74,7 @@ impl Resampler {
     /// SoX resampler at its highest precision (28-bit, "very high quality" linear-phase
     /// filter); FFmpeg's own resampler only if this build lacks it. `dither` adds TPDF dither
     /// to the 24-bit result (used for PCM; DSD's own ultrasonic noise makes it redundant).
-    unsafe fn new(f: *const ff::ffi::AVFrame, out_rate: u32, gain: f64, dither: bool) -> Result<Self> {
+    pub unsafe fn new(f: *const ff::ffi::AVFrame, out_rate: u32, gain: f64, dither: bool) -> Result<Self> {
         let mut r = match Self::build(f, out_rate, gain, true) {
             Ok(r) => r,
             Err(_) => Self::build(f, out_rate, gain, false)?,
@@ -86,7 +87,7 @@ impl Resampler {
 
     /// Start afresh (after a seek): an empty filter, and the dither from its first state. The
     /// rates and formats stay, so no frame is needed to set them up again.
-    unsafe fn reset(&mut self) -> Result<()> {
+    pub unsafe fn reset(&mut self) -> Result<()> {
         ff::ffi::swr_close(self.swr);
         if ff::ffi::swr_init(self.swr) < 0 {
             return Err(anyhow!("cannot set up sample rate conversion"));
@@ -123,7 +124,7 @@ impl Resampler {
     }
 
     /// Convert one decoded frame, or drain the filter tail when `f` is null.
-    unsafe fn run(&mut self, f: *const ff::ffi::AVFrame) -> Vec<i32> {
+    pub unsafe fn run(&mut self, f: *const ff::ffi::AVFrame) -> Vec<i32> {
         let n = if f.is_null() { 0 } else { (*f).nb_samples };
         let cap = ff::ffi::swr_get_out_samples(self.swr, n).max(0);
         let mut out = vec![0i32; cap as usize * self.ch];
@@ -290,8 +291,12 @@ impl Diag {
 pub struct Decoder {
     src: Source,
     diag: Diag,
-    /// Absent when the source has its own decoder.
+    /// Absent when the source has its own decoder, and for DSD.
     dec: Option<ff::decoder::Audio>,
+    /// What makes PCM of DSD.
+    dsd: Option<Box<DsdPcm>>,
+    /// Why DSD could not be read any further, for when what came before it has been delivered.
+    failed: Option<anyhow::Error>,
     frame: ff::frame::Audio,
     resampler: Option<Resampler>,
     /// Audio decoded but not yet delivered.
@@ -449,6 +454,8 @@ impl Decoder {
             src: Source::DtsPcm { inner: Box::new(d), buf: bytes, spacing },
             diag: Diag::new(path, subtrack),
             dec: Some(dec),
+            dsd: None,
+            failed: None,
             frame: ff::frame::Audio::empty(),
             resampler: None,
             pending: VecDeque::new(),
@@ -513,18 +520,29 @@ impl Decoder {
             }
             Ok(ctx.decoder().audio()?)
         };
+        let limited = |rate: u32| max_rate.map_or(rate, |m| under(rate, m));
+        // DSD's conversion, at a rate in bytes a second.
+        let from_dsd = |layout: Layout, rate: u32, channels: usize| -> Result<Option<Box<DsdPcm>>> {
+            let out = limited(if rate >= 352800 { dsd_pcm_rate(rate) } else { rate });
+            Ok(Some(Box::new(DsdPcm::new(layout, channels, rate, out, 10f64.powf(crate::config::DSD_GAIN_DB / 20.0))?)))
+        };
+        let mut dsd = None;
         let sacd = if is_iso(path) { sacd::Image::open(path).ok() } else { None };
         let (src, dec, codec) = if let Some(w) = packed_dsd {
-            let dec = raw_decoder(ff::codec::Id::DSD_MSBF, w.fmt.rate, w.fmt.channels)?;
+            dsd = from_dsd(Layout::PLAIN, w.fmt.rate, w.fmt.channels as usize)?;
             layout = Some((w.fmt.chmap.clone(), None));
             expected = w.duration();
-            (Source::WavPackDsd(w), dec, "wavpack".to_string())
+            (Source::WavPackDsd(w), None, "wavpack".to_string())
         } else if let Some(mut image) = sacd {
             let disc = image.disc()?;
             let (area, track) = disc.locate(subtrack)?;
             let own_dst = (area.dst && std::env::var("BARFOO_FFMPEG_DST").is_err()).then(|| OwnDst::new(area.channels as usize, area.dsd_rate / 8));
-            let id = if area.dst && own_dst.is_none() { ff::codec::Id::DST } else { ff::codec::Id::DSD_MSBF };
-            let dec = raw_decoder(id, area.dsd_rate / 8, area.channels)?;
+            let dec = if area.dst && own_dst.is_none() {
+                Some(raw_decoder(ff::codec::Id::DST, area.dsd_rate / 8, area.channels)?)
+            } else {
+                dsd = from_dsd(Layout::PLAIN, area.dsd_rate / 8, area.channels as usize)?;
+                None
+            };
             let reader = FrameReader::new(path, area, track.start_lsn)?;
             expected = Some(track.frames as f64 / sacd::FRAMES_PER_SEC as f64);
             let src = Source::Sacd { reader, held: None, track: track.clone(), first_lsn: area.first_lsn, own_dst };
@@ -535,8 +553,8 @@ impl Decoder {
                 6 => &[0, 1, 2, 3, 4, 5],
                 _ => &[],
             };
-            if !order.is_empty() {
-                layout = Some((order.to_vec(), None));
+            if !order.is_empty() || dsd.is_some() {
+                layout = Some((if order.is_empty() { (0..area.channels as i32).collect() } else { order.to_vec() }, None));
             }
             (src, dec, if area.dst { "dst" } else { "dsd" }.to_string())
         } else if crate::bluray::is_bluray(path) {
@@ -568,7 +586,7 @@ impl Decoder {
             }
             let codec = ctx.id().name().to_string();
             let dec = ctx.decoder().audio()?;
-            (Source::File { ictx, stream, tb, start, bd: Some(Box::new(seeker)) }, dec, codec)
+            (Source::File { ictx, stream, tb, start, bd: Some(Box::new(seeker)) }, Some(dec), codec)
         } else if is_iso(path) {
             let titles = dvda::open_disc(path)?;
             let (ts, tn, track) = (subtrack / 10000, subtrack / 100 % 100, (subtrack % 100) as usize);
@@ -589,7 +607,7 @@ impl Decoder {
                 duration: info.pts_len as f64 / 90000.0,
             };
             expected = Some(info.pts_len as f64 / 90000.0);
-            (src, dec, "pcm".to_string())
+            (src, Some(dec), "pcm".to_string())
         } else {
             let (mut ictx, mut stream) = match input {
                 Some(i) => i,
@@ -613,21 +631,20 @@ impl Decoder {
             let st = ictx.stream(stream).unwrap();
             let tb = f64::from(st.time_base());
             let start = start_of(&st);
-            let mut ctx = ff::codec::context::Context::from_parameters(st.parameters())?;
+            let ctx = ff::codec::context::Context::from_parameters(st.parameters())?;
             let codec = ctx.id().name().to_string();
             // SAFETY: the context is open, and only read.
             let (rate, channels) = unsafe { ((*ctx.as_ptr()).sample_rate as u32, (*ctx.as_ptr()).ch_layout.nb_channels as usize) };
             // DFF's; FFmpeg's decoder only knows frames in one segment.
             let dst = ctx.id() == ff::codec::Id::DST && rate > 0 && (1..=6).contains(&channels) && std::env::var("BARFOO_FFMPEG_DST").is_err();
-            if dst {
-                // SAFETY: the parameters are the stream's own, but for the codec.
-                unsafe {
-                    let mut par = st.parameters();
-                    (*par.as_mut_ptr()).codec_id = ff::codec::Id::DSD_MSBF.into();
-                    ctx = ff::codec::context::Context::from_parameters(par)?;
-                }
+            let plain = if dst { Some(Layout::PLAIN) } else { Layout::of(ctx.id()) };
+            if let Some(how) = plain {
+                dsd = from_dsd(how, rate, channels)?;
+                // SAFETY: as above.
+                let order = (0..channels as u32).map(|i| unsafe { ff::ffi::av_channel_layout_channel_from_index(&(*ctx.as_ptr()).ch_layout, i) } as i32);
+                layout = Some((order.collect(), None));
             }
-            let dec = ctx.decoder().audio()?;
+            let dec = if dsd.is_some() { None } else { Some(ctx.decoder().audio()?) };
             if dst {
                 let dst = OwnDst::new(channels, rate);
                 (Source::DstFile { ictx, stream, tb, start, dst, times: Default::default() }, dec, codec)
@@ -638,7 +655,9 @@ impl Decoder {
         let mut d = Decoder {
             src,
             diag: Diag { expected, ..Diag::new(path, subtrack) },
-            dec: Some(dec),
+            dec,
+            dsd,
+            failed: None,
             frame: ff::frame::Audio::empty(),
             resampler: None,
             pending: VecDeque::new(),
@@ -654,47 +673,25 @@ impl Decoder {
             fmt: PcmFormat { rate: 0, channels: 0, bits: 0, chmap: vec![], spdif: None },
             codec,
         };
-        let limited = |rate: u32| max_rate.map_or(rate, |m| under(rate, m));
+        if let Some(dsd) = &d.dsd {
+            let bits = if dsd.out_rate == dsd.rate { 32 } else { 24 };
+            let chmap = layout.take().map(|l| l.0).unwrap_or_default();
+            d.fmt = PcmFormat { rate: dsd.out_rate, channels: dsd.channels() as u16, bits, chmap, spdif: None };
+        }
         // SACD output is always decimated, so its rate is known before decoding.
         if let Source::Sacd { .. } = &d.src {
-            d.fmt.rate = limited(dsd_pcm_rate(d.dec.as_ref().map_or(0, |c| unsafe { (*c.as_ptr()).sample_rate }) as u32));
+            if let Some(dec) = &d.dec {
+                d.fmt.rate = limited(dsd_pcm_rate(unsafe { (*dec.as_ptr()).sample_rate } as u32));
+            }
             d.sacd_seek(0)?;
         }
         // The real output format is only reliable after the first decoded frame.
         if !d.pull()? {
             return Err(anyhow!("no decodable audio in {path}"));
         }
-        unsafe {
-            let f = d.frame.as_ptr();
-            let raw_bits = d.dec.as_ref().map_or(0, |c| (*c.as_ptr()).bits_per_raw_sample);
-            let float = matches!(d.frame.format(), Sample::F32(_) | Sample::F64(_));
-            let mut rate = (*f).sample_rate as u32;
-            let mut bits = match d.frame.format() {
-                Sample::I16(_) | Sample::U8(_) => 16,
-                Sample::I32(_) if raw_bits > 0 => round_bits(raw_bits),
-                _ => 32,
-            };
-            if float && rate >= 352800 {
-                rate = limited(dsd_pcm_rate(rate));
-                bits = 24;
-                d.resampler = Some(Resampler::new(f, rate, 10f64.powf(crate::config::DSD_GAIN_DB / 20.0), false)?);
-            } else if limited(rate) != rate {
-                rate = limited(rate);
-                bits = 24;
-                d.resampler = Some(Resampler::new(f, rate, 1.0, true)?);
-            }
-            let ch = (*f).ch_layout.nb_channels as u32;
-            let chmap = match layout {
-                Some((order, forced)) if order.len() == ch as usize => {
-                    // Resampled audio is 24-bit, whatever the source was.
-                    bits = forced.filter(|_| d.resampler.is_none()).unwrap_or(bits);
-                    order
-                }
-                _ => (0..ch)
-                    .map(|i| ff::ffi::av_channel_layout_channel_from_index(&(*f).ch_layout, i) as i32)
-                    .collect(),
-            };
-            d.fmt = PcmFormat { rate, channels: ch as u16, bits, chmap, spdif: None };
+        if d.dsd.is_none() {
+            // SAFETY: `pull` left a frame.
+            unsafe { d.format_of_frame(layout, limited)? };
         }
         let first = d.produce();
         d.pending.push_back(first);
@@ -702,6 +699,54 @@ impl Decoder {
             d.set_range(from, to)?;
         }
         Ok(d)
+    }
+
+    /// Takes the output's format from the first frame decoded by FFmpeg.
+    unsafe fn format_of_frame(&mut self, layout: Option<(Vec<i32>, Option<u8>)>, limited: impl Fn(u32) -> u32) -> Result<()> {
+        let d = self;
+        let f = d.frame.as_ptr();
+        let raw_bits = d.dec.as_ref().map_or(0, |c| (*c.as_ptr()).bits_per_raw_sample);
+        let float = matches!(d.frame.format(), Sample::F32(_) | Sample::F64(_));
+        let mut rate = (*f).sample_rate as u32;
+        let mut bits = match d.frame.format() {
+            Sample::I16(_) | Sample::U8(_) => 16,
+            Sample::I32(_) if raw_bits > 0 => round_bits(raw_bits),
+            _ => 32,
+        };
+        if float && rate >= 352800 {
+            rate = limited(dsd_pcm_rate(rate));
+            bits = 24;
+            d.resampler = Some(Resampler::new(f, rate, 10f64.powf(crate::config::DSD_GAIN_DB / 20.0), false)?);
+        } else if limited(rate) != rate {
+            rate = limited(rate);
+            bits = 24;
+            d.resampler = Some(Resampler::new(f, rate, 1.0, true)?);
+        }
+        let ch = (*f).ch_layout.nb_channels as u32;
+        let chmap = match layout {
+            Some((order, forced)) if order.len() == ch as usize => {
+                // Resampled audio is 24-bit, whatever the source was.
+                bits = forced.filter(|_| d.resampler.is_none()).unwrap_or(bits);
+                order
+            }
+            _ => (0..ch)
+                .map(|i| ff::ffi::av_channel_layout_channel_from_index(&(*f).ch_layout, i) as i32)
+                .collect(),
+        };
+        d.fmt = PcmFormat { rate, channels: ch as u16, bits, chmap, spdif: None };
+        Ok(())
+    }
+
+    /// Use this many threads for what is heavy: DSD, and unpacking it. What comes out stays the same.
+    pub fn spread(&mut self, threads: usize) {
+        if let Some(dsd) = self.dsd.as_mut() {
+            dsd.spread(threads);
+        }
+        match &mut self.src {
+            Source::Sacd { own_dst: Some(dst), .. } | Source::DstFile { dst, .. } => dst.frames.spread(threads),
+            Source::WavPackDsd(w) => w.spread(threads),
+            _ => {}
+        }
     }
 
     /// The native decoders deliver interleaved, left-justified PCM.
@@ -719,6 +764,8 @@ impl Decoder {
             fmt,
             src,
             dec: None,
+            dsd: None,
+            failed: None,
             frame: ff::frame::Audio::empty(),
             resampler: None,
             pending: VecDeque::new(),
@@ -815,6 +862,11 @@ impl Decoder {
             };
         }
         native!(Flac, WavPack, Mlp, Dts);
+        if let Some(mut dsd) = self.dsd.take() {
+            let got = self.pull_dsd(&mut dsd);
+            self.dsd = Some(dsd);
+            return got;
+        }
         let Some(dec) = self.dec.as_mut() else { return Ok(false) };
         let mut pkt = ff::Packet::empty();
         // Times the decoder failed to give a frame since the last good one (a good frame
@@ -859,48 +911,8 @@ impl Decoder {
                     }
                     Err(e) => return Err(e.into()),
                 },
-                Source::DstFile { ictx, stream, dst, times, .. } => {
-                    let read = || loop {
-                        match pkt.read(ictx) {
-                            Ok(()) if pkt.stream() == *stream => {
-                                times.push_back(pkt.pts());
-                                return Ok(Some(pkt.data().unwrap_or(&[]).to_vec()));
-                            }
-                            Ok(()) => {}
-                            Err(ff::Error::Eof) => return Ok(None),
-                            Err(e) => return Err(e.into()),
-                        }
-                    };
-                    match dst.next(read)? {
-                        Some(dsd) => {
-                            let dsd = dsd.unwrap_or_else(|_| {
-                                self.diag.damaged(self.pos);
-                                vec![0x69; dst.frames.frame_bytes()]
-                            });
-                            let mut plain = ff::Packet::copy(&dsd);
-                            plain.set_pts(times.pop_front().flatten());
-                            let _ = dec.send_packet(&plain);
-                        }
-                        None => {
-                            let _ = dec.send_eof();
-                            self.eof_sent = true;
-                        }
-                    }
-                }
-                // Native sources were handled above.
-                Source::Flac(_) | Source::WavPack(_) | Source::Mlp(_) | Source::Dts(_) => return Ok(false),
-                Source::WavPackDsd(w) => {
-                    let got = w.read();
-                    for at in w.damage() {
-                        self.diag.damaged(at);
-                    }
-                    if got? {
-                        let _ = dec.send_packet(&ff::Packet::copy(&w.dsd));
-                    } else {
-                        let _ = dec.send_eof();
-                        self.eof_sent = true;
-                    }
-                }
+                // Handled above.
+                Source::Flac(_) | Source::WavPack(_) | Source::Mlp(_) | Source::Dts(_) | Source::WavPackDsd(_) | Source::DstFile { .. } => return Ok(false),
                 Source::DtsPcm { inner, buf, spacing } => {
                     // Top up to one whole frame, aligned on a sync word.
                     let mut ended = false;
@@ -946,34 +958,97 @@ impl Decoder {
                         self.eof_sent = true;
                     }
                 },
-                Source::Sacd { reader, held, own_dst, .. } => {
-                    let mut next = || match held.take() {
-                        Some(f) => Ok(Some(f)),
-                        None => reader.next(),
-                    };
-                    let packet = match own_dst {
-                        Some(dst) => match dst.next(|| Ok(next()?.map(|f| f.data)))? {
-                            Some(Ok(dsd)) => Some(dsd),
-                            Some(Err(_)) => {
-                                // Silence for a DST frame that won't unpack, counted.
-                                self.diag.damaged(self.pos);
-                                Some(vec![0x69; dst.frames.frame_bytes()])
-                            }
-                            None => None,
-                        },
-                        None => next()?.map(|f| f.data),
-                    };
-                    match packet {
-                        Some(data) => {
-                            let _ = dec.send_packet(&ff::Packet::copy(&data));
-                        }
-                        None => {
-                            let _ = dec.send_eof();
-                            self.eof_sent = true;
-                        }
+                // DST, for FFmpeg's decoder.
+                Source::Sacd { reader, held, .. } => match held.take().map_or_else(|| reader.next(), |f| Ok(Some(f)))? {
+                    Some(f) => {
+                        let _ = dec.send_packet(&ff::Packet::copy(&f.data));
                     }
+                    None => {
+                        let _ = dec.send_eof();
+                        self.eof_sent = true;
+                    }
+                },
+            }
+        }
+    }
+
+    /// Reads as much DSD as it is best to convert at once. Returns false at the end.
+    fn pull_dsd(&mut self, dsd: &mut DsdPcm) -> Result<bool> {
+        if let Some(e) = self.failed.take() {
+            return Err(e);
+        }
+        let mut bytes = 0;
+        while !self.eof_sent && (bytes == 0 || bytes < dsd.at_once()) {
+            let at = self.pos + bytes as f64 / (dsd.rate as f64 * dsd.channels() as f64);
+            match self.dsd_packet(at) {
+                Ok(Some((packet, time))) => {
+                    self.diag.settling = false;
+                    if bytes == 0 && self.resync {
+                        if let (Source::File { tb, start, .. } | Source::DstFile { tb, start, .. }, Some(pts)) = (&self.src, time) {
+                            self.pos = (pts as f64 * tb - start).max(0.0);
+                        }
+                        self.resync = false;
+                    }
+                    bytes += packet.len();
+                    dsd.packets.push(packet);
+                }
+                Ok(None) => self.eof_sent = true,
+                Err(e) if bytes == 0 => return Err(e),
+                Err(e) => {
+                    self.failed = Some(e);
+                    break;
                 }
             }
+        }
+        Ok(bytes > 0)
+    }
+
+    /// The next packet of plain DSD and its time, where the source gives one. `at`: where it falls, for
+    /// the log.
+    fn dsd_packet(&mut self, at: f64) -> Result<Option<(Vec<u8>, Option<i64>)>> {
+        /// DSD that won't unpack is silence, and counted.
+        fn or_silence(unpacked: Result<Vec<u8>>, dst: &OwnDst, diag: &mut Diag, at: f64) -> Vec<u8> {
+            unpacked.unwrap_or_else(|_| {
+                diag.damaged(at);
+                vec![crate::wavpack::DSD_SILENCE; dst.frames.frame_bytes()]
+            })
+        }
+        let mut pkt = ff::Packet::empty();
+        // The file's next packet.
+        let mut packet = |ictx: &mut ff::format::context::Input, stream: usize| loop {
+            match pkt.read(ictx) {
+                Ok(()) if pkt.stream() == stream => return Ok(Some((pkt.data().unwrap_or(&[]).to_vec(), pkt.pts()))),
+                Ok(()) => {}
+                Err(ff::Error::Eof) => return Ok(None),
+                Err(e) => return Err(e.into()),
+            }
+        };
+        match &mut self.src {
+            Source::File { ictx, stream, .. } => packet(ictx, *stream),
+            Source::DstFile { ictx, stream, dst, times, .. } => {
+                let read = || {
+                    Ok(packet(ictx, *stream)?.map(|(data, time)| {
+                        times.push_back(time);
+                        data
+                    }))
+                };
+                let unpacked = dst.next(read)?;
+                Ok(unpacked.map(|u| (or_silence(u, dst, &mut self.diag, at), times.pop_front().flatten())))
+            }
+            Source::Sacd { reader, held, own_dst, .. } => {
+                let mut read = || Ok(held.take().map_or_else(|| reader.next(), |f| Ok(Some(f)))?.map(|f| f.data));
+                let Some(dst) = own_dst else { return Ok(read()?.map(|d| (d, None))) };
+                let unpacked = dst.next(read)?;
+                Ok(unpacked.map(|u| (or_silence(u, dst, &mut self.diag, at), None)))
+            }
+            Source::WavPackDsd(w) => {
+                let got = w.read();
+                for at in w.damage() {
+                    self.diag.damaged(at);
+                }
+                Ok(got?.then(|| (w.dsd.clone(), None)))
+            }
+            _ => Ok(None),
         }
     }
 
@@ -996,12 +1071,15 @@ impl Decoder {
                 None => data,
             };
         }
+        if let Some(dsd) = self.dsd.as_mut() {
+            return dsd.convert();
+        }
         // Position from the frame's own timestamp after a seek, and on every frame until the
         // seek target is reached: a decoder finding its feet after a jump can drop or hold
         // frames, so counted samples alone drift. Not so with a resampler, whose output comes
         // later than its input.
         if self.resync || self.trim_to.is_some() && self.resampler.is_none() {
-            if let (Source::File { tb, start, .. } | Source::DstFile { tb, start, .. }, Some(pts)) = (&self.src, self.frame.pts()) {
+            if let (Source::File { tb, start, .. }, Some(pts)) = (&self.src, self.frame.pts()) {
                 self.pos = (pts as f64 * tb - start).max(0.0);
             }
             self.resync = false;
@@ -1087,6 +1165,9 @@ impl Decoder {
                 d
             } else if self.pull()? {
                 self.produce()
+            } else if let (false, Some(dsd)) = (self.flushed, self.dsd.as_mut()) {
+                self.flushed = true;
+                dsd.rest()
             } else if let (false, Some(r)) = (self.flushed, self.resampler.as_mut()) {
                 self.flushed = true;
                 unsafe { r.run(std::ptr::null()) }
@@ -1219,6 +1300,10 @@ impl Decoder {
         if let Some(dec) = self.dec.as_mut() {
             dec.flush();
         }
+        if let Some(dsd) = self.dsd.as_mut() {
+            dsd.reset()?;
+        }
+        self.failed = None;
         self.diag.settling = true;
         self.pending.clear();
         self.eof_sent = false;
@@ -1297,6 +1382,12 @@ impl Stream {
         match self {
             Stream::Pcm(d) => &d.codec,
             Stream::Spdif(s) => &s.codec,
+        }
+    }
+    /// See `Decoder::spread`.
+    pub fn spread(&mut self, threads: usize) {
+        if let Stream::Pcm(d) = self {
+            d.spread(threads);
         }
     }
     pub fn next(&mut self) -> Result<Option<Chunk>> {

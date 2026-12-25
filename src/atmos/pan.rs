@@ -41,7 +41,7 @@ fn quarter(part: f32) -> f32 {
     1.0 + x * (-1.233_700_5 + x * (0.253_669_35 + x * (-0.020_862_743 + x * (0.000_917_771_66 - x * 0.000_023_838_678))))
 }
 
-#[cfg(any(test, not(target_arch = "aarch64")))]
+#[cfg(any(test, not(any(target_arch = "aarch64", target_arch = "arm"))))]
 /// Powers of two for exponents up to 0, all at once. What is too small to matter is 0.
 #[inline(always)]
 fn powers(v: &mut [f32; 8]) {
@@ -85,14 +85,14 @@ fn sums_of(tables: &[Table], grid: &[[f32; 8]], first: usize, at: f32, reach: f3
         // SAFETY: the processor has what it takes.
         return unsafe { x86::sums(tables, grid, first, at, reach, power, to) };
     }
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
     // SAFETY: vectors are always there.
     return unsafe { arm::sums(tables, grid, first, at, reach, power, to) };
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "arm")))]
     plain_sums(tables, grid, first, at, reach, power, to)
 }
 
-#[cfg(any(test, not(target_arch = "aarch64")))]
+#[cfg(any(test, not(any(target_arch = "aarch64", target_arch = "arm"))))]
 fn plain_sums(tables: &[Table], grid: &[[f32; 8]], first: usize, at: f32, reach: f32, power: f32, to: &mut [[f32; 3]; SPEAKERS]) {
     let mut weights = Eights([[0.0; 8]; GRID / 8]);
     for (to, grid) in weights.0.iter_mut().zip(grid) {
@@ -356,10 +356,10 @@ mod x86 {
     }
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
 mod arm {
     use super::*;
-    use std::arch::aarch64::*;
+    use crate::flac::neon::*;
 
     /// `powers`.
     #[inline]

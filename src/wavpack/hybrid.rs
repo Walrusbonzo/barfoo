@@ -77,12 +77,12 @@ impl Rate {
     }
     /// For assembly, which only does the usual kind: the bitrates, the second channel's first, and the
     /// levels.
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "arm"))]
     pub fn usual_parts(&self) -> ([i32; 2], [u32; 2]) {
         ([self.at[1], self.at[0]].map(|at| (at >> 16) as i32), self.channels.map(|c| c.slow))
     }
     /// The levels again, and the second channel's limit in case its sample is still to come.
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "arm"))]
     pub fn set_usual(&mut self, slow: [u32; 2], limit: u32) {
         for (c, slow) in self.channels.iter_mut().zip(slow) {
             c.slow = slow;
@@ -234,7 +234,11 @@ impl Words<'_> {
             };
         }
         #[cfg(target_arch = "aarch64")]
-        if super::arm::neon() {
+        let fast = super::arm::neon();
+        #[cfg(target_arch = "arm")]
+        let fast = super::arm32::usable();
+        #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
+        if fast {
             return match rest {
                 Some(rest) => self.read_hybrid_kind::<N, true, true>(rate, rest, frames, missing),
                 None => self.read_hybrid_kind::<N, false, true>(rate, &mut Self::none(), frames, missing),
@@ -264,13 +268,15 @@ impl Words<'_> {
         let (mut frames, mut missing) = (frames, missing);
         // How many samples of the next frame are there already.
         let mut have = 0;
-        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "arm"))]
         while USUAL && FAST && !frames.is_empty() {
             #[cfg(target_arch = "x86_64")]
             // SAFETY: `FAST` is only for processors that have what it needs.
             let (done, samples) = unsafe { super::x86::hybrid_frames::<N, REST>(&mut r, frames, missing) };
             #[cfg(target_arch = "aarch64")]
             let (done, samples) = super::arm::hybrid_frames::<N, REST>(&mut r, frames, missing);
+            #[cfg(target_arch = "arm")]
+            let (done, samples) = super::arm32::words::hybrid_frames::<N, REST>(&mut r, frames, missing);
             (frames, missing) = (&mut frames[done..], &mut missing[done..]);
             // Whatever stopped it, and a few frames more so as not to come back for each.
             let few = frames.len().min(8);

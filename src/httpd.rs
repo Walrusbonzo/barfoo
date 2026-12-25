@@ -588,6 +588,7 @@ fn serve(mut conn: TcpStream, items: &Items, fetched: &Ids, unreadable: &Ids) ->
             let mut dsd = crate::dsdpad::DsfStream::open_span(&track.path, track.subtrack, last)
                 .map_err(failed)?
                 .ok_or_else(|| failed(anyhow::anyhow!("not a native DSD source")))?;
+            dsd.spread(crate::spread::threads());
             let len = dsd.len();
             let Some((start, end)) = span(range, len) else { return unsatisfiable(&mut conn, len) };
             respond(&mut conn, "audio/dsd", range.is_some(), start, end, len)?;
@@ -619,6 +620,7 @@ fn serve(mut conn: TcpStream, items: &Items, fetched: &Ids, unreadable: &Ids) ->
         }
         Delivery::Wav(spec) => {
             let mut dec = wav_decoder(&track, spec).map_err(failed)?;
+            dec.spread(crate::spread::threads());
             let fmt = dec.fmt.clone();
             let in_ch = fmt.channels as usize;
             let mix = WavMix::new(&fmt, spec);

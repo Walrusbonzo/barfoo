@@ -9,7 +9,7 @@ use super::{Coder, High, HighReader, DECAY, DOWN, ONE, UP};
 /// How many blocks. With AVX-512 it could be sixteen, for a tenth less time.
 pub(super) const L: usize = 8;
 /// From how many it is faster than one after the other.
-pub(super) const WORTH: usize = if cfg!(target_arch = "x86_64") { 3 } else { 6 };
+pub(super) const WORTH: usize = if cfg!(target_arch = "aarch64") { 6 } else { 3 };
 
 /// Vectors of `L` 32-bit numbers.
 ///
@@ -339,7 +339,8 @@ pub(super) fn can() -> bool {
     #[cfg(target_arch = "x86_64")]
     return is_x86_feature_detected!("avx2") && is_x86_feature_detected!("bmi1") && is_x86_feature_detected!("bmi2") && is_x86_feature_detected!("lzcnt");
     #[cfg(not(target_arch = "x86_64"))]
-    return cfg!(target_arch = "aarch64");
+    // Of 32-bit ARM only builds for CPUs with NEON are meant.
+    return cfg!(any(target_arch = "aarch64", target_arch = "arm"));
 }
 
 /// Decodes the first `len` bytes of each channel of all blocks.
@@ -365,7 +366,9 @@ pub(super) fn read_high<const N: usize>(blocks: &mut [HighReader; L], outs: &mut
             read::<arm::Two, N>(blocks, outs, len)
         }
     }
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[cfg(target_arch = "arm")]
+    super::arm32::read::<N>(blocks, outs, len);
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "arm")))]
     let _ = (blocks, outs, len);
 }
 

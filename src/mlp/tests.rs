@@ -866,7 +866,7 @@ fn random_truehd_as_ffmpeg() {
 
 /// The assembly gives what the plain loops do: samples, errors and the encoder's check, on sound
 /// streams of every kind and on damaged ones.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "arm"))]
 #[test]
 fn assembly_as_the_plain_loops() {
     if fast::Fast::new().is_none() {
@@ -1244,6 +1244,7 @@ fn damaged_objects_are_survived() {
 }
 
 /// Objects come out the same by all ways, damaged streams that pass the checks included.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "arm"))]
 #[test]
 fn objects_by_all_ways() {
     if fast::Fast::new().is_none() {

@@ -19,6 +19,10 @@
 mod arm;
 #[cfg(target_arch = "aarch64")]
 use arm as asm;
+#[cfg(target_arch = "arm")]
+mod arm32;
+#[cfg(target_arch = "arm")]
+use arm32 as asm;
 #[cfg(target_arch = "x86_64")]
 mod many;
 #[cfg(target_arch = "x86_64")]
@@ -164,7 +168,7 @@ pub struct DstDecoder {
     /// Per filter: see `Rows`.
     rows: Vec<Rows>,
     /// Per probability table, likewise.
-    p_code: Vec<[u64; AC_HISMAX]>,
+    p_code: Vec<[Word; AC_HISMAX]>,
     work: Box<Work>,
     /// The frame being decoded, with `PADDING` after it.
     padded: Vec<u8>,
@@ -176,8 +180,8 @@ pub struct DstDecoder {
 
 /// The arithmetic decoder, as `Ac` has it, where a frame's bits start.
 struct Start {
-    a: u64,
-    v: u64,
+    a: Word,
+    v: Word,
     valid: u32,
     byte: usize,
 }
@@ -506,7 +510,7 @@ impl DstDecoder {
             22, 86, 54, 118, 14, 78, 46, 110, 30, 94, 62, 126, 4, 68, 36, 100, 20, 84, 52, 116, 12, 76, 44, 108, 28, 92, 60,
             124, 8, 72, 40, 104, 24, 88, 56, 120, 16, 80, 48, 112, 32, 96, 64, 128,
         ];
-        ac.bit((REVERSE7[((self.coef[0][0] as i32 + (1 << SIZE_PREDCOEF)) & 127) as usize] as u64) << AC_TOP);
+        ac.bit((REVERSE7[((self.coef[0][0] as i32 + (1 << SIZE_PREDCOEF)) & 127) as usize] as Word) << AC_TOP);
         Ok(Some(Start { a: ac.a, v: ac.v, valid: ac.valid, byte: ac.byte }))
     }
 
@@ -541,7 +545,7 @@ impl DstDecoder {
         for p in 0..self.ptables {
             let last = self.ptable_len[p] - 1;
             for (i, v) in self.p_code[p].iter_mut().enumerate() {
-                *v = (self.p_one[p][i.min(last)] as u64) << AC_TOP;
+                *v = (self.p_one[p][i.min(last)] as Word) << AC_TOP;
             }
         }
 
@@ -577,7 +581,7 @@ impl DstDecoder {
         bounds.dedup();
 
         /// A channel in its half-probability lead-in: every bit is coded with probability 128.
-        static HALF: [u64; AC_HISMAX] = [128 << AC_TOP; AC_HISMAX];
+        static HALF: [Word; AC_HISMAX] = [128 << AC_TOP; AC_HISMAX];
         let out = &mut out[..total];
         // The filter and the probability table (none: `HALF`) in each channel's block.
         let mut held = [(usize::MAX, None); MAX_CHANNELS];
@@ -623,44 +627,68 @@ impl DstDecoder {
     }
 }
 
-/// Decodes frames several at a time, which on some CPUs is much faster than one by one.
+/// Decodes frames several at a time, which on some CPUs is much faster than one by one, and can be done
+/// on several threads.
 pub struct DstFrames {
+    /// One for each thread.
+    workers: Vec<Worker>,
+    channels: usize,
+    frame_len: usize,
+}
+
+struct Worker {
     decoders: Vec<DstDecoder>,
     #[cfg(target_arch = "x86_64")]
     many: Option<many::Many>,
 }
 
+// SAFETY: the pointers in it are to its own memory, and each decoding sets them before it uses them.
+unsafe impl Send for Worker {}
+
 impl DstFrames {
     pub fn new(channels: usize, frame_len: usize) -> Self {
+        DstFrames { workers: vec![Worker::new(channels, frame_len)], channels, frame_len }
+    }
+
+    /// Use this many threads, where one doesn't already do several frames at once: such a CPU has no need.
+    pub fn spread(&mut self, threads: usize) {
+        if self.workers[0].decoders.len() == 1 {
+            self.workers.resize_with(threads.max(1), || Worker::new(self.channels, self.frame_len));
+        }
+    }
+
+    /// How many frames to give `decode` for the best speed.
+    pub fn at_once(&self) -> usize {
+        // Two for each thread, as they differ in how long they take.
+        if self.workers.len() > 1 { self.workers.len() * 2 } else { self.workers[0].decoders.len() }
+    }
+
+    pub fn frame_bytes(&self) -> usize {
+        self.workers[0].decoders[0].frame_bytes()
+    }
+
+    /// Decodes every one of `frames` as `DstDecoder::decode` would.
+    pub fn decode(&mut self, frames: &[impl AsRef<[u8]> + Sync]) -> Vec<Result<Vec<u8>>> {
+        let mut out: Vec<_> = frames.iter().map(|_| Ok(vec![0; self.frame_bytes()])).collect();
+        let lot = self.workers[0].decoders.len();
+        crate::spread::spread(&mut self.workers, frames.chunks(lot).zip(out.chunks_mut(lot)), |w, (frames, out)| w.decode_some(frames, out));
+        out
+    }
+}
+
+impl Worker {
+    fn new(channels: usize, frame_len: usize) -> Self {
         #[cfg(target_arch = "x86_64")]
         let many = if Tier::best() == Tier::Plain { None } else { many::Many::new() };
         #[cfg(target_arch = "x86_64")]
         let count = if many.is_some() { many::LANES } else { 1 };
         #[cfg(not(target_arch = "x86_64"))]
         let count = 1;
-        DstFrames {
+        Worker {
             decoders: (0..count).map(|_| DstDecoder::new(channels, frame_len)).collect(),
             #[cfg(target_arch = "x86_64")]
             many,
         }
-    }
-
-    /// How many frames to give `decode` for the best speed.
-    pub fn at_once(&self) -> usize {
-        self.decoders.len()
-    }
-
-    pub fn frame_bytes(&self) -> usize {
-        self.decoders[0].frame_bytes()
-    }
-
-    /// Decodes every one of `frames` as `DstDecoder::decode` would.
-    pub fn decode(&mut self, frames: &[impl AsRef<[u8]>]) -> Vec<Result<Vec<u8>>> {
-        let mut out: Vec<_> = frames.iter().map(|_| Ok(vec![0; self.frame_bytes()])).collect();
-        for (frames, out) in frames.chunks(self.decoders.len()).zip(out.chunks_mut(self.decoders.len())) {
-            self.decode_some(frames, out);
-        }
-        out
     }
 
     /// `decode` for no more than there are decoders.
@@ -698,19 +726,27 @@ impl DstFrames {
 
 /// Arithmetic decoder range width. Probabilities are 8 bits.
 const ABITS: u32 = 12;
-/// The decoder keeps its 12-bit numbers at the top of 64-bit words: shifted up by this much.
-const AC_TOP: u32 = 64 - ABITS;
+/// The decoder keeps its 12-bit numbers at the top of words: shifted up by this much.
+const AC_TOP: u32 = Word::BITS - ABITS;
+/// Those words: 32-bit CPUs need several instructions for one of 64, and are faster with more, smaller refills.
+#[cfg(target_pointer_width = "64")]
+type Word = u64;
+#[cfg(not(target_pointer_width = "64"))]
+type Word = u32;
+/// Half a word: what a refill adds.
+const HALF_WORD: u32 = Word::BITS / 2;
 
 /// Everything the bit loop keeps in memory for one channel, in one block, so that all of it is
 /// reached from one address and the loop needs few registers for addresses.
 #[derive(Clone, Copy)]
-#[repr(C, align(64))]
+#[cfg_attr(not(target_arch = "arm"), repr(C, align(64)))]
+#[cfg_attr(target_arch = "arm", repr(C, align(256)))]
 struct ChanWork {
     /// The filter's first sixteen coefficients as two lookup tables: table `k` is indexed
     /// by byte `k` of the newest bits.
     near: [[i16; 256]; 2],
     /// Probability of a prediction this far from zero being wrong, shifted up by `AC_TOP`.
-    p: [u64; AC_HISMAX],
+    p: [Word; AC_HISMAX],
     /// The filter's other coefficients, the one for the oldest bit first.
     far: [i16; FAR],
     /// Whether `sums` were worked out with this filter.
@@ -794,10 +830,10 @@ impl Work {
 #[derive(Clone, Copy)]
 struct Ac<'a> {
     /// Width of the current interval, shifted up by `AC_TOP`. Its top bit is always set.
-    a: u64,
+    a: Word,
     /// The code from the current position on: the twelve bits being compared at the top,
     /// those that follow below them.
-    v: u64,
+    v: Word,
     /// How many bits at the top of `v` are real; the rest are zero.
     valid: u32,
     data: &'a [u8],
@@ -805,37 +841,40 @@ struct Ac<'a> {
 }
 
 impl Ac<'_> {
-    /// Keep more than 32 real bits in `v`.
+    /// Keep more than half of `v` real bits.
     #[inline(always)]
     fn refill(&mut self) {
-        if self.valid <= 32 {
+        if self.valid <= HALF_WORD {
+            const BYTES: usize = HALF_WORD as usize / 8;
             // Nothing here may call out of the bit loop, or the loop's state could not all
             // stay in registers: so no panics and no functions.
-            let word = match self.data.get(self.byte..).and_then(|d| d.first_chunk::<4>()) {
-                Some(w) => u32::from_be_bytes(*w),
+            let mut word: Word = 0;
+            match self.data.get(self.byte..).and_then(|d| d.first_chunk::<BYTES>()) {
+                #[cfg(target_pointer_width = "64")]
+                Some(w) => word = u32::from_be_bytes(*w) as Word,
+                #[cfg(not(target_pointer_width = "64"))]
+                Some(w) => word = u16::from_be_bytes(*w) as Word,
                 // The end of the code: zeros stand in for the bytes past it.
                 None => {
-                    let mut word = 0;
-                    for i in 0..4 {
-                        word = (word << 8) | self.data.get(self.byte.wrapping_add(i)).copied().unwrap_or(0) as u32;
+                    for i in 0..BYTES {
+                        word = (word << 8) | self.data.get(self.byte.wrapping_add(i)).copied().unwrap_or(0) as Word;
                     }
-                    word
                 }
-            };
-            self.v |= (word as u64) << (32 - self.valid);
-            self.byte += 4;
-            self.valid += 32;
+            }
+            self.v |= word << (HALF_WORD - self.valid);
+            self.byte += BYTES;
+            self.valid += HALF_WORD;
         }
     }
 
     /// Decode one bit; `p` is the probability out of 256 that it is 0, shifted up by
     /// `AC_TOP`. Returns the bit.
     #[inline(always)]
-    fn bit(&mut self, p: u64) -> u32 {
+    fn bit(&mut self, p: Word) -> u32 {
         self.refill();
         let a = self.a;
         // The interval splits at its top four bits (rounded up by the fifth) times `p`.
-        let ap = ((a >> 60) | ((a >> 59) & 1)) * p;
+        let ap = ((a >> (Word::BITS - 4)) | ((a >> (Word::BITS - 5)) & 1)) * p;
         let h = a - ap;
         // The bit is 1 when the code falls below the split. Which side it falls on is close
         // to random, so no branch: one subtraction both compares and gives the code's new
@@ -904,8 +943,8 @@ enum Tier {
     /// Assembly for whole groups, with AVX2 and the bit-manipulation instructions.
     #[cfg(target_arch = "x86_64")]
     Avx2,
-    /// Assembly for whole groups, with NEON, which every 64-bit ARM CPU has.
-    #[cfg(target_arch = "aarch64")]
+    /// Assembly for whole groups, with NEON, which every 64-bit ARM CPU has, and those that 32-bit builds are for.
+    #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
     Neon,
 }
 
@@ -917,7 +956,7 @@ impl Tier {
         if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("bmi1") && is_x86_feature_detected!("bmi2") && is_x86_feature_detected!("lzcnt") {
             tiers.push(Tier::Avx2);
         }
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
         tiers.push(Tier::Neon);
         tiers.push(Tier::Plain);
         tiers
@@ -948,9 +987,9 @@ fn stretch<'a, const N: usize, const ASM: bool>(ac: Ac<'a>, work: &mut Work, row
     let mut near: [u32; N] = work.near[..N].try_into().unwrap();
     // The version in Rust and some of the others keep all the sums up to date with `Rows`. The
     // rest work out a few whole ones ahead of each group, and leave them behind for the next.
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "arm"))]
     let rows_kept = !ASM || asm::KEEPS_SUMS;
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "arm")))]
     let rows_kept = true;
     macro_rules! whole_sums {
         () => {
@@ -1048,18 +1087,18 @@ fn stretch<'a, const N: usize, const ASM: bool>(ac: Ac<'a>, work: &mut Work, row
             at = 0;
         }
         if at % GROUP == 0 && end - bit_nr >= GROUP {
-            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "arm"))]
             if ASM && N >= asm::MIN_CHANNELS && ac.byte + asm::MARGIN <= ac.data.len() {
                 // As many whole groups as the stretch and the window have, in assembly.
                 let groups = (end - bit_nr).min(WINDOW - at) / GROUP;
-                if ac.valid == 64 {
-                    // It wants the count below 64: give back the last byte, which stays in
+                if ac.valid == Word::BITS {
+                    // It wants the count below that: give back the last byte, which stays in
                     // `v` and is put there again.
                     ac.valid -= 8;
                     ac.byte -= 1;
                 }
                 let code = ac.data.as_ptr().expose_provenance();
-                (work.a, work.v, work.valid) = (ac.a, ac.v, ac.valid as u64);
+                (work.a, work.v, work.valid) = (ac.a as u64, ac.v as u64, ac.valid as u64);
                 (work.next, work.last) = (code + ac.byte, code + ac.data.len() - asm::MARGIN);
                 work.out = out[(bit_nr >> 3) * N..].as_mut_ptr().expose_provenance();
                 (work.at, work.groups) = (at as u64, groups as u64);
@@ -1068,7 +1107,7 @@ fn stretch<'a, const N: usize, const ASM: bool>(ac: Ac<'a>, work: &mut Work, row
                 // window, and inside `out` by the assertion above. `next` is at or before
                 // `last`, which has `MARGIN` bytes after it. `rows` are those of the filters.
                 unsafe { asm::decode_groups::<N>(work) };
-                (ac.a, ac.v, ac.valid, ac.byte) = (work.a, work.v, work.valid as u32, work.next - code);
+                (ac.a, ac.v, ac.valid, ac.byte) = (work.a as Word, work.v as Word, work.valid as u32, work.next - code);
                 near.copy_from_slice(&work.near[..N]);
                 // Near the end of the code it can stop early.
                 let done = groups - work.groups as usize;
@@ -1320,7 +1359,7 @@ pub(crate) mod tests {
             let mut one = DstDecoder::new(channels, frame_len);
             let mut together = [DstFrames::new(channels, frame_len), DstFrames::new(channels, frame_len)];
             #[cfg(target_arch = "x86_64")]
-            if let Some(many) = &mut together[1].many {
+            if let Some(many) = &mut together[1].workers[0].many {
                 many.wide = false;
             }
             let mut refused = 0;

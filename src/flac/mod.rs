@@ -14,9 +14,13 @@ mod crc;
 mod error;
 pub mod format;
 mod md5;
+#[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
+pub(crate) mod neon;
 
 // Decoder side.
 mod bitreader;
+#[cfg(target_arch = "arm")]
+mod rice32;
 pub mod decoder;
 mod metadata_read;
 

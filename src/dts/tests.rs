@@ -114,7 +114,7 @@ impl Rng {
 
     /// One of `from` to `to`.
     fn from(&mut self, from: usize, to: usize) -> usize {
-        from + (self.next() >> 16) as usize % (to - from + 1)
+        from + ((self.next() >> 16) % (to - from + 1) as u64) as usize
     }
 
     fn one_in(&mut self, n: usize) -> bool {

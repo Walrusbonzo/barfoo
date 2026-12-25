@@ -13,6 +13,8 @@ mod vector;
 mod arm;
 #[cfg(target_arch = "aarch64")]
 use arm as assembly;
+#[cfg(target_arch = "arm")]
+mod arm32;
 #[cfg(target_arch = "x86_64")]
 mod x86;
 #[cfg(target_arch = "x86_64")]
@@ -88,10 +90,21 @@ impl<'a> Reader<'a> {
     #[inline(always)]
     fn settle(&mut self) {
         let bits = agreed(self.low, self.range);
-        // The value is given from the range's start, so what is shifted out of both is 0.
-        self.value = ((((self.value as u64) << 32 | self.ahead() as u64) << bits) >> 32) as u32;
-        self.low = ((self.low as u64) << bits) as u32;
-        self.range = (((self.range as u64) << bits) | ((1u64 << bits) - 1)) as u32;
+        // Shifts of 64 bits are several instructions there. In halves, as all 32 bits may go.
+        #[cfg(not(target_pointer_width = "64"))]
+        {
+            let half = bits / 2;
+            self.value = self.value << half << half | if bits > 0 { self.ahead() >> (32 - bits) } else { 0 };
+            self.low = self.low << half << half;
+            self.range = !(!self.range << half << half);
+        }
+        #[cfg(target_pointer_width = "64")]
+        {
+            // The value is given from the range's start, so what is shifted out of both is 0.
+            self.value = ((((self.value as u64) << 32 | self.ahead() as u64) << bits) >> 32) as u32;
+            self.low = ((self.low as u64) << bits) as u32;
+            self.range = (((self.range as u64) << bits) | ((1u64 << bits) - 1)) as u32;
+        }
         self.at += bits as usize / 8;
     }
 }
@@ -230,10 +243,38 @@ fn read_fast<const N: usize, const W: usize>(blocks: &mut [FastReader; W], outs:
         (low[w], range[w], value[w], at[w], crc[w]) = (b.r.low, b.r.range, b.r.value, b.r.at, b.crc);
         last[w].copy_from_slice(&b.last[..N]);
     }
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "arm")))]
     let done = 0;
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
     let mut done = 0;
+    #[cfg(target_arch = "arm")]
+    while arm32::fast::divides() && blocks.iter().all(|b| b.bins.len() == MOST_TABLES) {
+        // So many frames can't go past the end of what there is to read.
+        let n = (0..W).map(|w| blocks[w].r.src.len().saturating_sub(at[w]) / (8 * N)).min().unwrap_or(0).saturating_sub(2).min(len - done);
+        if n < 32 {
+            break;
+        }
+        for (w, b) in blocks.iter().enumerate() {
+            let out = &mut outs[w][done * N..][..n * N];
+            let mut r = arm32::fast::Reader {
+                bins: b.bins.as_ptr(),
+                text: b.lookup.as_ptr(),
+                at: b.r.src[at[w]..].as_ptr(),
+                out: out.as_mut_ptr(),
+                low: low[w],
+                range: range[w],
+                value: value[w],
+                last: [last[w][0], last[w][N - 1]],
+            };
+            // SAFETY: there is room for them.
+            ensure!(unsafe { arm32::fast::read_fast::<N>(&mut r, n) }, "invalid DSD byte");
+            at[w] = r.at as usize - b.r.src.as_ptr() as usize;
+            (low[w], range[w], value[w]) = (r.low, r.range, r.value);
+            last[w].copy_from_slice(&r.last[..N]);
+            crc[w] = checksum(crc[w], out);
+        }
+        done += n;
+    }
     #[cfg(target_arch = "aarch64")]
     while W == 2 && blocks.iter().all(|b| b.bins.len() == MOST_TABLES) {
         // So many frames can't go past the end of what there is to read.
@@ -524,6 +565,9 @@ impl Pool {
         v.resize(len, 0);
         v
     }
+    pub(super) fn held(&self) -> usize {
+        self.0.len()
+    }
     pub(super) fn put(&mut self, v: Vec<u8>) {
         if self.0.len() < 32 {
             self.0.push(v);
@@ -538,6 +582,11 @@ pub(super) fn read_together(blocks: &[(&[u8], usize)], n: usize, pool: &mut Pool
     if n == 1 { read_some::<1>(blocks, pool) } else { read_some::<2>(blocks, pool) }
 }
 fn read_some<const N: usize>(blocks: &[(&[u8], usize)], pool: &mut Pool) -> Option<Vec<(Vec<u8>, u32)>> {
+    if let [(field, len)] = blocks {
+        // On a thread of its own, or left over.
+        let mut out = pool.take(*len);
+        return read(field, &mut out, N).ok().map(|crc| vec![(out, crc)]);
+    }
     let mut outs: Vec<Vec<u8>> = blocks.iter().map(|b| pool.take(b.1)).collect();
     let shortest = blocks.iter().map(|b| b.1).min()? / N;
     let sums: Vec<u32> = match blocks {

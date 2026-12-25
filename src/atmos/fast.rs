@@ -60,7 +60,7 @@ versions! {
 }
 #[inline(always)]
 fn plain_mix(buses: &mut Buses, at: usize, samples: &[f32], gains: &Gains) {
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
     let (at, samples) = {
         let done = arm::mix(buses, at, samples, gains);
         (at + done, &samples[done..])
@@ -88,7 +88,7 @@ versions! {
 #[inline(always)]
 fn plain_ramp(buses: &mut Buses, at: usize, samples: &[f32], from: &Gains, to: &Gains) {
     let step = 1.0 / samples.len() as f32;
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
     if samples.len() % 8 == 0 {
         return arm::ramp(buses, at, samples, from, to, step);
     }
@@ -119,9 +119,9 @@ pub fn output(buses: &Buses, channels: usize, out: &mut [i32]) {
     // SAFETY: the processor has what it takes, and there is room.
     #[cfg(target_arch = "x86_64")]
     let done = if usable() { unsafe { x86::output(buses, channels, out) } } else { 0 };
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
     let done = arm::output(buses, channels, out);
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "arm")))]
     let done = 0;
     for (c, bus) in buses[..channels].iter().enumerate() {
         for (row, v) in out[done * channels..].chunks_exact_mut(channels).zip(&bus[done..]) {
@@ -262,10 +262,10 @@ mod x86 {
     }
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
 mod arm {
     use super::*;
-    use std::arch::aarch64::*;
+    use crate::flac::neon::*;
 
     /// The speakers whose gains, one of several, aren't 0.
     #[inline(always)]

@@ -208,6 +208,24 @@ impl<'a> BitReader<'a> {
     #[inline(always)]
     pub fn read_rice_block(&mut self, out: &mut [i32], k: u32) -> Result<(), RiceError> {
         debug_assert!(k <= 30);
+        #[cfg(target_arch = "arm")]
+        if k <= super::rice32::MOST_K {
+            let mut out = out;
+            loop {
+                let (done, at) = super::rice32::read(self.data, self.bit_position(), out, k);
+                (self.pos, self.window, self.avail) = (at / 8, 0, 0);
+                self.read_bits(at as u32 % 8);
+                // What stopped it: a long code, or the end.
+                let few = (out.len() - done).min(4);
+                for value in &mut out[done..done + few] {
+                    *value = unfold(self.read_rice_one(k)?);
+                }
+                out = &mut out[done + few..];
+                if out.is_empty() {
+                    return Ok(());
+                }
+            }
+        }
         if k > RICE_GROUPS_MAX_PARAMETER {
             self.read_rice_singly(out, k)?;
             for value in out.iter_mut() {

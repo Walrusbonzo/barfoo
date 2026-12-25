@@ -16,9 +16,9 @@
 //! it builds on; the loops here are for other processors, and for the blocks that `fast` can't take.
 
 use super::*;
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "arm"))]
 use super::fast::{Fast, COLUMN, WIDE_TERMS};
-#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "arm")))]
 type Fast = std::convert::Infallible;
 
 /// The channels of a bed, a bit for each of the speakers numbered in `oamd`.
@@ -180,7 +180,7 @@ pub struct Objects {
     /// Each row's bits that go past the matrices, the last matrix's lowest.
     bypassed: Box<[u64; MAX_UNIT]>,
     /// Columns for a matrix's noise, and for bypassed bits that are too many for `fast`'s.
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "arm"))]
     extra: Box<[[i32; COLUMN]; 2]>,
     /// The access unit's samples, 24 bits each, a column for each channel.
     pub samples: Box<[[i32; MAX_UNIT]; ROW]>,
@@ -202,7 +202,7 @@ impl Objects {
             changed: true,
             fresh: true,
             bypassed: Box::new([0; MAX_UNIT]),
-            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "arm"))]
             extra: Box::new([[0; COLUMN]; 2]),
             samples: Box::new([[0; MAX_UNIT]; ROW]),
             metadata: Vec::new(),
@@ -217,7 +217,7 @@ impl Objects {
     /// the substreams below, or `fast` has them in its columns when it is there. Also says whether the
     /// encoder's check failed.
     pub(super) fn segment(&mut self, data: &[u8], unit: usize, rows: &mut Rows, past: &mut Past, dither: &mut Dither, mut fast: Option<&mut Fast>) -> Result<(End, bool)> {
-        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "arm"))]
         if let Some(fast) = &mut fast {
             fast.load(data);
         }
@@ -257,7 +257,7 @@ impl Objects {
             }
             let block = &mut rows[done..to];
             match &mut fast {
-                #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+                #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "arm"))]
                 Some(fast) => self.read(fast, &mut bits, block, done, past)?,
                 _ => {
                     self.residuals(&mut bits, block)?;
@@ -271,7 +271,7 @@ impl Objects {
                 return Err(Error::Damaged("a substream ends too early"));
             }
             match &mut fast {
-                #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+                #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "arm"))]
                 Some(fast) => self.finish(fast, done, to - done, unit, dither),
                 _ => {
                     self.rematrix(block, done, unit, dither);
@@ -483,7 +483,7 @@ impl Objects {
     }
 
     /// Read and predict a block into the columns.
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "arm"))]
     fn read(&mut self, fast: &mut Fast, bits: &mut Bits, rows: &mut [[i32; ROW]], done: usize, past: &mut Past) -> Result<()> {
         let (min, end) = (self.base.min, self.base.max + 1);
         let part = fast::Part {
@@ -526,7 +526,7 @@ impl Objects {
     }
 
     /// `rematrix` and `deliver`, from the columns.
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "arm"))]
     fn finish(&mut self, fast: &mut Fast, done: usize, rows: usize, unit: usize, dither: &mut Dither) {
         self.base.draw(unit, dither);
         let mut bit = self.bypass;

@@ -18,7 +18,7 @@
 use super::super::bitreader::{BitReader, RiceError};
 use super::super::crc::crc8;
 use super::restore;
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
 use super::arm;
 #[cfg(target_arch = "x86_64")]
 use super::x86;
@@ -439,7 +439,7 @@ pub(super) fn undo_predictions(
             return unsafe { undo_predictions_v3(frames, wide) };
         }
     }
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
     {
         if !portable {
             return undo_frames_neon(frames, wide);
@@ -720,11 +720,11 @@ fn undo_frames_one_channel_at_a_time(frames: &mut [ReadFrame<'_>], wide: &mut [i
 
 /// The fixed predictors of order 1 to 4 written as linear predictors with a shift of 0. In
 /// wrapping arithmetic they give what [`restore::fixed_restore`] gives.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "arm"))]
 const FIXED_AS_LPC: [[i32; 4]; 5] = [[0; 4], [1, 0, 0, 0], [2, -1, 0, 0], [3, -3, 1, 0], [4, -6, 4, -1]];
 
 /// How a subframe's prediction can be undone alongside others'.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "arm"))]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SumWidth {
     /// 32-bit sums.
@@ -736,7 +736,7 @@ enum SumWidth {
 }
 
 /// A channel whose prediction can be undone by the vector kernels, alongside others.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "arm"))]
 struct Lane<'a> {
     data: &'a mut [i32],
     coefficients: &'a [i32],
@@ -744,7 +744,7 @@ struct Lane<'a> {
     width: SumWidth,
 }
 
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "arm"))]
 impl<'a> Lane<'a> {
     /// The channel of `plan` as the kernels take it. `Err` gives the samples back if the
     /// subframe has no prediction to undo or needs the 33-bit path.
@@ -773,7 +773,7 @@ impl<'a> Lane<'a> {
         }
     }
 
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
     fn channel(self) -> arm::Channel<'a> {
         arm::Channel { data: self.data, coefficients: self.coefficients, shift: self.shift }
     }
@@ -918,7 +918,7 @@ fn undo_frames_avx2(frames: &mut [ReadFrame<'_>], wide: &mut [i64]) -> bool {
 
 /// The second pass with the NEON kernel: a frame's channels two at a time, each with the next,
 /// where their sums have the same width. The wide buffer belongs to the first frame.
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
 fn undo_frames_neon(frames: &mut [ReadFrame<'_>], wide: &mut [i64]) -> bool {
     let mut wide_side = false;
     for (index, frame) in frames.iter_mut().enumerate() {

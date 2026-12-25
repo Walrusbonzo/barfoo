@@ -449,6 +449,49 @@ mod tests {
         }
     }
 
+    /// Any number of threads plays the same, from the start and after a seek. One frame is damaged.
+    #[test]
+    fn threads_change_nothing() {
+        crate::decode::init();
+        let ids = [b"MLFT", b"MRGT", b"C   ", b"LFE ", b"LS  ", b"RS  "];
+        let mut frames = crate::dst::tests::frames(6, 30);
+        frames[13] = vec![0xff; 9];
+        let packed = Temp::new("dst-threads.dff", &dst_file(&ids, RATE * 8, &frames));
+        let plain = Temp::new("dsd-threads.dff", &dff(&ids, b"DSD ", &plain(&noise(30 * FRAME * 6))));
+        let five = Temp::new("dsd-threads-5.dff", &dff(&[ids[0], ids[1], ids[2], ids[4], ids[5]], b"DSD ", &self::plain(&noise(30 * FRAME * 5))));
+        for file in [&packed, &plain, &five] {
+            let play = |threads: usize| {
+                let mut d = crate::decode::Decoder::open(file.0.to_str().unwrap(), 0).unwrap();
+                d.spread(threads);
+                let mut all = Vec::new();
+                for from in [None, Some(0.25), Some(0.1)] {
+                    if let Some(secs) = from {
+                        d.seek(secs).unwrap();
+                    }
+                    while let Some(c) = d.next().unwrap() {
+                        all.extend(c.data);
+                    }
+                }
+                all
+            };
+            let one = play(1);
+            assert!(one.iter().any(|v| *v != 0));
+            for threads in 2..=5 {
+                assert!(play(threads) == one, "{threads} threads");
+            }
+        }
+        // The unpacking alone: vector code or not, the threads give what one decoder does.
+        let mut alone = crate::dst::DstDecoder::new(6, FRAME);
+        let mut spread = DstFrames::new(6, FRAME);
+        spread.spread(4);
+        for (frame, got) in frames.iter().zip(spread.decode(&frames)) {
+            let mut out = vec![0; alone.frame_bytes()];
+            let ok = alone.decode(frame, &mut out).is_ok();
+            assert_eq!(ok, got.is_ok());
+            assert!(!ok || got.unwrap() == out);
+        }
+    }
+
     /// More channels than DST has, or a rate too low for it, is refused or an error, and no more.
     #[test]
     fn impossible_dst_files() {

@@ -128,6 +128,10 @@ impl Pass {
             unsafe { super::arm::passes::<ENCODE>(passes, frames, n) };
             return;
         }
+        #[cfg(target_arch = "arm")]
+        if !ENCODE && super::arm32::passes(passes, frames, n) {
+            return;
+        }
         let _ = (steady, md5);
         for p in passes {
             p.process::<ENCODE>(frames, n, 0);

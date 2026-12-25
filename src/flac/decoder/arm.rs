@@ -19,7 +19,7 @@
 //! Wrapping addition does not care about order, so the results are those of the scalar code
 //! for any input, including damaged streams whose values overflow.
 
-use std::arch::aarch64::*;
+use super::super::neon::*;
 
 /// A channel for [`lpc_restore_pair`]: as many warm-up samples as there are coefficients, then
 /// the residual.
