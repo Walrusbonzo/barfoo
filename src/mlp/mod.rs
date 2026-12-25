@@ -183,7 +183,7 @@ impl Sync {
         }
         let substreams = (d[16] >> 4) as usize;
         let bits = bits(d[4] & 15).map_or(first, |second| second.max(first));
-        Ok(Sync { truehd: false, rate, bits, assignments: [assignment as u16, 0], side: false, substreams, masks: [(1 << substreams) - 1, 0, 0], objects: None, metadata: false, len: d.len() })
+        Ok(Sync { truehd: false, rate, bits, assignments: [assignment as u16, 0], side: false, substreams, masks: [((1u32 << substreams) - 1) as u8, 0, 0], objects: None, metadata: false, len: d.len() })
     }
 
     fn truehd(d: &[u8]) -> Result<Sync> {
@@ -346,7 +346,7 @@ mod guard {
     pub const BLOCK_SIZE: u8 = 1 << 7;
 }
 
-/// A substream's state between blocks, all of it set anew by a restart header.
+/// A substream's state between blocks, set anew by a restart header.
 #[derive(Clone)]
 struct Substream {
     /// A restart header was read, and nothing went wrong since.
@@ -599,7 +599,7 @@ impl Decoder {
             for n in (0..3).filter(|n| mask >> n & 1 != 0) {
                 self.segment(n, segment(n)?, parts[n].1, &format, None)?;
             }
-            let after = if format.metadata { &body[parts[substreams - 1].0..] } else { &[] };
+            let after = if format.metadata { body.get(parts[substreams - 1].0..).unwrap_or_default() } else { &[] };
             return self.wide(segment(3)?, parts[3].1, &format, after);
         }
         let channels = format.channels();
@@ -634,18 +634,10 @@ impl Decoder {
         objects.metadata.clear();
         let unit = format.unit();
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-        if let Some(fast) = &self.fast {
-            // The substreams below left their channels there.
-            for (n, s) in self.substreams.iter().enumerate().filter(|(n, _)| format.mask >> n & 1 != 0) {
-                debug_assert!(s.ready, "substream {n}");
-                for c in s.min..s.max + 1 {
-                    for (row, v) in self.rows[..unit].iter_mut().zip(&fast.columns[c]) {
-                        row[c] = *v;
-                    }
-                }
-            }
-        }
-        let (ending, wrong) = objects.segment(data, unit, &mut self.rows, &mut self.past, &mut self.dither)?;
+        let fast = self.fast.as_deref_mut();
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        let fast = None;
+        let (ending, wrong) = objects.segment(data, unit, &mut self.rows, &mut self.past, &mut self.dither, fast)?;
         self.mismatch |= wrong;
         if ending.again {
             return Ok(0);
@@ -703,15 +695,8 @@ impl Decoder {
             }
             #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             if let Some(fast) = &mut fast {
-                if s.max + 1 - s.min <= fast::CHANNELS {
-                    fast::read(s, n, fast, &mut bits, done, to - done)?;
-                } else {
-                    // More than the loops there take at once.
-                    let (rows, bypassed) = (&mut self.rows[done..to], &mut self.bypassed[..to - done]);
-                    s.residuals(&mut bits, rows, bypassed)?;
-                    s.predict(rows, &mut self.past);
-                    fast.take(rows, bypassed, s.min..=s.max, done);
-                }
+                const { assert!(fast::CHANNELS >= MAX_CHANNELS) };
+                fast::read(s, n, fast, &mut bits, done, to - done)?;
                 if s.protected {
                     bits.skip(8);
                 }
@@ -876,7 +861,7 @@ impl Substream {
                 }
                 *m = Matrix { dest, bit: NO_BIT, ..Default::default() };
                 if bits.flag() {
-                    // Counted from the first matrix for now.
+                    // Counted from the first matrix, until the last is known.
                     m.bit = self.bypass;
                     self.bypass += 1;
                 }

@@ -118,7 +118,8 @@ impl Many {
         let mut lanes = Lanes { a: [0; LANES], v: [0; LANES], valid: [0; LANES], next: [0; LANES], last: [0; LANES], out: [self.spare.as_mut_ptr(); LANES] };
         for (lane, rows) in self.rows.iter_mut().enumerate() {
             // Lanes left over do the first frame again.
-            let (dst, start, out) = &mut frames[if lane < frames.len() { lane } else { 0 }];
+            let of = if lane < frames.len() { lane } else { 0 };
+            let (dst, start, out) = &mut frames[of];
             assert!(dst.channels == channels && dst.frame_len == frame_len && out.len() >= total);
             // One place lower there is no room for a 64th bit: its byte is read again.
             let (valid, byte) = if start.valid == 64 { (56, start.byte - 1) } else { (start.valid, start.byte) };
@@ -132,7 +133,7 @@ impl Many {
             if lane < frames.len() {
                 lanes.out[lane] = frames[lane].2.as_mut_ptr();
             }
-            let dst = frames[if lane < frames.len() { lane } else { 0 }].0;
+            let dst = frames[of].0;
             if rows.len() < dst.filters {
                 rows.resize(dst.filters, Rows([[0; LAGS]; 16]));
             }
@@ -387,9 +388,10 @@ unsafe fn step<const C: usize, const EVEN: bool, const K: usize, const WIDE: boo
                 ]
             }
         };
-        let wrong = unsafe { bit::<WIDE>(s, p) };
-        // All ones for a 1: what was predicted, a 1 if negative, unless that was wrong.
-        let bit = _mm_xor_si128(_mm_srai_epi16(prediction, 15), wrong);
+        let right = unsafe { bit::<WIDE>(s, p) };
+        // All ones for a 1. The sign says what was predicted, a 0 if negative, and that holds where
+        // `right` is all ones.
+        let bit = _mm_xor_si128(_mm_srai_epi16(prediction, 15), right);
         g.bits[ch] = _mm_sub_epi16(_mm_add_epi16(g.bits[ch], g.bits[ch]), bit);
         // 1 or -1.
         let sample = _mm_or_si128(_mm_xor_si128(bit, _mm_set1_epi16(-1)), _mm_set1_epi16(1));

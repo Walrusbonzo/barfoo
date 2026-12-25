@@ -12,10 +12,14 @@
 //! metadata after the substreams of an access unit (see `oamd`).
 //!
 //! The substream differs from the others in its matrices, which can change evenly over an access
-//! unit, and in taking residuals of more bits. There is only this portable way of decoding it; the
-//! substreams it builds on go through `fast` as ever.
+//! unit, and in taking residuals of more bits. It goes through `fast` like the substreams
+//! it builds on; the loops here are for other processors, and for the blocks that `fast` can't take.
 
 use super::*;
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+use super::fast::{Fast, COLUMN, WIDE_TERMS};
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+type Fast = std::convert::Infallible;
 
 /// The channels of a bed, a bit for each of the speakers numbered in `oamd`.
 pub type Bed = u32;
@@ -107,9 +111,17 @@ pub fn payloads(d: &[u8]) -> Vec<(usize, Vec<u8>)> {
         if size * 8 > bits.left() {
             break;
         }
-        let payload = (0..size).map(|_| bits.get(8) as u8).collect();
         if id == 11 {
+            let mut payload = Vec::with_capacity(size + 3);
+            while payload.len() < size {
+                // Past the end it reads zeros.
+                payload.extend(bits.get(32).to_be_bytes());
+            }
+            bits.go_to(bits.at() - 8 * (payload.len() - size));
+            payload.truncate(size);
             found.push((offset.unwrap_or(0) as usize, payload));
+        } else {
+            bits.skip(8 * size);
         }
     }
     found
@@ -160,8 +172,16 @@ pub struct Objects {
     output_shift: [i32; ROW],
     matrices: [Wide; MAX_MATRICES],
     count: usize,
+    /// How many bits go past all of them.
+    bypass: u32,
+    /// Something of the channels isn't as it was for the last block, and nothing came before it: for `fast`.
+    changed: bool,
+    fresh: bool,
     /// Each row's bits that go past the matrices, the last matrix's lowest.
     bypassed: Box<[u64; MAX_UNIT]>,
+    /// Columns for a matrix's noise, and for bypassed bits that are too many for `fast`'s.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    extra: Box<[[i32; COLUMN]; 2]>,
     /// The access unit's samples, 24 bits each, a column for each channel.
     pub samples: Box<[[i32; MAX_UNIT]; ROW]>,
     /// The metadata that came with the access unit.
@@ -178,7 +198,12 @@ impl Objects {
             output_shift: [0; ROW],
             matrices: [Wide::default(); MAX_MATRICES],
             count: 0,
+            bypass: 0,
+            changed: true,
+            fresh: true,
             bypassed: Box::new([0; MAX_UNIT]),
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+            extra: Box::new([[0; COLUMN]; 2]),
             samples: Box::new([[0; MAX_UNIT]; ROW]),
             metadata: Vec::new(),
         }
@@ -189,8 +214,13 @@ impl Objects {
     }
 
     /// Decode the substream's part of an access unit of `unit` samples. `rows` have the channels of
-    /// the substreams below. Also says whether the encoder's check failed.
-    pub(super) fn segment(&mut self, data: &[u8], unit: usize, rows: &mut Rows, past: &mut Past, dither: &mut Dither) -> Result<(End, bool)> {
+    /// the substreams below, or `fast` has them in its columns when it is there. Also says whether the
+    /// encoder's check failed.
+    pub(super) fn segment(&mut self, data: &[u8], unit: usize, rows: &mut Rows, past: &mut Past, dither: &mut Dither, mut fast: Option<&mut Fast>) -> Result<(End, bool)> {
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        if let Some(fast) = &mut fast {
+            fast.load(data);
+        }
         let mut bits = Bits::new(data);
         let mut end = End::default();
         let (mut done, mut mismatch) = (0, false);
@@ -222,16 +252,32 @@ impl Objects {
             if self.base.protected {
                 bits.skip(16);
             }
-            self.residuals(&mut bits, &mut rows[done..to])?;
+            if bits.overran() {
+                return Err(Error::Damaged("a substream ends too early"));
+            }
+            let block = &mut rows[done..to];
+            match &mut fast {
+                #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+                Some(fast) => self.read(fast, &mut bits, block, done, past)?,
+                _ => {
+                    self.residuals(&mut bits, block)?;
+                    predict_all(&mut self.channels, &self.quantiser, self.base.min, self.base.max, block, past);
+                }
+            }
             if self.base.protected {
                 bits.skip(8);
             }
             if bits.overran() {
                 return Err(Error::Damaged("a substream ends too early"));
             }
-            predict_all(&mut self.channels, &self.quantiser, self.base.min, self.base.max, &mut rows[done..to], past);
-            self.rematrix(&mut rows[done..to], done, unit, dither);
-            self.deliver(&rows[done..to], done);
+            match &mut fast {
+                #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+                Some(fast) => self.finish(fast, done, to - done, unit, dither),
+                _ => {
+                    self.rematrix(block, done, unit, dither);
+                    self.deliver(block, done);
+                }
+            }
             done = to;
             if bits.flag() {
                 break;
@@ -264,11 +310,13 @@ impl Objects {
         self.places = r.places;
         self.channels = [Channel::default(); ROW];
         (self.quantiser, self.output_shift) = ([0; ROW], [0; ROW]);
-        (self.matrices, self.count) = ([Wide::default(); MAX_MATRICES], 0);
+        (self.matrices, self.count, self.bypass) = ([Wide::default(); MAX_MATRICES], 0, 0);
+        (self.changed, self.fresh) = (true, true);
         Ok(wrong)
     }
 
     fn header(&mut self, bits: &mut Bits) -> Result<()> {
+        self.changed = true;
         let base = &mut self.base;
         if base.guards & guard::GUARDS != 0 && bits.flag() {
             base.guards = bits.get(8) as u8;
@@ -343,6 +391,7 @@ impl Objects {
         for m in &mut self.matrices[..self.count] {
             m.terms = Terms::of(&m.coeffs[..=last], &m.deltas);
         }
+        self.bypass = self.matrices[..self.count].iter().map(|m| m.bypass).sum();
         Ok(())
     }
 
@@ -358,7 +407,7 @@ impl Objects {
             refill: bool,
         }
         let mut readings = [Reading { table: bits::table(0), low: 0, add: 0, quantiser: 0, refill: false }; ROW];
-        let bypass: u32 = self.matrices[..self.count].iter().map(|m| m.bypass).sum();
+        let bypass = self.bypass;
         // The most bits read since the refill that begins every row.
         let mut most = bypass;
         for c in min..=max {
@@ -393,7 +442,7 @@ impl Objects {
     fn rematrix(&mut self, rows: &mut [[i32; ROW]], done: usize, unit: usize, dither: &mut Dither) {
         self.base.draw(unit, dither);
         // Where each matrix's bits are.
-        let mut bit: u32 = self.matrices[..self.count].iter().map(|m| m.bypass).sum();
+        let mut bit = self.bypass;
         let mut noise = [0i64; MAX_UNIT];
         for (n, m) in self.matrices[..self.count].iter().enumerate() {
             bit -= m.bypass;
@@ -419,12 +468,112 @@ impl Objects {
             apply!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16);
         }
         if done + rows.len() == unit {
-            for m in self.matrices[..self.count].iter_mut().filter(|m| m.terms.moving) {
-                for (c, d) in m.coeffs.iter_mut().zip(&m.deltas) {
-                    *c = c.wrapping_add(*d);
-                }
-                m.terms = Terms::of(&m.coeffs[..=self.base.last], &m.deltas);
+            self.move_on();
+        }
+    }
+
+    /// At an access unit's end, the matrices' numbers have changed for good.
+    fn move_on(&mut self) {
+        for m in self.matrices[..self.count].iter_mut().filter(|m| m.terms.moving) {
+            for (c, d) in m.coeffs.iter_mut().zip(&m.deltas) {
+                *c = c.wrapping_add(*d);
             }
+            m.terms = Terms::of(&m.coeffs[..=self.base.last], &m.deltas);
+        }
+    }
+
+    /// Read and predict a block into the columns.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    fn read(&mut self, fast: &mut Fast, bits: &mut Bits, rows: &mut [[i32; ROW]], done: usize, past: &mut Past) -> Result<()> {
+        let (min, end) = (self.base.min, self.base.max + 1);
+        let part = fast::Part {
+            channels: &mut self.channels[min..end],
+            quantiser: &self.quantiser[min..end],
+            min,
+            bypass: self.bypass,
+            changed: self.changed,
+            fresh: self.fresh,
+        };
+        if fast::read_wide(part, fast, bits, done, rows.len())? {
+            (self.changed, self.fresh) = (false, false);
+            return Ok(());
+        }
+        // The plain loops need the past, and leave it where the others find it.
+        let kept = end > min && end - min <= fast::CHANNELS;
+        if kept && !self.fresh {
+            let given: [_; ROW] = std::array::from_fn(|c| self.channels[c].given.then_some(self.channels[c].errors));
+            fast::move_past(&mut self.channels[min..end], fast, false);
+            for (ch, errors) in self.channels.iter_mut().zip(given) {
+                ch.errors = errors.unwrap_or(ch.errors);
+            }
+        }
+        self.residuals(bits, rows)?;
+        predict_all(&mut self.channels, &self.quantiser, min, self.base.max, rows, past);
+        for c in min..end {
+            for (to, row) in fast.columns[c][done..].iter_mut().zip(&*rows) {
+                *to = row[c];
+            }
+        }
+        for (to, v) in fast.bypassed.iter_mut().zip(&self.bypassed[..rows.len()]) {
+            *to = *v as i32;
+        }
+        if kept {
+            self.channels.iter_mut().for_each(|c| c.given = false);
+            fast::move_past(&mut self.channels[min..end], fast, true);
+            self.fresh = false;
+        }
+        Ok(())
+    }
+
+    /// `rematrix` and `deliver`, from the columns.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    fn finish(&mut self, fast: &mut Fast, done: usize, rows: usize, unit: usize, dither: &mut Dither) {
+        self.base.draw(unit, dither);
+        let mut bit = self.bypass;
+        let [noise, high] = &mut *self.extra;
+        for (n, m) in self.matrices[..self.count].iter().enumerate() {
+            bit -= m.bypass;
+            let terms = &m.terms;
+            if m.dither > 0 {
+                fast::fill(&mut noise[..rows], dither, self.count - n, done, unit);
+            }
+            let column = |c: u8| fast.columns[c as usize % ROW][done..].as_ptr();
+            let mut wide = fast::WideMatrix {
+                from: std::array::from_fn(|i| if i < terms.count { column(terms.from[i]) } else { noise.as_ptr() }),
+                coeffs: [0; WIDE_TERMS],
+                deltas: [0; WIDE_TERMS],
+                terms: terms.count,
+                moving: terms.moving,
+                to: std::ptr::null_mut(),
+                mask: -1 << self.quantiser[m.dest],
+                bypassed: fast.bypassed.as_ptr(),
+                bit,
+                bits: (1 << m.bypass) - 1,
+                part: 0,
+                step: (65536 / unit as i64) << 2,
+            };
+            wide.part = done as i64 * wide.step;
+            wide.coeffs[..ROW].copy_from_slice(&terms.coeffs);
+            wide.deltas[..ROW].copy_from_slice(&terms.deltas);
+            if m.dither > 0 {
+                wide.coeffs[terms.count] = 1 << (11 + m.dither);
+                wide.terms += 1;
+            }
+            if bit + m.bypass > 32 {
+                // More than the column of bypassed bits holds. Hardly ever.
+                high.iter_mut().zip(&self.bypassed[..rows]).for_each(|(to, v)| *to = (*v >> bit) as i32);
+                (wide.bypassed, wide.bit) = (high.as_ptr(), 0);
+            }
+            // SAFETY: its pointers are to columns of `fast` from `done` on, and to whole ones here.
+            unsafe { fast.wide_matrix(wide, m.dest, done, rows) };
+        }
+        if done + rows == unit {
+            self.move_on();
+        }
+        for c in 0..=self.base.last {
+            let to = &mut self.samples[self.places[c]][done..done + rows];
+            let fold = fast.wide_output(c, to, done, self.output_shift[c]);
+            self.base.check ^= (fold & 0xff_ffff) << (c & 7);
         }
     }
 

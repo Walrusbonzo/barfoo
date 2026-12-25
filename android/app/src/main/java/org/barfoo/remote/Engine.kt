@@ -290,7 +290,7 @@ class EngineService : Service() {
         val note = Notification.Builder(this, CHANNEL)
             .setSmallIcon(android.R.drawable.ic_media_play)
             .setContentTitle("barfoo player")
-            .setContentText("Playing on this device")
+            .setContentText("barfoo is running on this device")
             .setContentIntent(open)
             .setOngoing(true)
             .addAction(Notification.Action.Builder(null, "Quit", quit).build())

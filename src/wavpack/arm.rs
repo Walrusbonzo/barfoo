@@ -1,6 +1,6 @@
 //! `wave`'s vectors for ARM's 64-bit processors with the rounding multiply-add of ARMv8.1, which
 //! does in one instruction what a prediction's weighting is. Those without take the loops of
-//! `predict`: with the longer way round, the vectors were slower than them (Cortex-A76).
+//! `predict`: the longer way round, with vectors, is slower than those (Cortex-A76).
 //!
 //! It holds for predictions of up to 26 bits and weights of up to 15. An instruction whose result
 //! doesn't fit sets the processor's saturation flag; then the work is done again by the loops.
@@ -226,7 +226,7 @@ pub(super) unsafe fn train<const BACK: bool>(passes: &mut [Pass], rows: &mut [wa
 }
 
 /// Whether to use what is below, which every 64-bit ARM processor can run.
-/// `BARFOO_WAVPACK=plain` forces the portable code, for testing.
+/// `BARFOO_WAVPACK=plain` forces the portable code for PCM, for testing.
 pub(super) fn neon() -> bool {
     static USE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *USE.get_or_init(|| std::env::var_os("BARFOO_WAVPACK").is_none_or(|v| v != "plain"))

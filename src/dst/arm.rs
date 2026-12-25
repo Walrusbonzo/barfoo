@@ -114,7 +114,7 @@ macro_rules! bit {
             "add w3, w3, w2\n",
             "csel x10, x10, x6, lo\n",
             "csel x9, x5, x9, lo\n",
-            // The prediction was wrong if the code is below the split.
+            // The prediction was right if the code is below the split.
             "cset w6, lo\n",
             "sxth w3, w3\n",
             "eor ", newest!($c), ", ", newest!($c), ", w6\n",

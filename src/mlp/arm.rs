@@ -12,13 +12,15 @@
 //! earlier, all channels in vectors. A small core, which runs instructions in the order given,
 //! reads a block first and then predicts it, two channels at a time.
 
-use super::fast::{CHANNELS, group, power, Fast, COLUMN};
+use super::fast::{group, power, Fast, Part, WideMatrix, COLUMN, WIDE_TERMS};
 use super::*;
 use std::arch::aarch64::*;
 use std::mem::offset_of;
 
 /// Rows between reading and predicting on large cores.
 const BEHIND: usize = 1;
+/// Channels of a substream that the loops take at most.
+pub const CHANNELS: usize = 8;
 
 /// Whether to use what is here. `BARFOO_MLP=plain` forces the portable code, for testing.
 pub fn usable() -> bool {
@@ -36,14 +38,14 @@ pub fn wide() -> bool {
 /// what those read as a number lack to be the residual. Four bytes are enough for that up to
 /// `SMALL` low bits where there is a code, and with eight the tables of six channels don't leave a small core's cache
 /// room for much else.
-type Codes<T> = [std::sync::OnceLock<Box<[T; 512]>>; 25];
+type Codes<T> = [std::sync::OnceLock<Box<[T; 512]>>; 32];
 const SMALL: u32 = 18;
 
-/// The table for a kind and a number of low bits, up to 24. Made when first needed, as only a few
+/// The table for a kind and a number of low bits, up to 31. Made when first needed, as only a few
 /// ever are. With entries of eight bytes if they are to be `big`.
 fn codes(kind: usize, low: u32, big: bool) -> *const u8 {
-    static ALL: [Codes<i32>; 4] = [const { [const { std::sync::OnceLock::new() }; 25] }; 4];
-    static BIG: [Codes<i64>; 4] = [const { [const { std::sync::OnceLock::new() }; 25] }; 4];
+    static ALL: [Codes<i32>; 4] = [const { [const { std::sync::OnceLock::new() }; 32] }; 4];
+    static BIG: [Codes<i64>; 4] = [const { [const { std::sync::OnceLock::new() }; 32] }; 4];
     let entry = |i: usize| {
         let entry = bits::table(kind)[i];
         let len = entry as u32 & 63;
@@ -59,9 +61,15 @@ fn codes(kind: usize, low: u32, big: bool) -> *const u8 {
 }
 
 /// What a substream's headers say, as the loops want it. `[_; 8]` is a number for each channel,
-/// the substream's first one first, and the fifth and sixth again at the end.
+/// the substream's first one first, and with five or six the fifth and sixth again at the end.
 #[repr(C, align(16))]
 pub struct Plan {
+    // These come first, as a load of two of them doesn't reach far.
+    codes: [*const u8; CHANNELS],
+    orders: [u64; 2],
+    second_orders: [u64; 2],
+    /// The number of bypassed bits at the start of a row, and nothing: what follows wants whole vectors.
+    bypass: [u64; 2],
     mask: [i32; 8],
     quantiser: [i32; 8],
     /// Already shifted by the quantiser.
@@ -72,10 +80,9 @@ pub struct Plan {
     /// Those of the fifth and sixth channels, two taps together.
     third_a: [[i32; 4]; 4],
     third_b: [[i32; 4]; 2],
-    codes: [*const u8; CHANNELS],
-    /// The number of bypassed bits at the start of a row.
-    bypass: u64,
-    orders: [u64; 2],
+    /// With seven or eight channels, those of the last four, and their orders.
+    second_a: [[i32; 4]; 8],
+    second_b: [[i32; 4]; 4],
     /// For large cores and for small ones.
     runs: Option<[Run; 2]>,
     /// The highest orders of each pair of channels.
@@ -90,9 +97,9 @@ pub struct Plan {
 const PAIR: usize = MAX_UNIT + 16;
 
 /// What the loops read and predict. Until a row is predicted `outputs` holds its residuals. For
-/// large cores a row's channels are side by side, `row` bytes of them; for small ones each pair of
-/// channels has its own place, `PAIR` rows of eight bytes. Eight rows of the block before come
-/// first in either.
+/// large cores a row's channels are side by side, `row` bytes of them, but seven or eight have two
+/// places, for four each; for small ones each pair of channels has its own, `PAIR` rows of eight
+/// bytes. Eight rows of the block before come first in all.
 #[repr(C, align(64))]
 pub struct Work {
     outputs: [[i32; 8]; PAIR],
@@ -105,9 +112,14 @@ pub struct Work {
 const fn row(n: usize) -> usize {
     match n {
         1 | 2 => 8,
-        3 | 4 => 16,
+        3 | 4 | 7 | 8 => 16,
         _ => 32,
     }
+}
+
+/// How many channels are predicted at once.
+const fn at_once(n: usize) -> usize {
+    if n > 6 { 4 } else { n }
 }
 
 /// The last eight rows of `Work::outputs` and `Work::errors` of a substream's last block, as large
@@ -200,7 +212,9 @@ macro_rules! read_row {
             read!("2", "x6", "x3", "x27", "x13", "x16"),
             read!("3", "x16", "x27", "x3", "x14", "x6"),
             read!("4", "x6", "x3", "x27", "x15", "x16"),
-            read!("5", "x16", "x27", "x3", "x10", "x6"),
+            read!("5", "x16", "x27", "x3", "x17", "x6"),
+            read!("6", "x6", "x3", "x27", "x20", "x16"),
+            read!("7", "x16", "x27", "x3", "x10", "x6"),
             "
             .if {BYPASS}
             str x3, [x0, #{ASIDE} + {ROW}]
@@ -221,6 +235,9 @@ macro_rules! read_first {
             ldp x10, x11, [x9, #{CODES}]
             ldp x12, x13, [x9, #{CODES} + 16]
             ldp x14, x15, [x9, #{CODES} + 32]
+            .if {N} > 6
+            ldp x17, x20, [x9, #{CODES} + 48]
+            .endif
             ldr x24, [x9, #{BYPASSED}]
             lsr x5, x3, #55
             ldr x7, [x2], #7
@@ -238,16 +255,16 @@ macro_rules! read_first {
 macro_rules! tap {
     ($past:literal, $back:literal, $coeff:literal, $third:literal, $half:literal, $lanes:literal) => {
         concat!("
-            .if {N} <= 2
+            .if {P} <= 2
             ldr d7, [x0, #{", $past, "} - {BACK} - {ROW}*", $back, "]
             .else
             ldr q7, [x0, #{", $past, "} - {BACK} - {ROW}*", $back, "]
             .endif
             smlal v0.2d, v7.2s, ", $coeff, ".2s
-            .if {N} > 2
+            .if {P} > 2
             smlal2 v1.2d, v7.4s, ", $coeff, ".4s
             .endif
-            .if {N} > 4
+            .if {P} > 4
             ldr q7, [x0, #{", $past, "} - {BACK} - {ROW}*", $back, " + 16]
             smlal", $half, " v2.2d, v7.", $lanes, ", ", $third, ".", $lanes, "
             .endif
@@ -261,10 +278,10 @@ macro_rules! newest {
     ($v:literal, $w:literal, $coeff:literal, $third:literal) => {
         concat!("
             smlal v0.2d, ", $v, ".2s, ", $coeff, ".2s
-            .if {N} > 2
+            .if {P} > 2
             smlal2 v1.2d, ", $v, ".4s, ", $coeff, ".4s
             .endif
-            .if {N} > 4
+            .if {P} > 4
             smlal v2.2d, ", $w, ".2s, ", $third, ".2s
             .endif
         ")
@@ -273,12 +290,14 @@ macro_rules! newest {
 
 /// For large cores: go through the rows `from` to `to`, not none, of a substream of `N` channels.
 ///
+/// Of seven or eight channels only four are predicted, the `SECOND` four or the first.
+///
 /// The newest outputs are multiplied last, as a row can't end before that, and by then the sums
 /// of the others are there.
 ///
 /// # Safety
 /// `plan` made for `N`, `GROUP` and `BYPASS`, and readable bytes for all residuals.
-unsafe fn rows<const N: usize, const GROUP: usize, const BYPASS: bool, const WHAT: usize>(plan: &Plan, work: *mut Work, from: usize, to: usize, at: &mut Place) {
+unsafe fn rows<const N: usize, const GROUP: usize, const BYPASS: bool, const WHAT: usize, const SECOND: bool>(plan: &Plan, work: *mut Work, from: usize, to: usize, at: &mut Place) {
     let work = work.cast::<u8>();
     std::arch::asm!(
         concat!("
@@ -310,14 +329,14 @@ unsafe fn rows<const N: usize, const GROUP: usize, const BYPASS: bool, const WHA
             ldp q28, q29, [x9, #{THIRD_A}]
             ldp q30, q31, [x9, #{THIRD_A} + 32]
             ldp q14, q15, [x9, #{THIRD_B}]
-            .if {N} <= 2
+            .if {P} <= 2
             ldr d3, [x0, #{OUTPUTS} - {BACK} - {ROW}]
             ldr d5, [x0, #{ERRORS} - {BACK} - {ROW}]
             .else
             ldr q3, [x0, #{OUTPUTS} - {BACK} - {ROW}]
             ldr q5, [x0, #{ERRORS} - {BACK} - {ROW}]
             .endif
-            .if {N} > 4
+            .if {P} > 4
             ldr q4, [x0, #{OUTPUTS} - {BACK} - {ROW} + 16]
             ldr q6, [x0, #{ERRORS} - {BACK} - {ROW} + 16]
             .endif
@@ -332,10 +351,10 @@ unsafe fn rows<const N: usize, const GROUP: usize, const BYPASS: bool, const WHA
             .endif
             .if {WHAT} & 2
             movi v0.2d, #0
-            .if {N} > 2
+            .if {P} > 2
             movi v1.2d, #0
             .endif
-            .if {N} > 4
+            .if {P} > 4
             movi v2.2d, #0
             .endif
             br x26
@@ -365,7 +384,7 @@ unsafe fn rows<const N: usize, const GROUP: usize, const BYPASS: bool, const WHA
             71:
             ", newest!("v3", "v4", "v16", "v28"), "
             shrn v0.2s, v0.2d, #16
-            .if {N} > 2
+            .if {P} > 2
             shrn2 v0.4s, v1.2d, #16
             ldr q3, [x0, #{OUTPUTS} - {BACK}]
             .else
@@ -376,14 +395,14 @@ unsafe fn rows<const N: usize, const GROUP: usize, const BYPASS: bool, const WHA
             add v3.4s, v3.4s, v12.4s
             add v3.4s, v3.4s, v7.4s
             sub v5.4s, v3.4s, v0.4s
-            .if {N} > 2
+            .if {P} > 2
             str q3, [x0, #{OUTPUTS} - {BACK}]
             str q5, [x0, #{ERRORS} - {BACK}]
             .else
             str d3, [x0, #{OUTPUTS} - {BACK}]
             str d5, [x0, #{ERRORS} - {BACK}]
             .endif
-            .if {N} > 4
+            .if {P} > 4
             shrn v2.2s, v2.2d, #16
             ldr d4, [x0, #{OUTPUTS} - {BACK} + 16]
             ushl v4.2s, v4.2s, v11.2s
@@ -402,6 +421,7 @@ unsafe fn rows<const N: usize, const GROUP: usize, const BYPASS: bool, const WHA
             b.ne 2b
         "),
         N = const N,
+        P = const at_once(N),
         GROUP = const if GROUP == 0 { 1 } else { GROUP },
         // Then the tables have large entries too.
         LOOK = const (GROUP == 0) as usize,
@@ -413,20 +433,22 @@ unsafe fn rows<const N: usize, const GROUP: usize, const BYPASS: bool, const WHA
         CHANNEL1 = const 4,
         CHANNEL2 = const 8,
         CHANNEL3 = const 12,
-        CHANNEL4 = const 16,
-        CHANNEL5 = const 20,
+        CHANNEL4 = const if N > 6 { 16 * PAIR } else { 16 },
+        CHANNEL5 = const if N > 6 { 16 * PAIR } else { 16 } + 4,
+        CHANNEL6 = const 16 * PAIR + 8,
+        CHANNEL7 = const 16 * PAIR + 12,
         CODES = const offset_of!(Plan, codes),
         BYPASSED = const offset_of!(Plan, bypass),
-        ORDERS = const offset_of!(Plan, orders),
-        MASK = const offset_of!(Plan, mask),
-        QUANTISER = const offset_of!(Plan, quantiser),
-        ADD = const offset_of!(Plan, add),
-        A = const offset_of!(Plan, a),
-        B = const offset_of!(Plan, b),
+        ORDERS = const if SECOND { offset_of!(Plan, second_orders) } else { offset_of!(Plan, orders) },
+        MASK = const offset_of!(Plan, mask) + if SECOND { 16 } else { 0 },
+        QUANTISER = const offset_of!(Plan, quantiser) + if SECOND { 16 } else { 0 },
+        ADD = const offset_of!(Plan, add) + if SECOND { 16 } else { 0 },
+        A = const if SECOND { offset_of!(Plan, second_a) } else { offset_of!(Plan, a) },
+        B = const if SECOND { offset_of!(Plan, second_b) } else { offset_of!(Plan, b) },
         THIRD_A = const offset_of!(Plan, third_a),
         THIRD_B = const offset_of!(Plan, third_b),
-        OUTPUTS = const offset_of!(Work, outputs) + 8 * row(N),
-        ERRORS = const offset_of!(Work, errors) + 8 * row(N),
+        OUTPUTS = const offset_of!(Work, outputs) + 8 * row(N) + if SECOND { 16 * PAIR } else { 0 },
+        ERRORS = const offset_of!(Work, errors) + 8 * row(N) + if SECOND { 16 * PAIR } else { 0 },
         ASIDE = const offset_of!(Work, aside),
         inout("x0") work.add(from * row(N)) => _,
         in("x1") work.add(to * row(N)),
@@ -436,7 +458,7 @@ unsafe fn rows<const N: usize, const GROUP: usize, const BYPASS: bool, const WHA
         out("x5") _, out("x6") _, out("x7") _, out("x8") _,
         inout("x9") plan => _,
         out("x10") _, out("x11") _, out("x12") _, out("x13") _, out("x14") _, out("x15") _,
-        out("x16") _, out("x24") _, out("x25") _, out("x26") _, out("x27") _,
+        out("x16") _, out("x17") _, out("x20") _, out("x24") _, out("x25") _, out("x26") _, out("x27") _,
         out("v0") _, out("v1") _, out("v2") _, out("v3") _, out("v4") _, out("v5") _, out("v6") _, out("v7") _,
         out("v8") _, out("v9") _, out("v10") _, out("v11") _, out("v12") _, out("v13") _, out("v14") _, out("v15") _,
         out("v16") _, out("v17") _, out("v18") _, out("v19") _, out("v20") _, out("v21") _, out("v22") _, out("v23") _,
@@ -476,6 +498,8 @@ unsafe fn read_rows<const N: usize, const GROUP: usize, const BYPASS: bool>(plan
         CHANNEL3 = const 8 * PAIR + 4,
         CHANNEL4 = const 16 * PAIR,
         CHANNEL5 = const 16 * PAIR + 4,
+        CHANNEL6 = const 24 * PAIR,
+        CHANNEL7 = const 24 * PAIR + 4,
         CODES = const offset_of!(Plan, codes),
         BYPASSED = const offset_of!(Plan, bypass),
         OUTPUTS = const offset_of!(Work, outputs) + 64,
@@ -488,7 +512,7 @@ unsafe fn read_rows<const N: usize, const GROUP: usize, const BYPASS: bool>(plan
         out("x5") _, out("x6") _, out("x7") _, out("x8") _,
         inout("x9") plan => _,
         out("x10") _, out("x11") _, out("x12") _, out("x13") _, out("x14") _, out("x15") _,
-        out("x16") _, out("x24") _, out("x27") _,
+        out("x16") _, out("x17") _, out("x20") _, out("x24") _, out("x27") _,
         options(nostack),
     );
     at.data = at.data.sub(7);
@@ -639,7 +663,7 @@ unsafe fn predict_pair<const A: usize, const B: usize>(coeffs: &[[i32; 2]; 15], 
     );
 }
 
-/// `predict_pair` by the orders, which together are 8 at most.
+/// `predict_pair` by the orders, each the higher of the two channels'.
 static PAIRS: [[unsafe fn(&[[i32; 2]; 15], *mut i32, usize); 5]; 9] = {
     macro_rules! orders {
         ($($a:literal)*) => {
@@ -653,9 +677,12 @@ type Run = unsafe fn(&Plan, &mut Work, usize, &mut Place);
 
 /// A block's rows, all of them, on large cores.
 unsafe fn large<const N: usize, const GROUP: usize, const BYPASS: bool>(plan: &Plan, work: &mut Work, count: usize, at: &mut Place) {
-    rows::<N, GROUP, BYPASS, READ>(plan, work, 0, BEHIND, at);
-    rows::<N, GROUP, BYPASS, BOTH>(plan, work, BEHIND, count, at);
-    rows::<N, 1, false, PREDICT>(plan, work, count - BEHIND, count, at);
+    rows::<N, GROUP, BYPASS, READ, false>(plan, work, 0, BEHIND, at);
+    rows::<N, GROUP, BYPASS, BOTH, false>(plan, work, BEHIND, count, at);
+    rows::<N, 1, false, PREDICT, false>(plan, work, count - BEHIND, count, at);
+    if N > 6 {
+        rows::<N, 1, false, PREDICT, true>(plan, work, 0, count, at);
+    }
 }
 
 /// The same on small ones.
@@ -685,32 +712,34 @@ fn chosen(n: usize, group: usize, bypass: bool) -> [Run; 2] {
         4: 0 1 2;
         5: 0 1 2;
         6: 0 1 2 3;
+        7: 0 1 2;
+        8: 0 1 2;
     }
 }
 
 impl Plan {
-    fn make(&mut self, s: &Substream, wide: bool) {
+    fn make(&mut self, s: &Part, wide: bool) {
         self.wide = wide;
-        let n = s.max + 1 - s.min;
-        let channels = &s.channels[s.min..=s.max];
-        self.bypass = s.bypass as u64;
+        let channels = &*s.channels;
+        let n = channels.len();
+        self.bypass = [s.bypass as u64, 0];
         let mut most = [0; CHANNELS];
         self.pairs = [[0; 2]; CHANNELS / 2];
         // A channel that isn't there.
         self.quantiser = [64; 8];
         self.small[(n - 1) / 2] = [[0; 2]; 15];
         self.small[(n - 1) / 2][1] = [64; 2];
-        for (k, (ch, quantiser)) in channels.iter().zip(&s.quantiser[s.min..=s.max]).enumerate() {
+        for (k, (ch, quantiser)) in channels.iter().zip(s.quantiser).enumerate() {
             let low = ch.lsbs - quantiser;
             most[k] = low as usize + if ch.huffman > 0 { 9 } else { 0 };
             let middle = match (ch.huffman, low) {
                 (0, 0) => 0,
                 (0, _) => 1 << (low - 1),
-                (kind, _) => (4i32 << low) >> kind,
+                (kind, _) => ((4i64 << low) >> kind) as i32,
             };
             // A residual without bits comes out of the loop as anything: that is shifted out.
             self.quantiser[k] = if most[k] == 0 { 64 } else { *quantiser as i32 };
-            self.add[k] = (ch.offset - middle) << quantiser;
+            self.add[k] = ch.offset.wrapping_sub(middle) << quantiser;
             self.mask[k] = -1 << quantiser;
             let orders = &mut self.pairs[k / 2];
             *orders = [orders[0].max(ch.orders[0] as u8), orders[1].max(ch.orders[1] as u8)];
@@ -731,6 +760,13 @@ impl Plan {
                 for i in 0..4 {
                     self.b[i][k] = b[i];
                 }
+            } else if n > 6 {
+                for i in 0..8 {
+                    self.second_a[i][k - 4] = a[i];
+                }
+                for i in 0..4 {
+                    self.second_b[i][k - 4] = b[i];
+                }
             } else {
                 for i in 0..8 {
                     self.third_a[i / 2][i % 2 * 2 + k - 4] = a[i];
@@ -740,8 +776,11 @@ impl Plan {
                 }
             }
         }
-        self.orders = [0, 1].map(|i| self.pairs.iter().map(|p| p[i] as u64).max().unwrap_or(0));
-        let low = |k: usize| channels[k].lsbs - s.quantiser[s.min + k];
+        // The highest of those that are predicted at once.
+        let orders = |pairs: &[[u8; 2]]| [0, 1].map(|i| pairs.iter().map(|p| p[i] as u64).max().unwrap_or(0));
+        let (first, second) = self.pairs.split_at(if n > 6 { 2 } else { CHANNELS / 2 });
+        (self.orders, self.second_orders) = (orders(first), orders(second));
+        let low = |k: usize| channels[k].lsbs - s.quantiser[k];
         let big = (0..n).any(|k| channels[k].huffman > 0 && low(k) > SMALL);
         let group = if big { 0 } else { group(&most[..n], s.bypass as usize) };
         for k in 0..n {
@@ -756,6 +795,7 @@ impl Past {
     /// channels.
     fn place(wide: bool, n: usize, k: usize, back: usize) -> usize {
         match wide {
+            true if n > 6 => k / 4 * 32 + (7 - back) * 4 + k % 4,
             true => (7 - back) * row(n) / 4 + k,
             false => k / 2 * 16 + (7 - back) * 2 + k % 2,
         }
@@ -771,7 +811,7 @@ impl Past {
                 for back in 0..8 {
                     let v = old.as_flattened()[Self::place(self.wide, n, k, back)];
                     new[Self::place(!self.wide, n, k, back)] = v;
-                    if !self.wide && k >= 4 {
+                    if !self.wide && k >= 4 && n <= 6 {
                         new[Self::place(true, n, k, back) + 2] = v;
                     }
                 }
@@ -785,39 +825,45 @@ impl Past {
 ///
 /// # Safety
 /// `usable()`, `bits` over what `Fast::load` was given, and `rows` from `done` on within a unit.
-pub unsafe fn read_and_predict(s: &mut Substream, which: usize, fast: &mut Fast, bits: &mut Bits, done: usize, rows: usize) {
-    let n = s.max + 1 - s.min;
+pub unsafe fn read_and_predict(s: Part, which: usize, fast: &mut Fast, bits: &mut Bits, done: usize, rows: usize) {
+    let n = s.channels.len();
     let wide = fast.wide;
     let (plan, work, past) = (&mut fast.plans[which], &mut fast.work, &mut fast.past[which]);
-    if std::mem::take(&mut s.changed) || plan.wide != wide {
-        plan.make(s, wide);
+    if s.changed || plan.wide != wide {
+        plan.make(&s, wide);
     }
-    if std::mem::take(&mut s.fresh) {
+    if s.fresh {
         *past = Past { rows: [[0; 8]; 16], wide };
     }
     if past.wide != wide {
         past.turn(n);
     }
-    for (k, ch) in s.channels[s.min..=s.max].iter_mut().enumerate() {
+    for (k, ch) in s.channels.iter_mut().enumerate() {
         // A header gave this channel its past errors.
         if std::mem::take(&mut ch.given) {
             for i in 0..4 {
                 let at = Past::place(wide, n, k, i);
                 let errors = past.rows[8..].as_flattened_mut();
                 errors[at] = ch.errors[i];
-                if wide && k >= 4 {
+                if wide && k >= 4 && n <= 6 {
                     errors[at + 2] = ch.errors[i];
                 }
             }
         }
     }
-    // The bytes of a row, and of what lies between the pairs of channels on small cores.
-    let (pitch, pairs) = if wide { (row(n), 1) } else { (8, n.div_ceil(2)) };
+    // The bytes of a row, and how many places there are.
+    let (pitch, places) = match wide {
+        true if n > 6 => (16, 2),
+        true => (row(n), 1),
+        false => (8, n.div_ceil(2)),
+    };
+    // From one place to the next, in numbers.
+    let (apart, kept_apart) = (pitch / 4 * PAIR, pitch * 2);
     let kept = past.rows.as_mut_ptr().cast::<i32>();
     let (outputs, errors) = (work.outputs.as_mut_ptr().cast::<i32>(), work.errors.as_mut_ptr().cast::<i32>());
-    for pair in 0..pairs {
-        copy(kept.add(16 * pair), outputs.add(2 * PAIR * pair), pitch / 2);
-        copy(kept.add(64 + 16 * pair), errors.add(2 * PAIR * pair), pitch / 2);
+    for place in 0..places {
+        copy(kept.add(kept_apart * place), outputs.add(apart * place), pitch / 2);
+        copy(kept.add(64 + kept_apart * place), errors.add(apart * place), pitch / 2);
     }
 
     let (byte, bit) = (bits.at() / 8, bits.at() as u64 % 8);
@@ -839,29 +885,33 @@ pub unsafe fn read_and_predict(s: &mut Substream, which: usize, fast: &mut Fast,
     bits.go_to(8 * at.data.offset_from(start) as usize - (at.left as usize & 63) - s.bypass as usize);
 
     let end = rows * pitch / 4;
-    for pair in 0..pairs {
-        copy(outputs.add(2 * PAIR * pair + end), kept.add(16 * pair), pitch / 2);
-        copy(errors.add(2 * PAIR * pair + end), kept.add(64 + 16 * pair), pitch / 2);
+    for place in 0..places {
+        copy(outputs.add(apart * place + end), kept.add(kept_apart * place), pitch / 2);
+        copy(errors.add(apart * place + end), kept.add(64 + kept_apart * place), pitch / 2);
     }
     if s.bypass > 0 {
         for (i, to) in fast.bypassed[..rows].iter_mut().enumerate() {
             *to = (*aside.add(i * pitch / 8) >> (64 - s.bypass)) as i32;
         }
     }
-    let to = &mut fast.columns[s.min..=s.max];
+    let to = &mut fast.columns[s.min..s.min + n];
     if pitch == 8 {
         for (pair, to) in to.chunks_mut(2).enumerate() {
             columns_of_pair(outputs.add(2 * PAIR * pair + 16), to, done, rows);
         }
     } else {
-        columns(outputs.add(2 * pitch), pitch / 4, to, done, rows);
+        for (place, to) in to.chunks_mut(if places > 1 { 4 } else { n }).enumerate() {
+            columns(outputs.add(apart * place + 2 * pitch), pitch / 4, to, done, rows);
+        }
     }
 }
 
 #[inline(always)]
 unsafe fn copy(from: *const i32, to: *mut i32, vectors: usize) {
-    for i in 0..vectors {
-        vst1q_s32(to.add(4 * i), vld1q_s32(from.add(4 * i)));
+    for i in (0..vectors).step_by(4) {
+        // Both ways two registers at a time.
+        let four = from.add(4 * i).cast::<[i32; 16]>().read_unaligned();
+        to.add(4 * i).cast::<[i32; 16]>().write_unaligned(four);
     }
 }
 
@@ -1283,4 +1333,103 @@ pub fn sums(data: &[u8]) -> (u8, u8) {
         return unsafe { folded_sums(data) };
     }
     bits::sums(data)
+}
+
+/// Give `channels` their past from where the loops keep it, or take it from them.
+pub fn move_past(channels: &mut [Channel], past: &mut Past, back: bool) {
+    let (n, wide) = (channels.len(), past.wide);
+    for (k, ch) in channels.iter_mut().enumerate() {
+        let (outputs, errors) = past.rows.split_at_mut(8);
+        for (kept, own) in [(outputs, &mut ch.outputs[..]), (errors, &mut ch.errors[..])] {
+            for (i, v) in own.iter_mut().enumerate() {
+                let at = Past::place(wide, n, k, i);
+                let kept = kept.as_flattened_mut();
+                if !back {
+                    *v = kept[at];
+                    continue;
+                }
+                kept[at] = *v;
+                if wide && k >= 4 && n <= 6 {
+                    kept[at + 2] = *v;
+                }
+            }
+        }
+    }
+}
+
+/// `wide_matrix` with `N` terms, whose numbers change over the access unit if it is `MOVING`.
+unsafe fn wide_matrix_of<const N: usize, const MOVING: bool>(m: &WideMatrix, rows: usize) {
+    // The sums of eight rows, two in a vector.
+    macro_rules! sums {
+        ($by:expr, $at:expr) => {{
+            let mut sums = [vdupq_n_s64(0); 4];
+            for i in 0..N {
+                let (from, by) = (m.from[i].add($at), vld1q_dup_s32($by.as_ptr().add(i)));
+                let (a, b) = (vld1q_s32(from), vld1q_s32(from.add(4)));
+                sums[0] = vmlal_s32(sums[0], vget_low_s32(a), vget_low_s32(by));
+                sums[1] = vmlal_high_s32(sums[1], a, by);
+                sums[2] = vmlal_s32(sums[2], vget_low_s32(b), vget_low_s32(by));
+                sums[3] = vmlal_high_s32(sums[3], b, by);
+            }
+            sums
+        }};
+    }
+    let (mask, ones, down) = (vdupq_n_s32(m.mask), vdupq_n_s32(m.bits), vdupq_n_s32(-(m.bit as i32)));
+    let mut part = m.part;
+    for at in (0..rows).step_by(8) {
+        let mut sums = sums!(m.coeffs, at);
+        if MOVING {
+            for (sum, change) in sums.iter_mut().zip(sums!(m.deltas, at)) {
+                let parts = vcreate_u32(part as u64 | ((part + m.step) as u64) << 32);
+                part += 2 * m.step;
+                let change = vreinterpretq_u64_s64(vshrq_n_s64::<18>(change));
+                let high = vshlq_n_u64::<32>(vmull_u32(vshrn_n_u64::<32>(change), parts));
+                *sum = vaddq_s64(*sum, vreinterpretq_s64_u64(vmlal_u32(high, vmovn_u64(change), parts)));
+            }
+        }
+        for (i, two) in sums.as_chunks::<2>().0.iter().enumerate() {
+            let sum = vshrn_high_n_s64::<18>(vshrn_n_s64::<18>(two[0]), two[1]);
+            let bits = vreinterpretq_s32_u32(vshlq_u32(vreinterpretq_u32_s32(vld1q_s32(m.bypassed.add(at + 4 * i))), down));
+            vst1q_s32(m.to.add(at + 4 * i), vaddq_s32(vandq_s32(sum, mask), vandq_s32(bits, ones)));
+        }
+    }
+}
+
+/// Work out one of Atmos's matrices on `rows` rows. Up to seven more are written.
+///
+/// # Safety
+/// Room for whole vectors in all columns.
+pub unsafe fn wide_matrix(m: &WideMatrix, rows: usize) {
+    type Way = unsafe fn(&WideMatrix, usize);
+    macro_rules! ways {
+        ($($n:literal)*) => { [$([wide_matrix_of::<$n, false>, wide_matrix_of::<$n, true>]),*] };
+    }
+    static WAYS: [[Way; 2]; WIDE_TERMS + 1] = ways!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17);
+    WAYS[m.terms][m.moving as usize](m, rows)
+}
+
+/// Shift a column's samples to where they belong and give them to `to`, clipped to 24 bits. Gives all
+/// of them folded together, from before the clipping.
+///
+/// # Safety
+/// None is needed; it is as on x86-64.
+pub unsafe fn wide_output(from: &[i32], to: &mut [i32], shift: i32) -> u32 {
+    // To the right when it is negative.
+    let by = vdupq_n_s32(shift);
+    let (low, high) = (vdupq_n_s32(-1 << 23), vdupq_n_s32((1 << 23) - 1));
+    let mut fold = vdupq_n_s32(0);
+    let ((from, last), (to, end)) = (from[..to.len()].as_chunks::<4>(), to.as_chunks_mut::<4>());
+    for (from, to) in from.iter().zip(to) {
+        let v = vshlq_s32(vld1q_s32(from.as_ptr()), by);
+        fold = veorq_s32(fold, v);
+        vst1q_s32(to.as_mut_ptr(), vminq_s32(vmaxq_s32(v, low), high));
+    }
+    let v = veor_s32(vget_low_s32(fold), vget_high_s32(fold));
+    let mut fold = (vget_lane_s32::<0>(v) ^ vget_lane_s32::<1>(v)) as u32;
+    for (from, to) in last.iter().zip(end) {
+        let v = *from << shift.max(0) >> (-shift).max(0);
+        fold ^= v as u32;
+        *to = v.clamp(-1 << 23, (1 << 23) - 1);
+    }
+    fold
 }

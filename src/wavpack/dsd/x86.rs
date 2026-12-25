@@ -130,7 +130,7 @@ const _: () = assert!(std::mem::offset_of!(Work, filters) == 1056 && ONE == 1 <<
 /// The CPU must have AVX2, BMI2 and LZCNT.
 #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
 pub(super) unsafe fn write<const N: usize>(data: &[u8], state: &mut High, c: &mut Coder, out: &mut [u8], at: usize, limit: usize) -> usize {
-    // A pair of bytes writes less than 40, at most, after `limit` was last looked at.
+    // A pair of bytes writes at most `MOST_AFTER` after `limit` was last looked at.
     let limit = limit.min(out.len().saturating_sub(super::MOST_AFTER));
     let len = data.len() / N;
     if len == 0 || at >= limit {

@@ -9,7 +9,7 @@
 //! arithmetic decoder says whether the prediction was right. Nearly all the time goes on
 //! that, in `stretch`. The prediction is split in two: the sixteen newest bits go through
 //! lookup tables, and what the 112 before them come to is added up beforehand, four bits at a
-//! time (`Rows`), while the CPU waits for the arithmetic decoder. There are three versions of
+//! time (`Rows`; the x86 assembly multiplies them out instead), while the CPU waits for the arithmetic decoder. There are three versions of
 //! the loop, chosen when the program runs: one in assembly (`x86`) for x86 CPUs with AVX2, one
 //! in assembly for 64-bit ARM (`arm`), and one in Rust that asks nothing of the CPU.
 //! Where several frames are wanted, `DstFrames` does eight at once on x86 CPUs (`many`).
@@ -362,6 +362,9 @@ impl DstDecoder {
 
     /// `padded`: the frame and `PADDING` zeros.
     fn read_header(&mut self, padded: &[u8], out: &mut [u8]) -> Result<Option<Start>> {
+        if self.frame_len < MIN_FSEG_LEN as usize / 8 {
+            bail!("DST: frames too short");
+        }
         let data = &padded[..padded.len() - PADDING];
         let total = self.frame_bytes();
         if out.len() < total {
@@ -825,7 +828,7 @@ impl Ac<'_> {
         }
     }
 
-    /// Decode one bit; `p` is the probability out of 256 that it is 1, shifted up by
+    /// Decode one bit; `p` is the probability out of 256 that it is 0, shifted up by
     /// `AC_TOP`. Returns the bit.
     #[inline(always)]
     fn bit(&mut self, p: u64) -> u32 {
@@ -1008,7 +1011,7 @@ fn stretch<'a, const N: usize, const ASM: bool>(ac: Ac<'a>, work: &mut Work, row
                 let h = near[$ch];
                 let predict = work.sums[$ch][at].wrapping_add(chan.near[1][(h >> 8) as u8 as usize]).wrapping_add(chan.near[0][h as u8 as usize]);
                 let idx = (predict.unsigned_abs() as u32 >> AC_QSTEP).min(AC_HISMAX as u32 - 1);
-                // The decoded bit says whether the prediction was wrong. Only it waits for the
+                // The decoded bit is 1 when the prediction was right. Only it waits for the
                 // arithmetic decoder; the prediction is put in place before.
                 let predicted = (h << 1) | (predict as u16 >> 15) as u32;
                 near[$ch] = predicted ^ ac.bit(chan.p[idx as usize]);

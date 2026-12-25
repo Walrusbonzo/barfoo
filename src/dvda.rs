@@ -188,8 +188,8 @@ fn parse_pack(s: &[u8]) -> Option<Packet<'_>> {
 /// can't ask for gigabytes.
 const AUDIO_TS_IFO_SECTORS: usize = 512;
 
-/// The contents of AUDIO_TS/AUDIO_TS.IFO: identifies the disc for its metabase file.
-pub fn audio_ts_ifo(path: &str) -> Result<Vec<u8>> {
+/// The image, opened, and what its AUDIO_TS folder holds.
+fn audio_ts(path: &str) -> Result<(File, Vec<(String, u32, u32, bool)>)> {
     let mut f = File::open(path)?;
     let pvd = read_at(&mut f, 16, 1)?;
     if &pvd[1..6] != b"CD001" {
@@ -201,6 +201,12 @@ pub fn audio_ts_ifo(path: &str) -> Result<Vec<u8>> {
         .find(|e| e.0 == "AUDIO_TS" && e.3)
         .ok_or_else(|| anyhow!("{path}: not a DVD-Audio image (no AUDIO_TS)"))?;
     let files = list_dir(&mut f, *ext, *size)?;
+    Ok((f, files))
+}
+
+/// The contents of AUDIO_TS/AUDIO_TS.IFO: identifies the disc for its metabase file.
+pub fn audio_ts_ifo(path: &str) -> Result<Vec<u8>> {
+    let (mut f, files) = audio_ts(path)?;
     let ifo = files.iter().find(|e| e.0 == "AUDIO_TS.IFO").ok_or_else(|| anyhow!("{path}: no AUDIO_TS.IFO"))?;
     let mut d = read_at(&mut f, ifo.1 as u64, (ifo.2 as usize).div_ceil(SECTOR).clamp(1, AUDIO_TS_IFO_SECTORS))?;
     d.truncate(ifo.2 as usize);
@@ -209,17 +215,7 @@ pub fn audio_ts_ifo(path: &str) -> Result<Vec<u8>> {
 
 /// All titles that have audio in AOB files.
 pub fn open_disc(path: &str) -> Result<Vec<Title>> {
-    let mut f = File::open(path)?;
-    let pvd = read_at(&mut f, 16, 1)?;
-    if &pvd[1..6] != b"CD001" {
-        bail!("{path}: no ISO 9660 filesystem");
-    }
-    let root = list_dir(&mut f, le32(&pvd, 158), le32(&pvd, 166))?;
-    let (_, ext, size, _) = root
-        .iter()
-        .find(|e| e.0 == "AUDIO_TS" && e.3)
-        .ok_or_else(|| anyhow!("{path}: not a DVD-Audio image (no AUDIO_TS)"))?;
-    let files = list_dir(&mut f, *ext, *size)?;
+    let (mut f, files) = audio_ts(path)?;
     let mut titles = Vec::new();
     for ts in 1..=99u32 {
         let Some(ifo) = files.iter().find(|e| e.0 == format!("ATS_{ts:02}_0.IFO")) else { break };

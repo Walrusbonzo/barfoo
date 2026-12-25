@@ -40,6 +40,8 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 
 /**
  * Player mode's music sources: the library folders barfoo may add from, on SMB or NFS shares
@@ -64,7 +66,10 @@ fun SourcesScreen(close: () -> Unit) {
         val path = uri?.let { localPath(it) } ?: return@rememberLauncherForActivityResult
         if (path !in sources.folders) save(sources.copy(folders = sources.folders + path))
     }
-    val filesAccess = Build.VERSION.SDK_INT < 30 || Environment.isExternalStorageManager()
+    fun hasFilesAccess() = Build.VERSION.SDK_INT < 30 || Environment.isExternalStorageManager()
+    var filesAccess by remember { mutableStateOf(hasFilesAccess()) }
+    // It is given on a screen of the system's.
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { filesAccess = hasFilesAccess() }
     val askStorage = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {}
 
     BackHandler(onBack = close)

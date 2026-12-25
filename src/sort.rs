@@ -67,7 +67,7 @@ fn track_number(t: &Track) -> u32 {
 }
 
 /// The album artist, or the artist when the tags have none.
-fn album_artist(t: &Track) -> &str {
+pub fn album_artist(t: &Track) -> &str {
     if t.album_artist.trim().is_empty() { &t.artist } else { &t.album_artist }
 }
 
@@ -81,7 +81,12 @@ fn disc_number(t: &Track) -> u32 {
 /// a DVD-Audio title, a Blu-ray playlist's audio stream, an SACD area.
 pub fn disc_part(t: &Track) -> u32 {
     let disc = t.path.to_lowercase().ends_with(".iso") || crate::bluray::is_folder_disc(&t.path);
-    if disc { t.subtrack / 100 } else { 0 }
+    match t.codec.as_str() {
+        _ if !disc => 0,
+        // Up to 255 tracks in each area.
+        "dsd" | "dst" => t.subtrack / 1000,
+        _ => t.subtrack / 100,
+    }
 }
 
 /// Album, then its format, then disc and track.

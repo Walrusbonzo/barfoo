@@ -239,7 +239,7 @@ macro_rules! lpc_hybrid {
     };
 }
 
-/// A predictor of order 5 to 12 as four terms in variables and a block of eight from the
+/// A predictor of order 9 to 12 as four terms in variables and a block of eight from the
 /// slice, the coefficients beyond the order being zero. The fixed block of eight is what the
 /// compiler vectorises most readily.
 macro_rules! lpc_block_of_eight {

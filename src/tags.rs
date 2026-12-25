@@ -1,7 +1,8 @@
 //! Reading and writing tags, with foobar2000's field names (`artist`, `album artist`,
 //! `tracknumber`, `totaltracks`, ...) as the common vocabulary. FLAC is edited by barfoo itself
-//! (`flac::metadata_edit`) and WavPack's APEv2 tag with lofty; MP3, MP4/M4A and Ogg/Opus are
-//! rewritten by FFmpeg with the audio copied untouched.
+//! (`flac::metadata_edit`), and WavPack's APEv2 tag, MP3, MP4/M4A and Ogg/Opus with lofty (`edit`).
+//! FFmpeg reads the tags of all but FLAC; it rewrites a file, with the audio copied, to move an MP4's
+//! index, to remove all tags, and for FLAC in Ogg.
 #![cfg_attr(not(feature = "gui"), allow(dead_code))]
 
 use crate::flac::format::BLOCK_PICTURE;
@@ -10,6 +11,9 @@ use crate::titlefmt::Fields;
 use crate::track::Track;
 use anyhow::{bail, Context, Result};
 use std::path::Path;
+
+mod edit;
+pub(crate) use edit::replace;
 
 /// Shown in the Properties dialog in this order, even when empty (as foobar2000 does).
 pub const STANDARD: &[(&str, &str)] = &[
@@ -36,7 +40,7 @@ const NOT_TAGS: &[&str] = &[
 ];
 
 /// The foobar2000 field name for a tag key as FFmpeg reports it.
-fn field_name(key: &str) -> String {
+pub fn field_name(key: &str) -> String {
     let k = key.to_lowercase();
     match k.as_str() {
         "album_artist" | "albumartist" | "album artist" => "album artist",
@@ -45,6 +49,8 @@ fn field_name(key: &str) -> String {
         "tracktotal" | "totaltracks" => "totaltracks",
         "disc" => "discnumber",
         "disctotal" | "totaldiscs" => "totaldiscs",
+        // An ID3v2 comment without a description, with its language.
+        _ if k.strip_prefix("comment-").is_some_and(|l| l.len() == 3 && !l.contains('-')) => "comment",
         _ => return k,
     }
     .to_string()
@@ -150,6 +156,9 @@ pub fn read_with_pictures(path: &str) -> Result<(Fields, usize)> {
             }
         }
     }
+    if ext(path) == "mp3" {
+        f.extend(edit::mp3_lists(path).unwrap_or_default());
+    }
     Ok((f, pictures))
 }
 
@@ -251,15 +260,22 @@ pub fn write(path: &str, current: &Fields, changes: &Fields) -> Result<()> {
     if changes.is_empty() {
         return Ok(());
     }
+    edit::check(changes)?;
     match ext(path).as_str() {
         "flac" => write_flac(path, changes),
         "wv" => write_wavpack(path, current, changes),
-        "mp3" | "m4a" | "mp4" | "ogg" | "oga" | "opus" => write_ffmpeg(path, current, changes),
+        "mp3" => edit::mp3(path, current, changes, true),
+        "m4a" | "mp4" => edit::mp4(path, current, changes, true),
+        "ogg" | "oga" | "opus" => match edit::ogg(path, changes, true)? {
+            true => Ok(()),
+            false => write_ffmpeg(path, current, changes),
+        },
         e => bail!("cannot write tags to .{e} files"),
     }
 }
 
-fn write_flac(path: &str, changes: &Fields) -> Result<()> {
+/// What `changes` means for Vorbis comments: the names to remove, then the comments to add.
+fn vorbis_changes(changes: &Fields) -> (Vec<String>, Vec<(String, &str)>) {
     let (mut remove, mut add) = (Vec::new(), Vec::new());
     for (field, value) in changes {
         let key = vorbis_key(field);
@@ -277,6 +293,11 @@ fn write_flac(path: &str, changes: &Fields) -> Result<()> {
         add.extend(split_values(field, value).into_iter().map(|v| (key.clone(), v)));
         remove.push(key);
     }
+    (remove, add)
+}
+
+fn write_flac(path: &str, changes: &Fields) -> Result<()> {
+    let (remove, add) = vorbis_changes(changes);
     let remove: Vec<&str> = remove.iter().map(String::as_str).collect();
     let add: Vec<(&str, &str)> = add.iter().map(|(k, v)| (k.as_str(), *v)).collect();
     edit_flac(path, Padding::Use, |m| Ok(m.replace_tags(&remove, &add)?))
@@ -384,7 +405,18 @@ pub(crate) fn write_wavpack(path: &str, current: &Fields, changes: &Fields) -> R
     let mut ape = read_wavpack_ape(path)?;
     let merged = with_partners(current, changes);
     for (field, value) in &merged {
+        let aliases: &[&str] = match field.as_str() {
+            "date" => &["Date"],
+            "album artist" => &["AlbumArtist", "Album_Artist"],
+            "totaltracks" => &["TotalTracks", "TrackTotal"],
+            "totaldiscs" => &["TotalDiscs", "DiscTotal"],
+            _ => &[],
+        };
+        for a in aliases {
+            ape.remove(a);
+        }
         let (key, value) = match field.as_str() {
+            // Part of the number.
             "totaltracks" | "totaldiscs" => continue,
             "tracknumber" | "discnumber" => {
                 let total = merged.get(if field == "tracknumber" { "totaltracks" } else { "totaldiscs" }).filter(|t| !t.is_empty());
@@ -395,15 +427,7 @@ pub(crate) fn write_wavpack(path: &str, current: &Fields, changes: &Fields) -> R
             }
             _ => (ape_key(field), value.clone()),
         };
-        let aliases: &[&str] = match field.as_str() {
-            "date" => &["Date"],
-            "album artist" => &["AlbumArtist", "Album_Artist"],
-            _ => &[],
-        };
         ape.remove(&key);
-        for a in aliases {
-            ape.remove(a);
-        }
         let values = split_values(field, &value);
         if !values.is_empty() {
             // APEv2 separates several values with NUL.
@@ -414,158 +438,62 @@ pub(crate) fn write_wavpack(path: &str, current: &Fields, changes: &Fields) -> R
     save_ape(path, &ape)
 }
 
-/// After FFmpeg rewrote an MP3 into `tmp`, keep only the tags it wrote and put the original
-/// audio back, byte for byte. FFmpeg writes a fresh Xing/Info header frame of its own, adds one
-/// to files that had none, and labels it "Lavf", which makes decoders skip 529 more samples at
-/// the start: the audio, header frame included, is not FFmpeg's to change.
-fn keep_mp3_audio(path: &str, tmp: &Path) -> Result<()> {
-    let original = std::fs::read(path).with_context(|| format!("read {path}"))?;
-    let rewritten = std::fs::read(tmp).context("read FFmpeg's copy")?;
-    let (s1, e1) = crate::mp3fix::audio_region(&original);
-    let (s2, e2) = crate::mp3fix::audio_region(&rewritten);
-    let mut out = Vec::with_capacity(original.len());
-    out.extend_from_slice(&rewritten[..s2]);
-    out.extend_from_slice(&original[s1..e1]);
-    out.extend_from_slice(&rewritten[e2..]);
-    std::fs::write(tmp, out).context("write the tagged copy")
-}
-
-/// The ID3v2 version barfoo writes MP3 tags as (FFmpeg's `-id3v2_version`): 2.4, as
-/// foobar2000 does, with multiple values and UTF-8 text.
+/// The ID3v2 version barfoo writes MP3 tags as: 2.4, with UTF-8 text. Several values are written as
+/// one, joined by "; ", as FFmpeg reads only the first of them.
 pub const MP3_ID3V2: &str = "4";
 
+/// Change the comments of a file only FFmpeg can rewrite: FLAC in Ogg.
 fn write_ffmpeg(path: &str, current: &Fields, changes: &Fields) -> Result<()> {
-    let merged = with_partners(current, changes);
-    let p = Path::new(path);
-    let tmp = p.with_file_name(format!(".{}.barfoo-tags.{}", p.file_stem().unwrap_or_default().to_string_lossy(), ext(path)));
-    let mut cmd = crate::config::tool("ffmpeg");
-    cmd.args(["-nostdin", "-v", "error", "-y", "-i"]).arg(path).args(["-map", "0", "-c", "copy", "-map_metadata", "0"]);
-    let ogg = matches!(ext(path).as_str(), "ogg" | "oga" | "opus");
-    for (k, v) in ffmpeg_pairs(&merged) {
-        // Ogg keeps its tags on the stream, the other formats on the file.
-        cmd.arg(if ogg { "-metadata:s:a:0" } else { "-metadata" }).arg(format!("{k}={v}"));
+    let mut args = Vec::new();
+    // Under all the names they may have.
+    for key in vorbis_changes(changes).0 {
+        args.extend(["-metadata:s:a:0".to_string(), format!("{key}=")]);
     }
-    if ext(path) == "mp3" {
-        cmd.args(["-id3v2_version", MP3_ID3V2]);
+    for (k, v) in ffmpeg_pairs(&with_partners(current, changes)) {
+        // Ogg keeps its tags on the stream.
+        args.extend(["-metadata:s:a:0".to_string(), format!("{k}={v}")]);
     }
-    cmd.arg(&tmp);
-    let out = cmd.output().context("run ffmpeg")?;
-    if !out.status.success() {
-        let _ = std::fs::remove_file(&tmp);
-        bail!("ffmpeg: {}", String::from_utf8_lossy(&out.stderr).trim());
-    }
-    if ext(path) == "mp3" {
-        if let Err(e) = keep_mp3_audio(path, &tmp) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(e);
-        }
-    }
-    if let Ok(meta) = std::fs::metadata(path) {
-        let _ = std::fs::set_permissions(&tmp, meta.permissions());
-    }
-    std::fs::rename(&tmp, path).with_context(|| format!("replace {path}"))?;
-    if matches!(ext(path).as_str(), "m4a" | "mp4") {
-        // FFmpeg's MP4 writer only knows the iTunes fields; the rest (ReplayGain, performer,
-        // MusicBrainz ids...) are freeform atoms, put back with lofty.
-        let mut free = Fields::new();
-        for (k, v) in current.iter().chain(changes.iter()) {
-            if !MP4_NATIVE.contains(&k.as_str()) && !TECHNICAL.contains(&k.as_str()) {
-                free.insert(k.clone(), v.clone());
-            }
-        }
-        write_mp4_freeform(path, &free)?;
-    }
-    Ok(())
-}
-
-/// Fields FFmpeg writes to MP4 as iTunes atoms.
-const MP4_NATIVE: &[&str] = &[
-    "title", "artist", "album artist", "album", "date", "tracknumber", "totaltracks", "discnumber", "totaldiscs", "genre",
-    "composer", "comment", "copyright", "grouping", "lyrics", "description",
-];
-
-/// Set (or with an empty value remove) `----:com.apple.iTunes:NAME` atoms.
-fn write_mp4_freeform(path: &str, fields: &Fields) -> Result<()> {
-    use lofty::config::{ParseOptions, WriteOptions};
-    use lofty::file::AudioFile;
-    use lofty::mp4::{Atom, AtomData, AtomIdent, Mp4File};
-    use lofty::tag::TagExt;
-    if fields.is_empty() {
-        return Ok(());
-    }
-    let mp4 = Mp4File::read_from(&mut std::fs::File::open(path)?, ParseOptions::new()).context("read MP4 tags")?;
-    let mut ilst = mp4.ilst().cloned().unwrap_or_default();
-    for (k, v) in fields {
-        // foobar2000 writes ReplayGain names in lower case, everything else in upper case.
-        let name = if k.starts_with("replaygain_") { k.clone() } else { k.to_uppercase() };
-        let ident = AtomIdent::Freeform { mean: "com.apple.iTunes".into(), name: name.into() };
-        let _ = ilst.remove(&ident).count();
-        if !v.is_empty() {
-            ilst.insert(Atom::new(ident.into_owned(), AtomData::UTF8(v.clone())));
-        }
-    }
-    ilst.save_to_path(path, WriteOptions::default()).context("write MP4 tags")?;
-    Ok(())
+    remux(path, &args.iter().map(String::as_str).collect::<Vec<_>>(), true)
 }
 
 /// Rewrite a file through FFmpeg with the audio copied: `extra` adds arguments (tag removal,
-/// faststart...). Keeps permissions; the original is replaced only when the copy succeeded.
+/// faststart...).
 fn remux(path: &str, extra: &[&str], keep_tags: bool) -> Result<()> {
-    let p = Path::new(path);
-    let tmp = p.with_file_name(format!(".{}.barfoo-tmp.{}", p.file_stem().unwrap_or_default().to_string_lossy(), ext(path)));
-    let mut cmd = crate::config::tool("ffmpeg");
-    cmd.args(["-nostdin", "-v", "error", "-y", "-i"]).arg(path).args(["-c", "copy"]);
-    if keep_tags {
-        cmd.args(["-map", "0", "-map_metadata", "0"]);
-    }
-    cmd.args(extra);
-    if ext(path) == "mp3" {
+    replace(path, |from, to| {
+        let mut cmd = crate::config::tool("ffmpeg");
+        cmd.args(["-nostdin", "-v", "error", "-y", "-i"]).arg(from).args(["-c", "copy"]);
         if keep_tags {
-            cmd.args(["-id3v2_version", MP3_ID3V2]);
+            cmd.args(["-map", "0", "-map_metadata", "0"]);
         }
-    }
-    cmd.arg(&tmp);
-    let out = cmd.output().context("run ffmpeg")?;
-    if !out.status.success() {
-        let _ = std::fs::remove_file(&tmp);
-        bail!("ffmpeg: {}", String::from_utf8_lossy(&out.stderr).trim());
-    }
-    if ext(path) == "mp3" {
-        if let Err(e) = keep_mp3_audio(path, &tmp) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(e);
+        let out = cmd.args(extra).arg(to).output().context("run ffmpeg")?;
+        if !out.status.success() {
+            bail!("ffmpeg: {}", String::from_utf8_lossy(&out.stderr).trim());
         }
-    }
-    if let Ok(meta) = std::fs::metadata(path) {
-        let _ = std::fs::set_permissions(&tmp, meta.permissions());
-    }
-    std::fs::rename(&tmp, path).with_context(|| format!("replace {path}"))?;
-    Ok(())
+        if matches!(ext(path).as_str(), "m4a" | "mp4") {
+            edit::restore_mp4(from, to, keep_tags)?;
+        }
+        Ok(())
+    })
 }
 
 /// Utilities > Optimize file layout: tags ahead of the audio with modest padding (FLAC 4 KiB),
 /// or with `minimize` no padding at all. MP4 gets its index moved to the front (faststart).
-/// MP3, Ogg and WavPack are rewritten without padding either way.
+/// MP3, Ogg and WavPack have their tags written again either way.
 pub fn optimize(path: &str, minimize: bool) -> Result<()> {
     match ext(path).as_str() {
         "flac" => {
             edit_flac(path, Padding::Exact(if minimize { 0 } else { 4096 }), |_| Ok(()))
         }
-        "m4a" | "mp4" => {
-            let current = read(path)?;
-            remux(path, &["-movflags", "+faststart"], true)?;
-            let free: Fields = current.into_iter().filter(|(k, _)| !MP4_NATIVE.contains(&k.as_str())).collect();
-            write_mp4_freeform(path, &free)
-        }
+        "m4a" | "mp4" => remux(path, &["-movflags", "+faststart"], true),
         // The APEv2 tag sits after the audio and has no padding: saving it again tidies it.
         "wv" => save_ape(path, &read_wavpack_ape(path)?),
-        "mp3" | "ogg" | "oga" | "opus" => remux(path, &[], true),
+        "mp3" | "ogg" | "oga" | "opus" => rewrite(path),
         e => bail!("can't optimise .{e} files"),
     }
 }
 
 /// Utilities > Rewrite file tags: write the file's tags back out (FLAC Vorbis comments
-/// re-serialised; MP3 as ID3v2.4 without ID3v1; other formats rewritten whole).
+/// re-serialised; MP3 as ID3v2.4 without ID3v1).
 pub fn rewrite(path: &str) -> Result<()> {
     match ext(path).as_str() {
         // Every comment as stored, in its order: `read` leaves some out (the channel mask,
@@ -574,14 +502,13 @@ pub fn rewrite(path: &str) -> Result<()> {
             let comments = m.comments()?;
             Ok(m.set_comments(&comments)?)
         }),
-        "m4a" | "mp4" => {
-            let current = read(path)?;
-            remux(path, &[], true)?;
-            let free: Fields = current.into_iter().filter(|(k, _)| !MP4_NATIVE.contains(&k.as_str())).collect();
-            write_mp4_freeform(path, &free)
-        }
+        "m4a" | "mp4" => edit::mp4(path, &Fields::new(), &Fields::new(), true),
         "wv" => save_ape(path, &read_wavpack_ape(path)?),
-        "mp3" | "ogg" | "oga" | "opus" => remux(path, &[], true),
+        "mp3" => edit::mp3(path, &read(path)?, &Fields::new(), true),
+        "ogg" | "oga" | "opus" => match edit::ogg(path, &Fields::new(), true)? {
+            true => Ok(()),
+            false => remux(path, &[], true),
+        },
         e => bail!("can't rewrite tags of .{e} files"),
     }
 }
@@ -634,17 +561,17 @@ pub fn clear_pictures(path: &str) -> Result<()> {
             }
             save_ape(path, &ape)
         }
-        "m4a" | "mp4" => {
-            let current = read(path)?;
-            remux(path, &["-map", "-0:v"], true)?;
-            let free: Fields = current.into_iter().filter(|(k, _)| !MP4_NATIVE.contains(&k.as_str())).collect();
-            write_mp4_freeform(path, &free)
-        }
-        _ => remux(path, &["-map", "-0:v"], true),
+        "m4a" | "mp4" => edit::mp4(path, &Fields::new(), &Fields::new(), false),
+        "mp3" => edit::mp3(path, &read(path)?, &Fields::new(), false),
+        "ogg" | "oga" | "opus" => match edit::ogg(path, &Fields::new(), false)? {
+            true => Ok(()),
+            false => remux(path, &["-map", "-0:v"], true),
+        },
+        e => bail!("can't remove pictures from .{e} files"),
     }
 }
 
-/// Save the file's first embedded picture beside it as folder.jpg, folder.png or folder.bmp
+/// Save the file's front cover (or, without one, its first embedded picture) beside it as folder.jpg, folder.png or folder.bmp
 /// (named for what the picture is), unless the folder already has a picture of its own
 /// (folder, cover or front, in any of those formats). Returns the file written, if any.
 pub fn extract_cover(path: &str) -> Result<Option<std::path::PathBuf>> {
@@ -654,7 +581,8 @@ pub fn extract_cover(path: &str) -> Result<Option<std::path::PathBuf>> {
         return Ok(None);
     }
     if let Some(i) = flac_info(path)? {
-        let Some(pic) = i.pictures.first() else { return Ok(None) };
+        let front = i.pictures.iter().find(|p| p.picture_type == 3);
+        let Some(pic) = front.or(i.pictures.first()) else { return Ok(None) };
         // Named for what it is, which isn't always what the file calls it.
         let ext = match pic.data.as_slice() {
             [0xff, 0xd8, 0xff, ..] => "jpg",
@@ -672,8 +600,10 @@ pub fn extract_cover(path: &str) -> Result<Option<std::path::PathBuf>> {
         return Ok(Some(dest));
     }
     let Some(ictx) = ff_input(path) else { return Ok(None) };
-    let pic = ictx.streams().find(|s| s.disposition().contains(ffmpeg_next::format::stream::Disposition::ATTACHED_PIC));
-    let Some(pic) = pic else { return Ok(None) };
+    let pictures: Vec<_> = ictx.streams().filter(|s| s.disposition().contains(ffmpeg_next::format::stream::Disposition::ATTACHED_PIC)).collect();
+    // FFmpeg gives the picture's type as the stream's comment.
+    let front = pictures.iter().find(|s| s.metadata().get("comment") == Some("Cover (front)"));
+    let Some(pic) = front.or(pictures.first()) else { return Ok(None) };
     let ext = match pic.parameters().id() {
         Id::MJPEG => "jpg",
         Id::PNG => "png",
@@ -681,6 +611,7 @@ pub fn extract_cover(path: &str) -> Result<Option<std::path::PathBuf>> {
         other => bail!("the embedded picture is {other:?}, which barfoo doesn't use as album art"),
     };
     let index = pic.index().to_string();
+    drop(pictures);
     drop(ictx);
     let dest = dir.join(format!("folder.{ext}"));
     let out = crate::config::tool("ffmpeg")

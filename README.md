@@ -2,10 +2,10 @@
 
 # barfoo
 
-**A simple but powerful Rust-based Linux audio player.**
+**A simple but powerful audio player in Rust, for Linux, Windows and Android.**
 
 barfoo is a bit-perfect music player in the spirit of foobar2000 and DeaDBeeF: a fast
-playlist-centred window, a single self-contained executable, and no plugin system or settings
+playlist-centred window, a single executable, and no plugin system or settings
 maze. Your audio reaches the DAC or amplifier unchanged: barfoo doesn't resample, mix or apply
 volume unless you ask it to.
 
@@ -50,21 +50,22 @@ is never modified.
 ## DLNA streaming to networked amplifiers
 
 **Settings > Outputs > Search network** finds the DLNA devices on your network. Each one is
-then listed as an output of its own, and is remembered; until you've searched, no DLNA output is
+then listed as an output of its own, and is remembered; until one has been found, no DLNA output is
 shown. barfoo finds them over SSDP. It controls playback over UPnP
 AVTransport, and the amp's own volume and mute over RenderingControl. It serves each track in the
 most faithful form the renderer accepts:
 
-- **Native DSD, including multichannel.** SACD ISO tracks and DST-compressed DFF files go to the
-  amp as **native DSD**. barfoo unpacks DST back to the original DSD bits and packages the result
+- **Native DSD, including multichannel.** SACD ISO tracks, DST-compressed DFF files and DSD64 in
+  WavPack go to the amp as **native DSD**. barfoo unpacks DST back to the original DSD bits and packages the result
   as DSF on the fly. Nothing is converted to PCM. **Multichannel DSD streaming over DLNA works**:
-  5.1 SACD programmes play in full surround on the amp. 5.0 material is padded with a silent LFE
-  channel for renderers that only accept 5.1 DSD.
+  5.1 SACD programmes play in full surround on the amp. 3.0, 4.0 and 5.0 material is padded to 5.1
+  with silent channels, as renderers take only stereo or 5.1 DSD.
 - **Original files, bit for bit.** FLAC, WAV, AIFF, ALAC, MP3 and other formats the renderer
   supports are served unchanged.
 - **Lossless PCM for everything else.** DVD-Audio MLP, Blu-ray TrueHD and DTS-HD MA, and other
   formats the renderer can't take directly are decoded losslessly and streamed as WAV, at the
-  source's own sample rate, bit depth and channel count.
+  source's own sample rate, bit depth and channel count, up to 24 bits, 192 kHz and what the
+  renderer plays.
 - **Gapless**, including across SACD tracks.
 
 ### Teaching barfoo what your amp plays
@@ -77,7 +78,7 @@ until one does. The result is kept for that renderer, and barfoo uses it from th
 
 Some renderers accept a format but play silence, or use the wrong speakers, and don't report
 it. So barfoo asks what you hear for each format that seems to play. You can answer on the PC
-or in the Android app (**⋮ > Test formats…**), which can also start the test. The quick test
+or in the Android app (**⋮ > Test formats…**; in Player mode, **⋮ > Settings…**), which can also start the test. The quick test
 tries only the best version of each format, and takes it that lower rates and depths play too;
 it leaves out anything beyond 7.1. A format that is refused, silent or wrong is checked with a
 second track before barfoo gives up on it. `barfoo profile auto` skips the questions and takes
@@ -104,7 +105,7 @@ barfoo is developed and tested against a Sony TA-AN1000 integrated amplifier.
 
 ## Library and tagging
 
-- Playlists stored in SQLite, with fast background refresh of changed files.
+- Playlists stored in SQLite. **Reload info from file(s)** reads changed files again in the background.
 - foobar2000-style columns: choose them, move them, and sort by clicking a header. An album art
   column and title-formatting strings are included.
 - Search, shuffle playback, and resume where you left off.
@@ -150,10 +151,10 @@ entirely from the app.
 
 ### Player mode
 
-The app opens on a choice of **Remote Control** or **Player**. In Player mode barfoo itself
+The first time, the app opens on a choice of **Remote Control** or **Player**. In Player mode barfoo itself
 runs on the phone or tablet: it plays music from SMB and NFS shares and from the device's own
 storage, on the device or on a DLNA renderer. **⋮ > Settings…** holds the music sources, the
-DLNA devices and ISO Track Loading. Converting and tag writing aren't available there.
+DLNA devices, Dolby Atmos and ISO Track Loading. Converting and tag writing aren't available there.
 
 ## Building
 
@@ -174,9 +175,10 @@ To build a daemon-only binary that doesn't need GTK:
 cargo build --release --no-default-features
 ```
 
-Barfoo decodes and encodes lossless integer PCM and DSD WavPack in Rust. Hybrid and
-floating-point WavPack playback still uses FFmpeg. MP3 and AAC encoding uses the FFmpeg libraries.
-Some utilities call `ffmpeg` and `curl`.
+barfoo has its own codecs, in Rust with assembly for x86-64 and ARM: FLAC and lossless WavPack (PCM
+and DSD) both ways, and decoders for DST, MLP, TrueHD with Atmos, and DTS-HD Master Audio (Rust
+only). FFmpeg's libraries do the rest, hybrid and floating-point WavPack and MP3 and AAC encoding
+included. Some utilities call `ffmpeg` and `curl`.
 
 ### Windows
 
@@ -196,7 +198,7 @@ Two outputs play on the PC itself:
 
 - **Exclusive (bit-perfect)** takes over the device (WASAPI exclusive mode), bypassing the
   Windows mixer, and sends Dolby and DTS as bitstreams when the device accepts them. Lossy
-  formats and DSD, decoded to 32 bits, are cut to 24 when that is all the device takes.
+  formats, decoded to 32 bits, are cut to 24 when that is all the device takes.
 - **System (Windows)** goes through the Windows mixer, along with other programs' sound.
 
 ## Configuration
@@ -206,12 +208,14 @@ Right-click a playlist and open **Settings…**:
 - **Library** sets the folders the remote app may browse.
 - **ISO Track Loading** chooses which versions of a disc are added to a playlist.
 - **Outputs** sets the HDMI output device (automatic by default), and finds the DLNA devices to
-  offer as outputs (**Search network**). **Rename…** changes what barfoo calls a device.
+  offer as outputs (**Search network**). **Rename…** changes what barfoo calls a device, and **Test
+  formats…** finds out what it plays. **Dolby Atmos** is chosen here too.
 - **Decode Problem Log** shows the damaged frames found during playback.
 
 Settings are kept in `~/.config/barfoo/config` (`%APPDATA%\barfoo\config` on Windows). For scripts and the headless daemon, the
-environment variables `BARFOO_LIBRARY` (folders separated by `:`, or `;` on Windows), `BARFOO_DEVICE` and
-`BARFOO_RENDERER` (the device's own name, not one given with **Rename…**) override them.
+environment variables `BARFOO_LIBRARY` (folders separated by `:`, or `;` on Windows), `BARFOO_DEVICE`,
+`BARFOO_RENDERER` (the device's own name, not one given with **Rename…**) and `BARFOO_ATMOS` (a layout,
+such as `headphones` or `5.1.4`) override them. `BARFOO_OUTPUT` sets the daemon's output.
 
 A few fixed choices live in [`src/config.rs`](src/config.rs): change them and rebuild. They
 include passthrough on or off, the DLNA and remote-control ports, the maximum DLNA sample rate,
@@ -234,6 +238,11 @@ barfoo's SACD support stands on earlier open work:
   sectors in [`src/sacd.rs`](src/sacd.rs) follows sacd-ripper and foo_input_sacd.
 - **SACD metabase.** Tags for disc images are kept in the XML "SACD metabase" format of
   foo_input_sacd, so files written by either program open in the other.
+
+The FLAC decoder and encoder ([`src/flac`](src/flac/mod.rs)) are a port of
+[libFLAC](https://github.com/xiph/flac) 1.5, under its BSD-style licence
+([`COPYING.Xiph`](COPYING.Xiph)). The WavPack codec ([`src/wavpack`](src/wavpack/mod.rs)) is a port of
+[WavPack](https://www.wavpack.com) 5.9.0 ([`COPYING.WavPack`](COPYING.WavPack)).
 
 The MLP and TrueHD decoder ([`src/mlp`](src/mlp/mod.rs)) is a port of the Rust crate
 [truehd](https://github.com/truehdd/truehdd) by Rainbaby, under the Apache License 2.0

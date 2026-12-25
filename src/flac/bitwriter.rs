@@ -66,8 +66,7 @@ impl BitWriter {
     }
 
     /// Number of bits written since the last `clear` (`FLAC__bitwriter_get_input_bits_unconsumed`).
-    #[allow(dead_code)]
-    #[inline]
+    #[cfg(test)]
     pub fn total_bits(&self) -> u64 {
         self.pos as u64 * 8 + u64::from(self.bits)
     }
@@ -284,8 +283,7 @@ impl BitWriter {
 
     /// Writes symbols until one is longer than 64 bits, and returns how many were written.
     ///
-    /// (A version without the data-dependent branch, which stores a word after every symbol,
-    /// was measured and was no faster.)
+    /// (Without the data-dependent branch, storing a word after every symbol, it is no faster.)
     #[inline]
     fn write_rice_fast(&mut self, vals: &[i32], parameter: u32) -> usize {
         let mask1: u32 = 0xffff_ffffu32 << parameter; // we val|=mask1 to set the stop bit above it...

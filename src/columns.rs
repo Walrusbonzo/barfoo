@@ -2,6 +2,7 @@
 //! ReplayGain columns. Chosen by right-clicking the column headings.
 #![cfg_attr(not(feature = "gui"), allow(dead_code))]
 
+use crate::sort::album_artist;
 use crate::track::{fmt_time, Track};
 
 pub struct Column {
@@ -50,10 +51,6 @@ pub const ALL: &[Column] = &[
 
 /// Shown until a different choice is made.
 pub const DEFAULT: &[&str] = &["artist", "year", "album", "track", "title", "duration", "codec", "bits", "rate", "channels"];
-
-fn album_artist(t: &Track) -> &str {
-    if t.album_artist.trim().is_empty() { &t.artist } else { &t.album_artist }
-}
 
 /// The track's artist when it differs from the album artist (a guest on a compilation).
 fn track_artist(t: &Track) -> &str {

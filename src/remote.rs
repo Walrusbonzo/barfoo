@@ -199,11 +199,12 @@ fn serve(conn: TcpStream, tx: &Sender<Request>) {
     let mut parts = line.split_whitespace();
     let (Some(method), Some(path)) = (parts.next().map(str::to_string), parts.next().map(str::to_string)) else { return };
     let mut len = 0usize;
+    let mut from_page = false;
     for n in 0.. {
         let h = match head_line(&mut rd) {
             Ok(Some(h)) => h,
             Ok(None) => return too_large(),
-            Err(_) => break,
+            Err(_) => return,
         };
         if h.trim().is_empty() {
             break;
@@ -215,7 +216,12 @@ fn serve(conn: TcpStream, tx: &Sender<Request>) {
             if k.eq_ignore_ascii_case("content-length") {
                 len = v.trim().parse().unwrap_or(0);
             }
+            from_page |= k.eq_ignore_ascii_case("origin");
         }
+    }
+    // Browsers say which site a page's request comes from; the app sends no such header.
+    if from_page {
+        return reply("403 Forbidden", json!({ "error": "not for web pages" }));
     }
     if len > MAX_BODY {
         return reply("413 Content Too Large", json!({ "error": format!("request body over {MAX_BODY} bytes") }));
@@ -370,6 +376,9 @@ fn dlna_search() -> Reply {
 /// Take a DLNA device off the outputs (until a search finds it again).
 fn dlna_forget(id: &str) -> Reply {
     let mut s = crate::config::settings();
+    if s.dlna_devices.iter().any(|d| d.id == id && d.name == s.dlna_renderer) {
+        s.dlna_renderer.clear();
+    }
     s.dlna_devices.retain(|d| d.id != id);
     s.dlna_names.retain(|(d, _)| d != id);
     crate::config::save(&s).map_err(|e| format!("can't save the settings: {e}"))?;
@@ -390,6 +399,9 @@ fn iso_json() -> Value {
 }
 
 fn iso_set(body: &Value) -> Reply {
+    if !body.is_object() {
+        return Err("no settings given".into());
+    }
     let list = |k: &str| -> Vec<String> {
         body[k].as_array().map(|a| a.iter().filter_map(|v| v.as_str()).filter(|l| crate::isoformat::Format::parse(l).is_some()).map(str::to_string).collect()).unwrap_or_default()
     };
@@ -417,6 +429,15 @@ fn allowed(path: &str) -> Result<PathBuf, String> {
             within(path, r.trim_end_matches('/'))
         });
         return if inside && !path.split('/').any(|c| c == "..") { Ok(PathBuf::from(path)) } else { Err(format!("{path} is outside the library")) };
+    }
+    // On Windows, looking at a path on another machine offers it the user's login: only for those
+    // the library names.
+    if cfg!(windows) && (path.starts_with("\\\\") || path.starts_with("//")) {
+        let like = |p: &str| p.replace('/', "\\");
+        let named = crate::config::library().iter().any(|r| within(&like(path), like(&r.to_string_lossy()).trim_end_matches('\\')));
+        if !named || path.split(['/', '\\']).any(|c| c == "..") {
+            return Err(format!("{path} is outside the library"));
+        }
     }
     let real = Path::new(path).canonicalize().map_err(|e| format!("{path}: {e}"))?;
     let inside = crate::config::library().iter().filter_map(|r| r.canonicalize().ok()).any(|r| real.starts_with(r));
@@ -544,9 +565,13 @@ pub fn run_headless() -> anyhow::Result<()> {
     let output = Out::from_env().unwrap_or(Out::Dlna);
     let mut player = Player::new(crate::config::device(), crate::config::BUFFER_MS);
     pass_on(std::mem::replace(&mut player.events, channel().1), &wake, Wake::Player, None);
+    let device = crate::config::dlna_device();
+    if let Some(d) = &device {
+        player.send(Cmd::Renderer(d.clone()));
+    }
     player.send(Cmd::Output(output));
     let mut h = Headless {
-        db, player, loaded: 0, now: None, index: None, position: 0.0, paused: false, info: String::new(), output, device: crate::config::dlna_device(), volume: None,
+        db, player, loaded: 0, now: None, index: None, position: 0.0, paused: false, info: String::new(), output, device, volume: None,
         shuffle: false, rev: 1, error: String::new(), phone: None, adding: 0, wake: wake.clone(),
     };
     pass_on(start(), &wake, Wake::Call, Some(Wake::NoCalls));

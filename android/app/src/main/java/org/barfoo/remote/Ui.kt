@@ -74,6 +74,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 
 fun time(seconds: Double): String {
@@ -195,7 +196,7 @@ fun ModeChoice(choose: (String) -> Unit) {
         )
         Button(onClick = { choose("player") }, modifier = Modifier.fillMaxWidth()) { Text("Player") }
         Text(
-            "barfoo runs on this device: music from SMB shares and this device's storage, played here or on a DLNA amp.",
+            "barfoo runs on this device: music from SMB and NFS shares and this device's storage, played here or on a DLNA amp.",
             Modifier.padding(top = 4.dp),
             style = MaterialTheme.typography.bodySmall,
         )
@@ -663,17 +664,28 @@ fun Browser(remote: Remote, close: () -> Unit) {
     var error by remember { mutableStateOf<String?>(null) }
     val playlist = remote.selected
 
+    // The folder that was open before one that couldn't be read.
+    var before by remember { mutableStateOf("") }
+
     LaunchedEffect(path) {
         try {
             folder = remote.browse(path)
+            before = path
             error = null
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
+            folder = null
             error = e.message ?: "Could not read the folder"
         }
     }
     val up = {
         val parent = folder?.parent
-        if (parent == null) close() else path = parent
+        when {
+            folder == null && path != before -> path = before
+            parent == null -> close()
+            else -> path = parent
+        }
     }
     BackHandler(onBack = up)
 
@@ -753,6 +765,7 @@ fun Search(remote: Remote, close: () -> Unit) {
     LaunchedEffect(query, all, playlist) {
         if (query.isBlank()) {
             results = null
+            error = null
             return@LaunchedEffect
         }
         // Wait for a pause in the typing.
@@ -760,6 +773,8 @@ fun Search(remote: Remote, close: () -> Unit) {
         try {
             results = remote.search(query.trim(), if (all) null else playlist)
             error = null
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             error = e.message ?: "Search failed"
         }

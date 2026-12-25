@@ -125,23 +125,7 @@ impl Dsd51 {
         }
         let groups = per_channel.div_ceil(BLOCK as u64);
         let data_len = groups * 6 * BLOCK as u64;
-        let mut h = Vec::with_capacity(HEADER);
-        h.extend_from_slice(b"DSD ");
-        h.extend_from_slice(&28u64.to_le_bytes());
-        h.extend_from_slice(&(HEADER as u64 + data_len).to_le_bytes());
-        h.extend_from_slice(&0u64.to_le_bytes()); // no metadata chunk
-        h.extend_from_slice(b"fmt ");
-        h.extend_from_slice(&52u64.to_le_bytes());
-        for v in [1u32, 0, 7, 6, 2_822_400, 1] {
-            // version, format (raw DSD), channel type 7 = 5.1, channels, rate, bits (LSB first)
-            h.extend_from_slice(&v.to_le_bytes());
-        }
-        h.extend_from_slice(&samples.to_le_bytes());
-        h.extend_from_slice(&(BLOCK as u32).to_le_bytes());
-        h.extend_from_slice(&0u32.to_le_bytes());
-        h.extend_from_slice(b"data");
-        h.extend_from_slice(&(12 + data_len).to_le_bytes());
-        Ok(Some(Dsd51 { file, layout, data_off, per_channel, channels, header: h }))
+        Ok(Some(Dsd51 { file, layout, data_off, per_channel, channels, header: dsf_header(6, samples, data_len) }))
     }
 
     pub fn len(&self) -> u64 {
@@ -187,23 +171,10 @@ impl Dsd51 {
 
     /// Write bytes [start, end) of the synthesized 5.1 DSF.
     pub fn write_range(&mut self, start: u64, end: u64, out: &mut impl Write) -> Result<()> {
-        let mut pos = start;
-        if pos < HEADER as u64 {
-            let stop = end.min(HEADER as u64);
-            out.write_all(&self.header[pos as usize..stop as usize])?;
-            pos = stop;
-        }
-        let size = 6 * BLOCK as u64;
-        let mut buf = vec![0u8; size as usize];
-        while pos < end {
-            let rel = pos - HEADER as u64;
-            self.group(rel / size, &mut buf)?;
-            let from = (rel % size) as usize;
-            let take = ((size - from as u64).min(end - pos)) as usize;
-            out.write_all(&buf[from..from + take])?;
-            pos += take as u64;
-        }
-        Ok(())
+        let header = std::mem::take(&mut self.header);
+        let done = write_dsf(&header, 6 * BLOCK, start, end, out, |g, buf| self.group(g, buf));
+        self.header = header;
+        done
     }
 }
 
@@ -212,6 +183,26 @@ const FRAME: usize = 4704;
 /// Longest DST frame read from a DFF: 37 times a frame of six channels unpacked. A longer one
 /// is damage, and goes out as silence without being read.
 const MAX_PACKED: usize = 1 << 20;
+
+/// Write bytes [start, end) of a DSF: its header, then groups of `size` bytes that `group` makes.
+fn write_dsf(header: &[u8], size: usize, start: u64, end: u64, out: &mut impl Write, mut group: impl FnMut(u64, &mut [u8]) -> Result<()>) -> Result<()> {
+    let mut pos = start;
+    if pos < HEADER as u64 {
+        let stop = end.min(HEADER as u64);
+        out.write_all(&header[pos as usize..stop as usize])?;
+        pos = stop;
+    }
+    let mut buf = vec![0u8; size];
+    while pos < end {
+        let rel = pos - HEADER as u64;
+        group(rel / size as u64, &mut buf)?;
+        let from = (rel % size as u64) as usize;
+        let take = ((size - from) as u64).min(end - pos) as usize;
+        out.write_all(&buf[from..from + take])?;
+        pos += take as u64;
+    }
+    Ok(())
+}
 
 fn dsf_header(channels: u32, samples: u64, data_len: u64) -> Vec<u8> {
     let mut h = Vec::with_capacity(HEADER);
@@ -423,7 +414,7 @@ impl DsfStream {
     }
 
     /// Source frame `index` as plain DSD (an SACD area's timecode, or another file's frame number);
-    /// silence if it cannot be read or unpacked.
+    /// silence for one that is damaged. An error reading the source ends the stream.
     fn fetch(&mut self, index: u64) -> Result<()> {
         if self.cached.as_ref().is_some_and(|c| c.0 == index) {
             return Ok(());
@@ -490,23 +481,10 @@ impl DsfStream {
 
     /// Write bytes [start, end) of the synthesized DSF.
     pub fn write_range(&mut self, start: u64, end: u64, out: &mut impl Write) -> Result<()> {
-        let mut pos = start;
-        if pos < HEADER as u64 {
-            let stop = end.min(HEADER as u64);
-            out.write_all(&self.header[pos as usize..stop as usize])?;
-            pos = stop;
-        }
-        let size = (self.out_ch * BLOCK) as u64;
-        let mut buf = vec![0u8; size as usize];
-        while pos < end {
-            let rel = pos - HEADER as u64;
-            self.group(rel / size, &mut buf)?;
-            let from = (rel % size) as usize;
-            let take = ((size - from as u64).min(end - pos)) as usize;
-            out.write_all(&buf[from..from + take])?;
-            pos += take as u64;
-        }
-        Ok(())
+        let header = std::mem::take(&mut self.header);
+        let done = write_dsf(&header, self.out_ch * BLOCK, start, end, out, |g, buf| self.group(g, buf));
+        self.header = header;
+        done
     }
 }
 

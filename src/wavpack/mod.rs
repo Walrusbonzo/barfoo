@@ -209,8 +209,9 @@ impl Block {
     }
 }
 
-// Run one predictor at a time over a small batch. History carries across
-// batches and the 8-sample delay ring wraps at every batch boundary.
+// Undo the predictors over a small batch at a time, all in one loop where the processor can
+// (`Pass::chain`). History carries across batches, and a batch is a multiple of 8 frames, so the
+// delay ring starts each one in order.
 fn unpack<const N: usize>(
     words: &mut Words<'_>,
     passes: &mut [Pass],
@@ -249,7 +250,7 @@ fn unpack<const N: usize>(
 fn decode_block(main: &Block, out: &mut [i32], stride: usize) -> Result<()> {
     let h = &main.h;
     let f = h.flags;
-    let n = if f & (MONO | FALSE_STEREO) != 0 { 1 } else { 2 };
+    let n = main.coded();
     let fields: [&[u8]; 64] = std::array::from_fn(|i| main.field(i));
     let mut passes = Pass::parse(n, fields[2], fields[3], fields[4])?;
     let mut words = {
@@ -611,6 +612,7 @@ impl Decoder {
             // The last three bytes stay: a mark may lie across two reads.
             let kept = window.len();
             if (&mut self.file).take((1 << 16) - kept as u64).read_to_end(&mut window)? == 0 {
+                self.pos += window.len() as u64;
                 return Ok(false);
             }
             if let Some(i) = window.windows(4).position(|w| w == b"wvpk") {
@@ -641,6 +643,11 @@ impl Decoder {
                 self.damaged.push(self.next);
                 continue;
             };
+            // A seek into what turned out to be damaged: the silence begins where it was to go.
+            let cut = (self.skip as u64).min(ahead);
+            self.next += cut;
+            self.skip -= cut as usize;
+            let ahead = ahead - cut;
             if ahead > 0 {
                 self.damaged.push(self.next);
                 let frames = ahead.min(SILENCE);
@@ -660,9 +667,10 @@ impl Decoder {
             let start = b.start;
             match self.group(b) {
                 Ok(frames) => {
-                    self.at = self.next + self.skip as u64;
+                    let skip = self.skip.min(frames);
+                    self.at = self.next + skip as u64;
                     self.next += frames as u64;
-                    let skip = self.skip * self.fmt.channels as usize;
+                    let skip = skip * self.fmt.channels as usize;
                     if self.is_dsd {
                         self.dsd.drain(..skip);
                     } else {

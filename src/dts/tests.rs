@@ -1299,3 +1299,27 @@ pub fn for_a_file(seed: u64, packets: usize) -> Vec<Vec<u8>> {
     };
     lossless_stream(&mut rng, &l, packets)
 }
+
+/// A packet whose lossless part can't be read: what was kept of a frame isn't joined to a later one.
+#[test]
+fn frames_are_not_joined_over_a_gap() {
+    round("kept", 0..300, |rng, _| {
+        let l = Lossless::random(rng);
+        let packets = lossless_stream(rng, &l, 6);
+        let (mut whole, mut d) = (Decoder::new(), Decoder::new());
+        for (n, packet) in packets.iter().enumerate() {
+            let mut hurt = packet.clone();
+            if n == 2 {
+                // The extension substream's header, wherever it begins.
+                let at = hurt.windows(4).rposition(|w| w == exss::SYNC.to_be_bytes()).unwrap();
+                hurt[at + 6] ^= 1;
+            }
+            let (mut good, mut got) = (vec![], vec![]);
+            whole.decode(packet, &mut good).unwrap();
+            if d.decode(&hurt, &mut got).is_ok_and(|g| n > 2 && g.sound) {
+                let far = got.iter().zip(&good).filter(|(a, b)| a.abs_diff(**b) > 1 << 24).count();
+                assert!(far * 4 <= got.len(), "packet {n}: {far} of {}", got.len());
+            }
+        }
+    });
+}

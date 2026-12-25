@@ -143,8 +143,8 @@ fn writable(ui: &Ui) -> Vec<Track> {
     selected(ui).into_iter().filter(|t| tags::writable(t) && seen.insert(t.path.clone())).collect()
 }
 
-/// The selection's taggable tracks: files, and SACD / DVD-Audio image tracks (tags in the
-/// XML beside the image), one entry per track.
+/// The selection's taggable tracks, one entry per track: files, and the tracks whose tags go into
+/// an XML (see `tags::taggable`).
 pub(super) fn taggable(ui: &Ui) -> Vec<Track> {
     let mut seen = HashSet::new();
     selected(ui).into_iter().filter(|t| tags::taggable(t) && seen.insert((t.path.clone(), t.subtrack))).collect()
@@ -189,6 +189,13 @@ fn batch_noted(ui: &Rc<Ui>, title: &str, tracks: Vec<Track>, work: impl Fn(usize
             } else {
                 cancel.store(true, Ordering::Relaxed);
             }
+        });
+    }
+    {
+        let cancel = cancel.clone();
+        win.connect_close_request(move |_| {
+            cancel.store(true, Ordering::Relaxed);
+            glib::Propagation::Proceed
         });
     }
     let (tx, rx) = channel();
@@ -406,14 +413,15 @@ pub fn delete(ui: &Rc<Ui>) {
     let mut seen = HashSet::new();
     let (mut files, mut skipped) = (Vec::new(), 0);
     for t in selected(ui) {
-        if t.path.to_lowercase().ends_with(".cue") {
+        // Its file holds other tracks too.
+        if t.subtrack != 0 || t.path.to_lowercase().ends_with(".cue") {
             skipped += 1;
         } else if seen.insert(t.path.clone()) {
             files.push(t.path);
         }
     }
     if files.is_empty() {
-        return message(ui, "Cue-sheet tracks are not deleted from here.");
+        return message(ui, "Tracks of cue sheets and disc images are not deleted from here: their file holds the other tracks too.");
     }
     let win = window(ui, "Confirm file removal", 620, 380);
     let root = padded(10);
@@ -422,7 +430,7 @@ pub fn delete(ui: &Rc<Ui>) {
     view.buffer().set_text(&files.join("\n"));
     root.append(&scroll);
     if skipped > 0 {
-        let l = label(&format!("{skipped} cue-sheet track{} left alone.", if skipped == 1 { " is" } else { "s are" }));
+        let l = label(&format!("{skipped} track{} of cue sheets or disc images left alone.", if skipped == 1 { " is" } else { "s are" }));
         l.add_css_class("dim-label");
         root.append(&l);
     }
@@ -505,8 +513,16 @@ pub fn replaygain(ui: &Rc<Ui>, mode: Mode) {
             w.close();
         });
     }
+    {
+        let cancel = cancel.clone();
+        win.connect_close_request(move |_| {
+            cancel.store(true, Ordering::Relaxed);
+            glib::Propagation::Proceed
+        });
+    }
     let rx = rg::spawn(tracks.clone(), cancel.clone());
     let mut at = vec![0.0; n];
+    let mut finished = false;
     let mut results: Vec<Option<Result<rg::Measure, String>>> = vec![None; n];
     let started = std::time::Instant::now();
     let audio: f64 = tracks.iter().map(|t| t.duration).sum();
@@ -519,19 +535,26 @@ pub fn replaygain(ui: &Rc<Ui>, mode: Mode) {
                     at[i] = 1.0;
                     results[i] = Some(r);
                 }
-                rg::Progress::Finished => {
-                    win.close();
-                    if !cancel.load(Ordering::Relaxed) {
-                        let (tracks, results) = (tracks.clone(), std::mem::take(&mut results));
-                        // The albums go by the tracks' tags.
-                        let list = tracks.clone();
-                        read_first(&ui, "Reading tags", move |cancel| each(&list, cancel, tags::fields), move |ui, fields| {
-                            show_results(ui, mode, &tracks, &fields, &results)
-                        });
-                    }
-                    return glib::ControlFlow::Break;
-                }
+                rg::Progress::Finished => finished = true,
             }
+        }
+        if finished {
+            if cancel.load(Ordering::Relaxed) {
+                win.close();
+                return glib::ControlFlow::Break;
+            }
+            // Another job is reading files: the results wait for it.
+            if ui.reading.get() {
+                return glib::ControlFlow::Continue;
+            }
+            win.close();
+            let (tracks, results) = (tracks.clone(), std::mem::take(&mut results));
+            // The albums go by the tracks' tags.
+            let list = tracks.clone();
+            read_first(&ui, "Reading tags", move |cancel| each(&list, cancel, tags::fields), move |ui, fields| {
+                show_results(ui, mode, &tracks, &fields, &results)
+            });
+            return glib::ControlFlow::Break;
         }
         let f = at.iter().sum::<f64>() / n as f64;
         bar.set_fraction(f);
@@ -608,7 +631,7 @@ fn show_results(ui: &Rc<Ui>, mode: Mode, tracks: &[Track], fields: &[Fields], re
     }
     root.append(&gtk::ScrolledWindow::builder().child(&grid).vexpand(true).build());
     if not_writable > 0 {
-        let l = label(&format!("{not_writable} track{} can't be tagged (cue sheets or other formats): shown only.",
+        let l = label(&format!("{not_writable} track{} can't be tagged (cue sheets over files with tags of their own): shown only.",
             if not_writable == 1 { "" } else { "s" }));
         l.add_css_class("dim-label");
         root.append(&l);
@@ -706,7 +729,15 @@ fn pattern_window(
         Rc::new(move || {
             let mut text = String::new();
             let mut any = false;
-            for (t, f) in list.iter().zip(fields.iter()).take(200) {
+            for (i, (t, f)) in list.iter().zip(fields.iter()).enumerate() {
+                if i >= 200 {
+                    // Beyond what is shown, only whether there is anything to write.
+                    any |= compute(&a.text(), &b2.text(), t, f).is_some();
+                    if any {
+                        break;
+                    }
+                    continue;
+                }
                 let name = Path::new(&t.path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 match compute(&a.text(), &b2.text(), t, f) {
                     Some(out) => {

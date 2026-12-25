@@ -1,4 +1,4 @@
-//! GTK4 interface in the DeaDBeeF / foobar2000 mould: menu bar, transport row with seek bar,
+//! GTK4 interface in the DeaDBeeF / foobar2000 mould: transport row with seek bar,
 //! tabbed playlists with columns, status bar.
 
 use crate::db::Db;
@@ -603,10 +603,14 @@ impl Ui {
             if finished {
                 ui.refresh_text.borrow_mut().clear();
                 ui.show_progress();
-                // Rows on screen were updated in place: have them drawn again.
+                // Rows on screen were updated in place: have them drawn again. The player gets the
+                // new details too.
                 for tab in ui.tabs.borrow().iter() {
                     let n = tab.store.n_items();
                     tab.store.items_changed(0, n, n);
+                    if ui.playing.get().is_some_and(|(p, _)| p == tab.id) {
+                        ui.sync_queue(tab);
+                    }
                 }
                 return glib::ControlFlow::Break;
             }
@@ -1519,7 +1523,7 @@ impl Ui {
     fn show_progress(&self) {
         use std::sync::atomic::Ordering::Relaxed;
         let mut scans = self.scans.borrow_mut();
-        // An add is over once it has finished and every batch it sent is in the playlist.
+        // The last batches of one that has finished go into the playlist right after this.
         scans.retain(|s| !s.finished.load(Relaxed));
         let mut parts = Vec::new();
         if !scans.is_empty() {
@@ -1705,7 +1709,7 @@ fn sort_menu() -> gio::Menu {
     m
 }
 
-/// Commands that change existing files: hidden and disabled in read-only mode.
+/// Commands hidden and disabled in read-only mode: those that change existing files, and copying.
 const WRITE_ACTIONS: &[&str] = &[
     "fo-move", "fo-rename", "delete-files", "file-ops", "rg-tracks", "rg-album", "rg-tags", "rg-folders",
     "rg-remove", "auto-track", "format-fields", "fill-values", "optimize", "minimize", "rewrite-tags", "remove-tags",
@@ -1867,7 +1871,7 @@ fn build(app: &gtk::Application) {
     let css = gtk::CssProvider::new();
     css.load_from_string(
         "/* Padding inside the cell's label, not the cell, so a right-click anywhere on a row
-            reaches the track menu (cell padding left gaps that fell through). */
+            reaches the track menu (cell padding would leave gaps). */
          columnview listview row cell { padding: 0; }
          columnview listview row cell > label { padding: 3px 10px; }
          columnview header button { padding-left: 10px; padding-right: 10px; }
@@ -1902,7 +1906,7 @@ fn build(app: &gtk::Application) {
     mode_box.append(&gtk::Label::new(Some("Playlist mode")));
     let mode = gtk::DropDown::from_strings(&["Read only", "Read / write"]);
     mode.set_valign(gtk::Align::Center);
-    mode.set_tooltip_text(Some("Read only hides every command that changes existing files (tags, ReplayGain, moving, renaming, deleting). Converting and copying still work."));
+    mode.set_tooltip_text(Some("Read only hides every command that changes existing files (tags, ReplayGain, moving, renaming, deleting). Converting still works."));
     mode_box.append(&mode);
     notebook.set_action_widget(&mode_box, gtk::PackType::Start);
     // Right-clicks nothing else took (the empty part of the tab bar, say) get the playlist
@@ -2040,19 +2044,6 @@ fn build(app: &gtk::Application) {
         a.connect_activate(move |_, v| {
             if let Some(t) = v.and_then(|v| v.get::<String>()) {
                 u.art_choose(&t);
-            }
-        });
-        app.add_action(&a);
-    }
-    // One ticked action per column, for the column-headings menu.
-    for c in crate::columns::ALL {
-        let shown = ui.visible_columns.borrow().iter().any(|v| v == c.id);
-        let a = gio::SimpleAction::new_stateful(&format!("col-{}", c.id), None, &shown.to_variant());
-        let (u, id) = (ui.clone(), c.id);
-        a.connect_activate(move |a, _| {
-            let on = !a.state().and_then(|s| s.get::<bool>()).unwrap_or(false);
-            if u.set_column_visible(id, on) {
-                a.set_state(&on.to_variant());
             }
         });
         app.add_action(&a);

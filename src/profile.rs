@@ -73,7 +73,7 @@ impl Format {
         Format { container: "wav".into(), codec: format!("pcm_s{bits}le"), rate, bits, channels }
     }
 
-    /// The DSD64 DSF barfoo makes from SACD tracks and DST files.
+    /// The DSD64 DSF barfoo makes from SACD tracks, DST files and DSD in WavPack.
     pub fn dsf(channels: u16) -> Format {
         Format { container: "dsf".into(), codec: "dsd_lsbf_planar".into(), rate: 352_800, bits: 1, channels }
     }
@@ -210,8 +210,7 @@ impl Profile {
     }
 
     /// Does the same thing, with the same number of channels, play at an equal or higher rate and
-    /// depth? With `heard`, only what a
-    /// listener confirmed counts.
+    /// depth? With `heard`, only what a listener confirmed counts.
     fn follows(&self, f: &Format, heard: bool) -> bool {
         // WAVs of different depths are different codecs to FFmpeg, but one thing to a device.
         let same = |a: &Format| a.codec == f.codec || (f.container == "wav" && a.codec.starts_with("pcm_s") && f.codec.starts_with("pcm_s"));
@@ -573,12 +572,7 @@ impl Tester<'_> {
     /// Up to `n` random tracks of a group, longer ones first (short ones give little to hear).
     fn pick(&mut self, tracks: &[Track], n: usize) -> Vec<Arc<Track>> {
         let mut order: Vec<&Track> = tracks.iter().collect();
-        for i in (1..order.len()).rev() {
-            self.seed ^= self.seed << 13;
-            self.seed ^= self.seed >> 7;
-            self.seed ^= self.seed << 17;
-            order.swap(i, (self.seed % (i as u64 + 1)) as usize);
-        }
+        crate::engine::shuffle(&mut order, &mut self.seed);
         order.sort_by_key(|t| t.duration < 20.0);
         // A DTS-CD rip says it is 16-bit PCM and is not: no test of that format.
         // Files that have gone (an unplugged disk, a moved folder) can't be tried.

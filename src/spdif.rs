@@ -121,11 +121,7 @@ impl Spdif {
             return Ok(Tried::No(None));
         }
         let (ictx, stream) = open_input(path)?;
-        let expected = unsafe {
-            let p = ictx.as_ptr();
-            ((*p).duration > 0 && (*p).duration_estimation_method != ff::ffi::AVDurationEstimationMethod::AVFMT_DURATION_FROM_BITRATE)
-                .then(|| (*p).duration as f64 / ff::ffi::AV_TIME_BASE as f64)
-        };
+        let expected = crate::decode::length_of(&ictx);
         Ok(match Self::from_input(ictx, stream, sink) {
             Ok(mut s) => {
                 s.label = crate::errlog::source(path, 0);
@@ -180,7 +176,7 @@ impl Spdif {
         let dtshd_rate = dts_hd.then_some(carrier * 4);
         let Ok(mux) = (unsafe { Mux::new(par.as_ptr(), dtshd_rate) }) else { return Err((ictx, stream)) };
         let tb = f64::from(st.time_base());
-        let start = if st.start_time() == ff::ffi::AV_NOPTS_VALUE { 0.0 } else { st.start_time() as f64 * tb };
+        let start = crate::decode::start_of(&st);
         Ok(Spdif {
             ictx,
             stream,

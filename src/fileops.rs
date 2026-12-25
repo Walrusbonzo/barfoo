@@ -85,10 +85,20 @@ pub fn run(step: &Step, op: Op) -> Result<(PathBuf, Option<String>), String> {
             let _ = std::fs::remove_file(&dst);
             format!("copy to {}: {e}", dst.display())
         })?;
-        if let Ok(m) = std::fs::metadata(src).and_then(|m| m.modified()) {
-            let _ = std::fs::File::options().write(true).open(&dst).and_then(|f| f.set_modified(m));
-        }
-        Ok(())
+        // On the disk before a move deletes the original.
+        std::fs::File::options()
+            .write(true)
+            .open(&dst)
+            .and_then(|f| {
+                if let Ok(m) = std::fs::metadata(src).and_then(|m| m.modified()) {
+                    let _ = f.set_modified(m);
+                }
+                f.sync_all()
+            })
+            .map_err(|e| {
+                let _ = std::fs::remove_file(&dst);
+                format!("copy to {}: {e}", dst.display())
+            })
     };
     match op {
         Op::Copy => copy()?,

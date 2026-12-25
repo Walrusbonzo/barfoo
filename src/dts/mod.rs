@@ -136,8 +136,8 @@ impl Format {
 pub struct Decoded {
     /// Samples per channel.
     pub samples: usize,
-    /// All of it is as it was encoded, or at least nothing went wrong: the first packet of all is
-    /// lossy when there is more than 5.1.
+    /// All of it is as it was encoded, or at least nothing went wrong: the first packet after a
+    /// start or a seek is lossy when some of several sets of channels are differences to the core's.
     pub sound: bool,
 }
 
@@ -178,7 +178,7 @@ impl Decoder {
     /// Decode a packet and add its samples to `out`: interleaved, left-justified.
     pub fn decode(&mut self, packet: &[u8], out: &mut Vec<i32>) -> Result<Decoded> {
         let (had_xll, had_core) = (std::mem::take(&mut self.had_xll), std::mem::take(&mut self.had_core));
-        let header = if word(packet, 0) == core::SYNC { Some(Header::read(packet)?) } else { None };
+        let header = if word(packet, 0) == core::SYNC { Some(Header::read(packet).inspect_err(|_| self.xll.reset())?) } else { None };
         let outside = match &header {
             Some(h) => packet.get(h.size.next_multiple_of(4)..).unwrap_or_default(),
             None => packet,
@@ -189,15 +189,19 @@ impl Decoder {
         };
         let parts = match parts {
             Err(Error::Damaged(_)) if header.is_some() => Default::default(),
-            parts => parts?,
+            parts => parts.inspect_err(|_| self.xll.reset())?,
         };
         let part = |at: &Option<std::ops::Range<usize>>| at.clone().and_then(|at| outside.get(at));
         if let Some(h) = &header {
-            self.core.read(packet, h, part(&parts.xxch))?;
+            self.core.read(packet, h, part(&parts.xxch)).inspect_err(|_| self.xll.reset())?;
         }
         let got = match &parts.xll {
             Some(x) => self.xll.read(outside.get(x.at.clone()).unwrap_or_default(), x),
-            None => Ok(Got::Nothing),
+            // What was kept of a frame isn't followed by its rest.
+            None => {
+                self.xll.reset();
+                Ok(Got::Nothing)
+            }
         };
         let got = match got {
             Err(e @ Error::Unsupported(_)) => return Err(e),

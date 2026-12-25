@@ -17,6 +17,7 @@
 
 use super::super::bitwriter::{BitWriter, RiceKernel};
 use super::super::fixed;
+use super::super::format::{MAX_QLP_COEFF_PRECISION, MIN_QLP_COEFF_PRECISION};
 use super::super::lpc::{self, bitmath, MAX_LPC_ORDER};
 use super::super::md5::Deferred;
 use super::apodization::Apodization;
@@ -29,8 +30,6 @@ pub const SIGNAL_PREFIX: usize = 4;
 pub const OVERREAD: usize = 1;
 
 const MAX_FIXED_ORDER: u32 = fixed::MAX_FIXED_ORDER as u32;
-const MIN_QLP_COEFF_PRECISION: u32 = 5;
-const MAX_QLP_COEFF_PRECISION: u32 = 15;
 /// `FLAC__MAX_RICE_PARTITION_ORDER`
 pub const MAX_RICE_PARTITION_ORDER: u32 = 15;
 /// `FLAC__MAX_EXTRA_RESIDUAL_BPS`: the maximum assumed size of the average residual magnitude
@@ -500,8 +499,8 @@ pub fn get_max_rice_partition_order_from_blocksize_limited_max_and_predictor_ord
 /// The signal buffers are changed: wasted bits are shifted out in place.
 ///
 /// `md5` is the block's audio waiting to be hashed, if the caller has left that for later:
-/// the autocorrelation kernels hash what they can of it as they go (see
-/// [`lpc::AutocorrelationPairFn`]). It has no bearing on the frame.
+/// the autocorrelation kernels, and on x86-64 those of the fixed predictors, hash what they can
+/// of it as they go (see [`lpc::AutocorrelationPairFn`]). It has no bearing on the frame.
 pub fn process_subframes(
     shared: &Shared,
     bufs: &mut Buffers,
@@ -1269,9 +1268,10 @@ fn window_for_task(
 }
 
 /// Computes every autocorrelation that linear prediction will ask for, for the channels of
-/// `signals` marked in `wanted`, into the scratch rows of the same index. Two are computed at
-/// a time where the processor gains from that: the same task of two channels, or two tasks of
-/// one channel. The routine for two also hashes what it can of `md5` meanwhile.
+/// `signals` marked in `wanted`, into the scratch rows of the same index. Four are computed
+/// at a time where there is a kernel for that, then two where the processor gains from it: the
+/// same task of two channels, or two tasks of one channel. They also hash what they can of `md5`
+/// meanwhile.
 fn compute_autocorrelations(
     shared: &Shared,
     scratch: &mut Scratch,
@@ -2127,7 +2127,7 @@ fn get_wasted_bits(signal: &mut [i32]) -> u32 {
     shift
 }
 
-/// `get_wasted_bits_wide_`: as [`get_wasted_bits_`] for the 33-bit side channel. The shifted
+/// `get_wasted_bits_wide_`: as [`get_wasted_bits`] for the 33-bit side channel. The shifted
 /// samples go to the 32-bit buffer `signal`, where they now fit. An all-zero block counts as
 /// one wasted bit, so that it too fits in 32 bits.
 fn get_wasted_bits_wide(signal_wide: &[i64], signal: &mut [i32]) -> u32 {

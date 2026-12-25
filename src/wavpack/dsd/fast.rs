@@ -166,7 +166,6 @@ pub(super) unsafe fn read<V: Divide, const N: usize>(blocks: &mut [FastReader; L
     true
 }
 
-#[cfg(target_arch = "x86_64")]
 mod x86 {
     use super::*;
     use std::arch::x86_64::*;

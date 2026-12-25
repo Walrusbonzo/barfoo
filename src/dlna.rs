@@ -122,7 +122,7 @@ pub fn merge(s: &mut crate::config::Settings, found: Vec<Renderer>) -> usize {
     new
 }
 
-/// Every renderer that answers within a few seconds, for the Settings window.
+/// Every renderer that answers within a few seconds, for Settings here and in the app.
 pub fn devices() -> Result<Vec<Renderer>> {
     let mut all: Vec<Renderer> = Vec::new();
     for r in scan(None)? {
@@ -174,10 +174,20 @@ fn scan(wanted: Option<&dyn Fn(&Renderer) -> bool>) -> Result<Vec<Renderer>> {
     Ok(found)
 }
 
+/// The path a control URL names on its device: some give the whole address. One without a slash in
+/// front counts from the root.
+fn local_path(url: &str) -> String {
+    let path = match url.strip_prefix("http://") {
+        Some(rest) => rest.split_once('/').map_or("", |(_, path)| path),
+        None => url.trim_start_matches('/'),
+    };
+    format!("/{path}")
+}
+
 fn describe(location: &str) -> Result<Renderer> {
     let rest = location.strip_prefix("http://").ok_or_else(|| anyhow!("unsupported location"))?;
     let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
-    let addr: SocketAddr = host.parse()?;
+    let addr: SocketAddr = if host.contains(':') { host.parse()? } else { format!("{host}:80").parse()? };
     let (status, xml) = http(addr, &format!("GET /{path} HTTP/1.0\r\nHost: {host}\r\n\r\n"))?;
     if status != 200 {
         bail!("description fetch failed");
@@ -186,16 +196,8 @@ fn describe(location: &str) -> Result<Renderer> {
         .split("<service>")
         .find(|s| s.contains(AVT))
         .ok_or_else(|| anyhow!("renderer has no AVTransport service"))?;
-    let mut control = tag(service, "controlURL").ok_or_else(|| anyhow!("no control URL"))?;
-    if !control.starts_with('/') {
-        control.insert(0, '/');
-    }
-    let rendering = xml.split("<service>").find(|s| s.contains(RC)).and_then(|s| tag(s, "controlURL")).map(|mut c| {
-        if !c.starts_with('/') {
-            c.insert(0, '/');
-        }
-        c
-    });
+    let control = local_path(&tag(service, "controlURL").ok_or_else(|| anyhow!("no control URL"))?);
+    let rendering = xml.split("<service>").find(|s| s.contains(RC)).and_then(|s| tag(s, "controlURL")).map(|c| local_path(&c));
     let model = tag(&xml, "modelName").unwrap_or_default();
     let name = tag(&xml, "friendlyName").filter(|n| !n.is_empty()).unwrap_or_else(|| model.clone());
     let probe = UdpSocket::bind("0.0.0.0:0")?;

@@ -268,8 +268,7 @@ impl<'a> BitReader<'a> {
             if pos < load_end {
                 // SAFETY: `pos < load_end` means that `pos + 8` is at most `data.len()`, so
                 // the eight bytes are inside `data`; the read needs no alignment. (One test
-                // here instead of the two of a checked slice: with the two changes below,
-                // 5.6% fewer instructions and 1 to 4% fewer cycles for the whole decoder.)
+                // here instead of the two of a checked slice.)
                 let word = unsafe { data.as_ptr().add(pos).cast::<[u8; 8]>().read_unaligned() };
                 let mut w = window | (u64::from_be_bytes(word) >> avail);
                 // Bits left if every code of the group fits; negative if one does not. A code
@@ -330,7 +329,7 @@ impl<'a> BitReader<'a> {
         // 56 or more bits, so both fold into one bound.
         let code_extra = k + 1;
         let max_zeros = (55 - k).min(u32::MAX >> k);
-        // A code that fits has at most 62 - k zeros, so this shift is at least 1.
+        // A code that fits has at most 55 - k zeros, so this shift is at least 8.
         let low_shift = 63 - k;
         let low_mask = (1u32 << k) - 1;
         for slot in out.iter_mut() {

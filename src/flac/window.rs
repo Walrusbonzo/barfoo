@@ -474,10 +474,9 @@ mod tests {
         }
     }
 
-    /// The hash was taken from these functions when the encoder's output was byte identical to
-    /// the C reference build, so a change here means a window no longer matches C, or that the
-    /// C library's `cosf` or `exp` gives other results than on the machine the reference was
-    /// built on (x86-64, glibc), which is why other platforms only print it.
+    /// The hashes are those of libFLAC's windows with glibc on x86-64. A change means that a window
+    /// no longer matches libFLAC, or that the C library's `cosf` or `exp` gives other results,
+    /// which is why other platforms only print it.
     #[test]
     fn hashes_are_stable() {
         let mut all = Vec::new();

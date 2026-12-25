@@ -41,9 +41,9 @@
 //! On x86-64 the hot loops exist twice, and the copy to use is chosen at run time, as libFLAC
 //! chooses its Rice reader:
 //!
-//! - One copy is for any x86-64 processor. It is safe Rust throughout.
-//! - The other is for processors with AVX2, BMI2 and LZCNT (2013 on). Its bit reading is the
-//!   same safe source compiled for those instructions. Its second pass is hand-written AVX2
+//! - One copy is for any x86-64 processor. It is safe Rust, but for one unaligned load in the bit reader.
+//! - The other is for processors with AVX2, BMI1, BMI2, LZCNT and MOVBE. Its bit reading is the
+//!   same source compiled for those instructions. Its second pass is hand-written AVX2
 //!   (the module `x86`), which undoes the predictions of two or four channels at once: each
 //!   channel's prediction is a chain in which every sample waits for the one before, so one
 //!   channel cannot go faster, but several chains can share the same instructions. A stereo
@@ -58,9 +58,8 @@
 //! Both copies give the same samples and the same error reports for any input, and
 //! [`Options::portable_code_only`] forces the first, which is how the tests prove it. The
 //! `unsafe` code is confined to calling the second copy after the processor has been asked
-//! (in the modules `frame` and `crc`), to calling the AVX-512 loop likewise, and to the
-//! unaligned loads and stores of the vector code through references to fixed-size arrays
-//! (in `x86` and `crc/x86`). Other architectures use the first copy's source, and 64-bit ARM
+//! (in the modules `frame` and `crc`), to calling the AVX-512 loop likewise, to the bit reader's
+//! load, to the loads and stores of the vector code, and to MD5's assembly. Other architectures use the first copy's source, and 64-bit ARM
 //! with it NEON's version of the second pass, for two channels at once (the module `arm`), and
 //! of CRC-16 (`crc/arm`).
 //!
@@ -400,7 +399,7 @@ pub struct Decoder<R> {
 }
 
 impl<R: Read> Decoder<R> {
-    /// Opens a stream: skips a leading ID3v2 tag, checks the `fLaC` marker and reads all the
+    /// Opens a stream: skips any ID3v2 tags in front, checks the `fLaC` marker and reads all the
     /// metadata. The first call to [`Self::next_block`] or [`Self::read_interleaved`] gives the
     /// first block of audio.
     pub fn new(reader: R) -> Result<Self> {
@@ -1051,6 +1050,7 @@ impl<R: Read + Seek> Decoder<R> {
         let had_block_waiting = self.pending.is_some() || self.trim_to.is_some();
         let resume_offset = if had_block_waiting { self.pending_offset } else { self.input.position() };
         let saved = (self.samples_decoded, self.last_frame, self.finished);
+        let silence = self.silence.take();
 
         // "turn off md5 checking if a seek is attempted"
         self.md5 = None;
@@ -1069,6 +1069,7 @@ impl<R: Read + Seek> Decoder<R> {
             }
             failure => {
                 self.pending = None;
+                self.silence = silence;
                 self.input.seek_to(resume_offset)?;
                 if had_block_waiting {
                     // The block that was waiting is decoded again when it is asked for.

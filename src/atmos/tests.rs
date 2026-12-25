@@ -215,3 +215,19 @@ fn ears_tell_directions() {
         }
     }
 }
+
+/// Units lost while a sound fades from one speaker to another: it arrives, and no further.
+#[test]
+fn fades_end_where_they_should() {
+    let mut r = Renderer::new("5.1.4", 48000).unwrap();
+    let columns = [[1 << 20; MAX_UNIT]; 1];
+    let to = |at, ramp, x| Update { at, ramp, objects: vec![Object { gain: 1.0, snap: true, ..object([x, 1.0, 0.0]) }] };
+    let m = |u| Metadata { bed: vec![], warp: false, updates: vec![u] };
+    let mut out = vec![];
+    r.render(&columns, 0, &[m(to(0, 0, -1.0))], 40, 40, &mut out);
+    r.render(&columns, 0, &[m(to(20, 64, 1.0))], 40, 40, &mut out);
+    r.pass(1280);
+    r.render(&columns, 0, &[], 40, 40, &mut out);
+    assert!(!r.sounds[0].moving);
+    assert_eq!(r.sounds[0].gains[..2], [0.0, 1.0]);
+}

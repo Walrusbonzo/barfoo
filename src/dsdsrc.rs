@@ -17,7 +17,7 @@ enum Source {
 /// How a file's packets hold their bytes.
 #[derive(Clone, Copy, PartialEq)]
 enum How {
-    /// The first sample is in the lowest bit; one channel after the other.
+    /// `lsb`: the first sample is in the lowest bit. `planar`: one channel after the other.
     Plain { lsb: bool, planar: bool },
     Dst,
 }
@@ -46,6 +46,12 @@ pub struct Dsd {
     /// For the decode-problem log.
     label: String,
     bad: u64,
+    /// Bytes of each channel read so far.
+    read: u64,
+    /// Where the track begins, counted the same way.
+    from: u64,
+    /// How many a file says it has.
+    length: Option<u64>,
 }
 
 impl Dsd {
@@ -107,10 +113,10 @@ impl Dsd {
                     };
                 }
             }
-            let dst = (how == How::Dst).then(|| DstFrames::new(chmap.len(), (rate / sacd::FRAMES_PER_SEC) as usize));
-            if chmap.is_empty() || dst.is_some() && chmap.len() > 6 {
+            if chmap.is_empty() || how == How::Dst && chmap.len() > 6 {
                 return Ok(None);
             }
+            let dst = (how == How::Dst).then(|| DstFrames::new(chmap.len(), (rate / sacd::FRAMES_PER_SEC) as usize));
             (Source::File { ictx, stream, how }, dst, rate, chmap)
         } else {
             return Ok(None);
@@ -119,7 +125,11 @@ impl Dsd {
         let at = |seconds: f64| (seconds * rate as f64).round() as u64;
         let left = (t.end > t.start).then(|| at(t.end) - at(t.start));
         let label = crate::errlog::source(path, t.subtrack);
-        Ok(Some(Self { src, dst, ahead: VecDeque::new(), rate, channels: chmap.len(), chmap, skip: at(t.start), left, label, bad: 0 }))
+        let length = match &src {
+            Source::File { ictx, .. } => crate::decode::length_of(ictx).map(at),
+            _ => None,
+        };
+        Ok(Some(Self { src, dst, ahead: VecDeque::new(), rate, channels: chmap.len(), chmap, skip: at(t.start), left, label, bad: 0, read: 0, from: at(t.start), length }))
     }
 
     fn piece(&mut self) -> Result<Option<Piece>> {
@@ -181,6 +191,16 @@ impl Dsd {
         }))
     }
 
+    /// The file has no more: tell the log when it should have had.
+    fn check_end(&mut self) {
+        if let Some(length) = self.length.take().map(|l| self.left.map_or(l, |left| l.min(self.read + left))) {
+            let secs = |n: u64| n as f64 / self.rate as f64;
+            if self.read + (self.rate as u64) < length {
+                crate::errlog::report(&self.label, &crate::errlog::early_end(secs(self.read), secs(length), secs(self.from)));
+            }
+        }
+    }
+
     /// The next stretch: bytes of the channels in turn, the first sample in the highest bit.
     pub fn next(&mut self) -> Result<Option<Vec<u8>>> {
         loop {
@@ -197,11 +217,13 @@ impl Dsd {
                     let frame = self.dst.as_ref().map_or(0, |d| d.frame_bytes() / self.channels) as u64;
                     if frame > 0 && self.skip >= frame {
                         self.skip -= frame;
+                        self.read += frame;
                         continue;
                     }
                     pieces.push(piece);
                 }
                 if pieces.is_empty() {
+                    self.check_end();
                     return Ok(None);
                 }
                 let packed: Vec<&[u8]> = pieces.iter().filter_map(|p| if let Piece::Dst(d) = p { Some(&d[..]) } else { None }).collect();
@@ -218,6 +240,7 @@ impl Dsd {
                 vec![crate::wavpack::DSD_SILENCE; (self.rate / sacd::FRAMES_PER_SEC) as usize * self.channels]
             });
             let frames = (data.len() / self.channels) as u64;
+            self.read += frames;
             let skip = self.skip.min(frames);
             self.skip -= skip;
             let keep = self.left.map_or(frames - skip, |l| l.min(frames - skip));
@@ -377,5 +400,64 @@ mod tests {
     fn pcm_is_left_alone() {
         let t = Track { path: "/nowhere/x.flac".into(), ..Default::default() };
         assert!(Dsd::open(&t).unwrap().is_none());
+    }
+
+    /// A DFF holding these DST frames.
+    fn dst_file(ids: &[&[u8; 4]], freq: u32, frames: &[Vec<u8>]) -> Vec<u8> {
+        let mut sound = [&b"FRTE"[..], &6u64.to_be_bytes(), &(frames.len() as u32).to_be_bytes(), &75u16.to_be_bytes()].concat();
+        for body in frames {
+            sound.extend([&b"DSTF"[..], &(body.len() as u64).to_be_bytes(), body, &[0][..body.len() % 2]].concat());
+        }
+        let sound = [&b"DST "[..], &(sound.len() as u64).to_be_bytes(), &sound].concat();
+        let mut f = dff(ids, b"DST ", &sound);
+        let at = f.windows(4).position(|w| w == b"FS  ").unwrap() + 12;
+        f[at..at + 4].copy_from_slice(&freq.to_be_bytes());
+        f
+    }
+
+    /// DST in a DFF plays as the same DSD does in a plain one, from the start and after a seek.
+    #[test]
+    fn dst_files_play_as_plain_ones() {
+        crate::decode::init();
+        let ids = [b"SLFT", b"SRGT"];
+        let frames = crate::dst::tests::frames(2, 40);
+        let mut dst = DstFrames::new(2, FRAME);
+        let bits: Vec<u8> = dst.decode(&frames).into_iter().flat_map(|f| f.unwrap_or_else(|_| vec![crate::wavpack::DSD_SILENCE; 2 * FRAME])).collect();
+        let packed = Temp::new("dst-packed.dff", &dst_file(&ids, RATE * 8, &frames));
+        let plain = Temp::new("dst-plain.dff", &dff(&ids, b"DSD ", &plain(&bits)));
+        let play = |f: &Temp, from: f64| {
+            let mut d = crate::decode::Decoder::open(f.0.to_str().unwrap(), 0).unwrap();
+            if from > 0.0 {
+                d.seek(from).unwrap();
+            }
+            let mut all = Vec::new();
+            while let Some(c) = d.next().unwrap() {
+                all.extend(c.data);
+            }
+            all
+        };
+        let whole = play(&packed, 0.0);
+        assert!(whole.iter().any(|v| *v != 0) && whole == play(&plain, 0.0));
+        // The end is the whole's, but for the conversion's filters: they start anew, and round a
+        // little differently.
+        for (file, name) in [(&packed, "DST"), (&plain, "plain")] {
+            let end = play(file, 0.2);
+            let same = &whole[whole.len() - end.len()..];
+            assert!(end.len().abs_diff(whole.len() * 5 / 8) <= 2 * FRAME, "{name}: {}", end.len());
+            let most = end.iter().zip(same).skip(4000).map(|(a, b)| a.abs_diff(*b) >> 8).max();
+            assert!(most <= Some(1), "{name}: {most:?}");
+        }
+    }
+
+    /// More channels than DST has, or a rate too low for it, is refused or an error, and no more.
+    #[test]
+    fn impossible_dst_files() {
+        let frames = vec![[&[0x80][..], &[0x55; 9]].concat(); 20];
+        let seven = Temp::new("dst-seven.dff", &dst_file(&[b"SLFT", b"SRGT", b"C   ", b"LFE ", b"LS  ", b"RS  ", b"X   "], RATE * 8, &frames));
+        let t = Track { path: seven.0.to_str().unwrap().into(), ..Default::default() };
+        assert!(Dsd::open(&t).unwrap().is_none());
+        let slow = Temp::new("dst-slow.dff", &dst_file(&[b"SLFT", b"SRGT"], 48_000, &frames));
+        let (d, _) = slow.read(0.0, 0.0);
+        assert!(d.bad > 0);
     }
 }

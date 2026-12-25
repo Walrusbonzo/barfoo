@@ -572,9 +572,10 @@ impl Pass {
         Some(trained)
     }
     fn run_abreast<const BACK: bool>(passes: &mut [Self], rows: &mut [super::wave::Abreast], first: usize, n: usize) -> bool {
-        // SAFETY: `abreast` says the processor has what it takes. Weights begin at no more than
-        // 1024 and move by up to 7 a frame, and the rows are there.
+        // `abreast` says the processor has what it takes. Weights begin at no more than 1024 and
+        // move by up to 7 a frame, and the rows are there.
         #[cfg(target_arch = "x86_64")]
+        // SAFETY: as above.
         unsafe {
             super::x86::train::<BACK>(passes, rows, first, TRAINING, n);
             true

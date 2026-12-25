@@ -14,7 +14,6 @@
 #![cfg_attr(not(feature = "gui"), allow(dead_code))]
 
 use anyhow::{bail, Context, Result};
-use std::path::Path;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Header {
@@ -349,6 +348,17 @@ pub fn rebuild(d: &[u8]) -> Result<(Vec<u8>, Report)> {
                 continue;
             }
         }
+        // Where three frames of another kind follow one another, it is audio and not junk.
+        if let (Some(s), Some(h)) = (stream, Header::parse(&d[pos..end])) {
+            let (mut at, mut run) = (pos, 0);
+            while run < 3 && Header::parse(&d[at..end]).is_some_and(|n| n.same_stream(&h) && at + n.len() <= end) {
+                at += Header::parse(&d[at..end]).unwrap().len();
+                run += 1;
+            }
+            if run == 3 && !s.same_stream(&h) {
+                bail!("the file joins audio of different kinds (another sample rate, say); left alone");
+            }
+        }
         pos += 1;
         junk += 1;
     }
@@ -406,13 +416,7 @@ pub fn repair(path: &str) -> Result<Report> {
     let d = std::fs::read(path).with_context(|| format!("read {path}"))?;
     let (out, report) = rebuild(&d)?;
     if report.changed {
-        let p = Path::new(path);
-        let tmp = p.with_file_name(format!(".{}.barfoo-tmp.mp3", p.file_stem().unwrap_or_default().to_string_lossy()));
-        std::fs::write(&tmp, &out).context("write the repaired file")?;
-        if let Ok(meta) = std::fs::metadata(path) {
-            let _ = std::fs::set_permissions(&tmp, meta.permissions());
-        }
-        std::fs::rename(&tmp, path).with_context(|| format!("replace {path}"))?;
+        crate::tags::replace(path, |_, to| std::fs::write(to, &out).context("write the repaired file"))?;
     }
     Ok(report)
 }

@@ -1,5 +1,5 @@
 # LAME 4.1, which FFmpeg's libmp3lame encoder uses. It stands in for vcpkg's own port, which is
-# still at 3.100 and patches project files that LAME 4 no longer has. setup-deps.ps1 copies it
+# 3.100 and patches project files that LAME 4 doesn't have. setup-deps.ps1 copies it
 # beside the changed ffmpeg port.
 #
 # Built with LAME's own Visual Studio project for a static library without its MP3 decoder, so

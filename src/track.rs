@@ -3,7 +3,7 @@
 pub struct Track {
     pub id: i64,
     pub path: String,
-    /// Track within a disc image (0 for ordinary files). SACD: 1000 + n for the multichannel area.
+    /// Track within a disc image or a cue sheet (0 for ordinary files). SACD: 1000 + n for the multichannel area.
     pub subtrack: u32,
     pub title: String,
     pub artist: String,

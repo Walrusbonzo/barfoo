@@ -39,8 +39,8 @@
 //!   the last frame (an ID3v1 tag, say) are copied byte for byte, or in place never written.
 //! - A block that the caller does not replace keeps its bytes and its place in the order:
 //!   stream info with its MD5, seek table, cue sheet, application blocks, pictures and blocks
-//!   of unknown types. Their bodies are not parsed, and not even read until they have to be
-//!   copied. The one bit of such a block that can change is the last-block flag in its header.
+//!   of unknown types. But for the stream info, their bodies are not parsed, and not even read
+//!   until they have to be copied. The one bit of such a block that can change is the last-block flag in its header.
 //! - A seek table gives offsets from the first frame, so it stays right when the audio moves.
 //! - Comments are bytes here, not text. One that is not changed keeps its bytes, valid UTF-8
 //!   or not.
@@ -412,7 +412,8 @@ impl Metadata {
     ///
     /// A name in `add` is not removed first unless it is also in `remove`; give a name several
     /// times in `add` for a field with several values. A name must be printable ASCII (0x20
-    /// to 0x7D) without `=`; otherwise this is an error and nothing changes. With nothing to
+    /// to 0x7D) without `=`, and a value can't hold U+FFFE or U+FFFF; otherwise this is an error and
+    /// nothing changes. With nothing to
     /// add and no comment block, no block is made.
     pub fn replace_tags(&mut self, remove: &[&str], add: &[(&str, &str)]) -> Result<()> {
         let mut added = Vec::with_capacity(add.len());
@@ -422,7 +423,7 @@ impl Metadata {
             entry.push(b'=');
             entry.extend_from_slice(value.as_bytes());
             if name.contains('=') || !vorbiscomment_entry_is_legal(&entry) {
-                return Err(Error::Metadata("a tag name must be printable ASCII without '='"));
+                return Err(Error::Metadata("a tag name must be printable ASCII without '=', and its value can't hold U+FFFE or U+FFFF"));
             }
             added.push(entry);
         }

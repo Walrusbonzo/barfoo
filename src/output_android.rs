@@ -5,7 +5,7 @@
 //! first and falls back to a shared one. Android 14 and later can be told to keep a USB DAC
 //! bit-perfect, but only from Java, and the app doesn't ask for it.
 //!
-//! No bitstream passthrough yet (AAudio has IEC 61937 only from Android 14), so compressed
+//! No bitstream passthrough (AAudio has IEC 61937 only from Android 14), so compressed
 //! formats are decoded.
 //!
 //! More than two channels are downmixed to stereo here, with the converter's matrix
@@ -321,7 +321,7 @@ impl Drop for DeviceOut {
     }
 }
 
-/// Codecs the device takes as IEC 61937 bitstreams: none yet.
+/// Codecs the device takes as IEC 61937 bitstreams: none.
 pub fn passthrough_codecs(_device: &str) -> Vec<String> {
     Vec::new()
 }

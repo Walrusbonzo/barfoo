@@ -115,12 +115,22 @@ pub fn referenced_files(path: &str) -> Vec<PathBuf> {
 pub fn tracks(path: &str) -> Result<Vec<Track>> {
     let sheet = parse(path)?;
     let mut out = Vec::new();
+    let mut failed = None;
     for file in &sheet.files {
         if !is_file(&file.path) {
             continue;
         }
         let audio = file.path.to_string_lossy().into_owned();
-        let Some(base) = crate::decode::probe_file(&audio)?.into_iter().next() else { continue };
+        // One file that can't be read doesn't take the other files' tracks with it.
+        let base = match crate::decode::probe_file(&audio) {
+            Ok(found) => found.into_iter().next(),
+            Err(e) => {
+                crate::errlog::report(&audio, &format!("left out of the cue sheet: {e:#}"));
+                failed = Some(e);
+                None
+            }
+        };
+        let Some(base) = base else { continue };
         let first = out.len();
         for (i, t) in file.tracks.iter().enumerate() {
             let end = file.tracks.get(i + 1).map(|n| n.start).unwrap_or(base.duration);
@@ -145,6 +155,9 @@ pub fn tracks(path: &str) -> Result<Vec<Track>> {
         if crate::metabase::sidecar(&audio) {
             crate::metabase::overlay(&audio, &mut out[first..]);
         }
+    }
+    if let Some(e) = failed.filter(|_| out.is_empty()) {
+        return Err(e);
     }
     if out.is_empty() {
         bail!("{path}: no playable tracks (is the audio file beside the cue sheet?)");

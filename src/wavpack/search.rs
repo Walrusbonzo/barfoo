@@ -265,7 +265,7 @@ impl Search {
         let mut ready = Ready::default();
         for i in 0..count {
             let mut step = Step { best: self.best, mask: self.mask };
-            if count > 1 && (i == 0 || ready.get(step.clone().next()).is_none()) {
+            if count > 1 && (i == 0 || ready.get({ step }.next()).is_none()) {
                 let mut some = step.ahead(count - i.max(1));
                 if i == 0 {
                     some.truncate(ABREAST - 1);

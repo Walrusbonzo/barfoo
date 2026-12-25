@@ -255,7 +255,7 @@ mod tests {
         assert_eq!(format("$num(%tracknumber%,9223372036854775807)", &f).len(), 65535);
         // As the converter and the file mover name files.
         assert_eq!(sanitize(&format("%tracknumber%. $pad(%title%,70000)", &f)), "03. Hells Bells");
-        // Other widths work as they did.
+        // Other widths are used as given.
         assert_eq!(format("$pad(%title%,13)|$num(%tracknumber%,4)|$pad(x,-5)|$num(7,-1)", &f), "Hells Bells  |0003|x|7");
         assert_eq!(format("$pad(x,65535)", &f).len(), 65535);
     }

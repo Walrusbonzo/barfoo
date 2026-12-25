@@ -1,9 +1,8 @@
 //! Configuration. Choices that depend on the machine and the network (the music folders, the
 //! ALSA device, the DLNA renderer) are set in the Settings window (right-click > Settings)
 //! and kept in `$XDG_CONFIG_HOME/barfoo/config` (normally `~/.config/barfoo/config`; on Windows
-//! `%APPDATA%\barfoo\config`), one
-//! `key = value` per line. Environment variables override them: BARFOO_LIBRARY,
-//! BARFOO_DEVICE, BARFOO_RENDERER. The rest of the settings below are fixed: change them here
+//! `%APPDATA%\barfoo\config`), one `key = value` per line. Environment variables override them:
+//! BARFOO_LIBRARY, BARFOO_DEVICE, BARFOO_RENDERER, BARFOO_ATMOS. The rest of the settings below are fixed: change them here
 //! and rebuild.
 #![cfg_attr(not(feature = "gui"), allow(dead_code))]
 
@@ -18,16 +17,15 @@ pub const BUFFER_MS: u32 = 500;
 /// false = always decode.
 pub const PASSTHROUGH: bool = true;
 
-
 /// TCP port barfoo serves tracks to the renderer on (must be reachable from the renderer).
 pub const DLNA_PORT: u16 = 8973;
 
 /// Highest PCM rate sent over DLNA. Faster material is divided down by a whole number to fit
-/// (renderers tested so far are silent above 192 kHz). HDMI output is never resampled.
+/// (a Sony TA-AN1000 is silent above 192 kHz). HDMI output is never resampled.
 pub const DLNA_MAX_RATE: u32 = 192_000;
 
-/// Over DLNA, send SACD ISO tracks and DST-compressed DFF files as native DSD (unpacked and
-/// packaged as DSF on the fly) instead of converting them to PCM.
+/// Over DLNA, send SACD ISO tracks, DST-compressed DFF files and DSD64 in WavPack as native DSD
+/// (unpacked and packaged as DSF on the fly) instead of converting them to PCM.
 pub const DLNA_NATIVE_DSD: bool = true;
 
 /// PCM rate for DSD sources (DSD64 and up, 44.1 kHz family; the 48 kHz family gets 192000).
@@ -39,7 +37,8 @@ pub const DSD_GAIN_DB: f64 = 0.0;
 
 /// ALSA device for the System output: PipeWire's ALSA plugin, which hands the stream to
 /// PipeWire to convert for whatever the desktop's sink is. On Windows, its default
-/// device through its mixer (the device name "default" is the same one, used exclusively).
+/// device through its mixer (the device name "default" is the same one, used exclusively). On
+/// Android, AAudio's shared stream.
 pub const PIPEWIRE_DEVICE: &str = if cfg!(windows) { "system" } else { "pipewire" };
 
 /// Port of the remote-control API used by the companion app (advertised over mDNS).
@@ -77,7 +76,7 @@ pub struct Settings {
     pub library: Vec<String>,
     /// ALSA device. Empty: the HDMI output whose ELD advertises the most capability.
     pub device: String,
-    /// DLNA renderer name or model: the one last chosen as the output. Empty: the first found.
+    /// DLNA renderer name or model: the one last chosen as the output in the window. Empty: the first found.
     pub dlna_renderer: String,
     /// The renderers found by searching the network, each offered as an output.
     pub dlna_devices: Vec<crate::dlna::Device>,
@@ -167,9 +166,9 @@ pub fn settings() -> Settings {
     if let Some(s) = SETTINGS.read().unwrap().as_ref() {
         return s.clone();
     }
-    let s = std::fs::read_to_string(path()).map(|t| Settings::from_text(&t)).unwrap_or_default();
-    *SETTINGS.write().unwrap() = Some(s.clone());
-    s
+    // Locked while reading, so that an older text can't replace what `save` puts here meanwhile.
+    let mut kept = SETTINGS.write().unwrap();
+    kept.get_or_insert_with(|| std::fs::read_to_string(path()).map(|t| Settings::from_text(&t)).unwrap_or_default()).clone()
 }
 
 /// Read the settings file again the next time they are asked for (another program, the

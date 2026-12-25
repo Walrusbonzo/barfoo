@@ -6,8 +6,7 @@
 //! Encoding: [`encoder::Encoder`] takes interleaved `i32` samples and writes a FLAC stream with
 //! the same compression decisions as libFLAC at levels 0 to 8.
 //!
-//! This source is made to be copied into another crate as a module tree (rename this file to
-//! `mod.rs`). Modules therefore refer to each other with `super::`, never `crate::`.
+//! Modules here refer to each other with `super::`, never `crate::`.
 
 #[cfg(target_arch = "aarch64")]
 mod cores;

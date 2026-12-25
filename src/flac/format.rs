@@ -20,10 +20,8 @@ pub const MAX_BITS_PER_SAMPLE: u32 = 32;
 /// The largest sample rate the stream info can hold (20 bits).
 pub const MAX_SAMPLE_RATE: u32 = 1_048_575;
 pub const MAX_LPC_ORDER: u32 = 32;
-pub const MAX_FIXED_ORDER: u32 = 4;
 pub const MIN_QLP_COEFF_PRECISION: u32 = 5;
 pub const MAX_QLP_COEFF_PRECISION: u32 = 15;
-pub const MAX_RICE_PARTITION_ORDER: u32 = 15;
 
 /// Limits of the "subset" of FLAC that every decoder is expected to stream.
 pub const SUBSET_MAX_BLOCK_SIZE_48000HZ: u32 = 4608;

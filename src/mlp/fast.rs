@@ -18,13 +18,15 @@ use super::x86 as here;
 
 /// Most bytes of an access unit, and what a block can read past its end before that is noticed.
 const UNIT_BYTES: usize = 8192;
-const SLACK: usize = ((MAX_UNIT + 2) * (16 + CHANNELS * 33) / 8 + 64).next_multiple_of(64);
+const SLACK: usize = ((MAX_UNIT + 2) * (48 + CHANNELS * 40) / 8 + 64).next_multiple_of(64);
 /// Rows of a column, with room to work past the end: up to seven rows to the next eight, and on
 /// ARM eight more that are loaded ahead.
 pub const COLUMN: usize = MAX_UNIT + 16;
 
 /// Channels of a substream that the loops for residuals and predictions take at most.
-pub const CHANNELS: usize = 6;
+pub const CHANNELS: usize = here::CHANNELS;
+/// Bits past the matrices that fit in `Fast::bypassed`.
+const BYPASSED: u32 = 32;
 
 /// Samples that `block` may write past its own.
 pub const SPARE: usize = 8 * MAX_CHANNELS;
@@ -32,15 +34,15 @@ pub const SPARE: usize = 8 * MAX_CHANNELS;
 #[repr(C, align(64))]
 pub struct Fast {
     /// The unit's samples, a column for each channel and then the noise. These come first to begin
-    /// at whole cache lines, all of them: a small ARM core takes twice as long otherwise.
+    /// at whole cache lines, all of them: a small ARM core is a good deal slower otherwise.
     pub columns: [[i32; COLUMN]; ROW],
     /// The block's bypassed bits, the last matrix's lowest.
     pub bypassed: [i32; COLUMN],
     /// A substream's bytes, with room after them.
     pub data: [u8; UNIT_BYTES + SLACK],
     pub work: here::Work,
-    pub plans: [here::Plan; MAX_SUBSTREAMS],
-    pub past: [here::Past; MAX_SUBSTREAMS],
+    pub plans: [here::Plan; MAX_SUBSTREAMS + 1],
+    pub past: [here::Past; MAX_SUBSTREAMS + 1],
     /// What `here::wide` says, and how many substreams' parts may come before it is asked again:
     /// threads move between ARM's large and small cores.
     pub wide: bool,
@@ -66,16 +68,25 @@ impl Fast {
         self.data[..data.len()].copy_from_slice(data);
     }
 
-    /// Take a block's samples and bypassed bits from where the plain loops leave them.
-    pub fn take(&mut self, rows: &[[i32; ROW]], bypassed: &[u16], channels: std::ops::RangeInclusive<usize>, done: usize) {
-        for c in channels {
-            for (to, row) in self.columns[c][done..].iter_mut().zip(rows) {
-                *to = row[c];
-            }
-        }
-        for (to, v) in self.bypassed.iter_mut().zip(bypassed) {
-            *to = *v as i32;
-        }
+    /// Work out one of Atmos's matrices, for column `dest` from row `done` on.
+    ///
+    /// # Safety
+    /// What `m` points to must be columns, with `rows` rows to come. Where it goes is set here.
+    pub unsafe fn wide_matrix(&mut self, mut m: WideMatrix, dest: usize, done: usize, rows: usize) {
+        assert!(done + rows <= MAX_UNIT && m.terms <= WIDE_TERMS);
+        let to = &mut self.columns[dest][done..];
+        // What lies past the block are samples of the next one.
+        let past: [i32; 8] = *to[rows..].first_chunk().unwrap();
+        m.to = to.as_mut_ptr();
+        // SAFETY: there is a `Fast` only when `usable` says so, and columns have room past their end.
+        here::wide_matrix(&m, rows);
+        self.columns[dest][done + rows..][..8].copy_from_slice(&past);
+    }
+
+    /// Give a column's samples, from row `done` on, to `to`: `here::wide_output`.
+    pub fn wide_output(&self, c: usize, to: &mut [i32], done: usize, shift: i32) -> u32 {
+        // SAFETY: as above.
+        unsafe { here::wide_output(&self.columns[c][done..], to, shift) }
     }
 }
 
@@ -84,7 +95,7 @@ impl Fast {
 /// at before it. 0 when that isn't so even for one: those are looked at after it.
 pub fn group(most: &[usize], bypass: usize) -> usize {
     // What there are versions of the loops for, by the number of channels.
-    const GROUPS: [&[usize]; CHANNELS] = [&[1], &[2, 1], &[3, 1], &[2, 1], &[2, 1], &[3, 2, 1]];
+    const GROUPS: [&[usize]; 8] = [&[1], &[2, 1], &[3, 1], &[2, 1], &[2, 1], &[3, 2, 1], &[2, 1], &[2, 1]];
     let fits = |group: usize| {
         most.chunks(group).enumerate().all(|(i, some)| {
             let (first, last) = (i == 0, (i + 1) * group >= most.len());
@@ -97,7 +108,7 @@ pub fn group(most: &[usize], bypass: usize) -> usize {
 /// Put `dithered` in a column. By itself, so that it doesn't weigh on the matrices' loop.
 #[cfg(not(target_arch = "aarch64"))]
 #[inline(never)]
-fn fill(column: &mut [i32], dither: &Dither, step: usize, done: usize, unit: usize) {
+pub fn fill(column: &mut [i32], dither: &Dither, step: usize, done: usize, unit: usize) {
     for (to, v) in column.iter_mut().zip(dithered(dither, step, done, unit)) {
         *to = v;
     }
@@ -105,7 +116,7 @@ fn fill(column: &mut [i32], dither: &Dither, step: usize, done: usize, unit: usi
 
 /// Put `dithered` in a column. By itself, so that it doesn't weigh on the matrices' loop.
 #[cfg(target_arch = "aarch64")]
-use here::fill;
+pub use here::fill;
 
 /// The matrices, one after the other, each on all rows from `done` on. `dither` has the second kind
 /// of noise for a unit of `unit` rows.
@@ -186,9 +197,84 @@ pub fn read(s: &mut Substream, which: usize, fast: &mut Fast, bits: &mut Bits, d
     } else {
         // SAFETY: `usable` was asked, a block reads less than `SLACK` past where it begins, and rows
         // and channels are within what the arrays hold.
-        unsafe { here::read_and_predict(s, which, fast, bits, done, rows) };
+        unsafe { here::read_and_predict(Part::of(s), which, fast, bits, done, rows) };
     }
     Ok(())
+}
+
+/// The channels a substream has of its own, and what else `here::read_and_predict` wants to know.
+pub struct Part<'a> {
+    pub channels: &'a mut [Channel],
+    pub quantiser: &'a [u32],
+    /// The first one's column.
+    pub min: usize,
+    /// Bypassed bits at the start of a row, 32 at most.
+    pub bypass: u32,
+    /// Some of this isn't as it was for the last block.
+    pub changed: bool,
+    /// Nothing came before.
+    pub fresh: bool,
+}
+
+impl Part<'_> {
+    #[inline(always)]
+    fn of(s: &mut Substream) -> Part<'_> {
+        Part {
+            channels: &mut s.channels[s.min..=s.max],
+            quantiser: &s.quantiser[s.min..=s.max],
+            min: s.min,
+            bypass: s.bypass,
+            changed: std::mem::take(&mut s.changed),
+            fresh: std::mem::take(&mut s.fresh),
+        }
+    }
+}
+
+/// `read` for the substream of Atmos. False when the loops can't take it: then nothing was read.
+pub fn read_wide(part: Part, fast: &mut Fast, bits: &mut Bits, done: usize, rows: usize) -> Result<bool> {
+    let n = part.channels.len();
+    if n == 0 || n > CHANNELS || part.bypass > BYPASSED {
+        return Ok(false);
+    }
+    if part.quantiser.iter().zip(&*part.channels).any(|(q, c)| *q > c.lsbs) {
+        return Err(Error::Damaged("a residual's size"));
+    }
+    // A row's first residual is read without a refill after the bypassed bits.
+    let first = part.channels[0].lsbs - part.quantiser[0] + 9;
+    if part.bypass + first > 56 {
+        return Ok(false);
+    }
+    assert!(here::usable() && rows >= 8 && done + rows <= MAX_UNIT && bits.at() / 8 <= UNIT_BYTES && part.min + n <= ROW);
+    // SAFETY: as in `read`.
+    unsafe { here::read_and_predict(part, MAX_SUBSTREAMS, fast, bits, done, rows) };
+    Ok(true)
+}
+
+/// Bring the past of Atmos's channels from where the loops keep it, or `back` there.
+pub fn move_past(channels: &mut [Channel], fast: &mut Fast, back: bool) {
+    here::move_past(channels, &mut fast.past[MAX_SUBSTREAMS], back);
+}
+
+/// Terms of one of Atmos's matrices at most: all channels and the noise.
+pub const WIDE_TERMS: usize = ROW + 1;
+
+/// One of Atmos's matrices.
+pub struct WideMatrix {
+    pub from: [*const i32; WIDE_TERMS],
+    pub coeffs: [i32; WIDE_TERMS],
+    /// How much they change over the access unit.
+    pub deltas: [i32; WIDE_TERMS],
+    pub terms: usize,
+    pub moving: bool,
+    pub to: *mut i32,
+    pub mask: i32,
+    /// Its bypassed bits: where, how far up and how many.
+    pub bypassed: *const i32,
+    pub bit: u32,
+    pub bits: i32,
+    /// The part of the change that is due at the first row, and what every row adds.
+    pub part: i64,
+    pub step: i64,
 }
 
 /// Apply the matrices to a block that was read and give it to `out`, which has room for the unit

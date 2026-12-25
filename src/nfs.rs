@@ -127,7 +127,8 @@ impl Conn {
         Self::reachable(server).map_err(|e| anyhow!("can't mount {server}:{export}: {e}"))?;
         let known = VERSIONS.lock().unwrap().get_or_insert_with(HashMap::new).get(&key).copied();
         let mut errors = Vec::new();
-        for version in known.map(|v| vec![v]).unwrap_or_else(|| VERSIONS_TRIED.to_vec()) {
+        // The one that worked last time first: the server may have stopped offering it.
+        for version in known.into_iter().chain(VERSIONS_TRIED.into_iter().filter(|v| Some(*v) != known)) {
             match Self::mount(server, export, version) {
                 Ok(conn) => {
                     VERSIONS.lock().unwrap().get_or_insert_with(HashMap::new).insert(key, version);
@@ -204,8 +205,13 @@ impl File {
                 return Err((conn, e));
             }
             let mut st = Stat::default();
-            let size = if unsafe { nfs_fstat64(conn.0, fh, &mut st) } == 0 { st.size } else { 0 };
-            Ok(File { conn: Some(conn), key: key.clone(), fh, size, broken: false })
+            let r = unsafe { nfs_fstat64(conn.0, fh, &mut st) };
+            if r != 0 {
+                let e = Failure::new(-r, anyhow!("open {path}: {}", conn.error()));
+                unsafe { nfs_close(conn.0, fh) };
+                return Err((conn, e));
+            }
+            Ok(File { conn: Some(conn), key: key.clone(), fh, size: st.size, broken: false })
         })
     }
 

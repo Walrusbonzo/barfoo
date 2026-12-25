@@ -10,7 +10,7 @@
 //! The FLAC encoder.
 //!
 //! ```ignore
-//! // (not compiled as a test: the path to these items depends on where this source lives)
+//! // (not compiled as a test)
 //! use crate::flac::encoder::{Config, Encoder};
 //!
 //! let file = std::fs::File::create("out.flac")?;

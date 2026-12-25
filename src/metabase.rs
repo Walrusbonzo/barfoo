@@ -5,13 +5,13 @@
 //!
 //! ```text
 //! <?xml version="1.0" encoding="utf-8"?><!--SACD metabase file--><root>
-//!   <store id="<MD5 of master TOC sectors 510-519, upper-case hex>" type="SACD" version="1.1">
+//!   <store id="<MD5 of master TOC sectors 510-519, upper-case hex>" type="SACD" version="1.2">
 //!     <track id="2"><meta name="TITLE" value="…"/><replaygain name="replaygain_track_gain" value="+1.15 dB"/></track>
 //! ```
 //!
 //! SACD track ids number the stereo area's tracks first, then the multichannel area's. Several
-//! values in one field are separated by ';'. Anything else in the file (album art, unknown
-//! elements) is kept as it is.
+//! values in one field are separated by ';'. Other elements in the file (album art, unknown ones)
+//! are kept as they are.
 //!
 //! DVD-Audio has no such reference format: barfoo uses the same layout with type "DVDA", the
 //! MD5 of AUDIO_TS.IFO as the store id and its own track numbering (titleset·10000 +
@@ -213,10 +213,6 @@ fn hex_md5(data: &[u8]) -> String {
     Md5::digest(data).iter().map(|b| format!("{b:02X}")).collect()
 }
 
-fn unescape_value(v: &str) -> String {
-    v.to_string()
-}
-
 /// A character XML 1.0 allows: nothing below U+0020 other than tab, LF and CR, and not
 /// U+FFFE or U+FFFF. Not even a character reference may stand for the others.
 pub fn xml_char(c: char) -> bool {
@@ -267,8 +263,15 @@ impl Metabase {
             areas,
             bd_links,
         };
-        let Ok(text) = crate::vfs::read_to_string(&xml.to_string_lossy()) else { return Ok(mb) };
+        // One that is there and can't be read is not to be written over.
+        if !crate::vfs::exists(&xml.to_string_lossy()) {
+            return Ok(mb);
+        }
+        let text = crate::vfs::read_to_string(&xml.to_string_lossy()).with_context(|| format!("read {}", xml.display()))?;
         let doc = roxmltree::Document::parse(&text).with_context(|| format!("read {}", xml.display()))?;
+        if !doc.root_element().has_tag_name("root") {
+            bail!("{} is another program's file", xml.display());
+        }
         let mut found = false;
         for node in doc.root_element().children().filter(|n| n.is_element()) {
             let (id, ty) = (node.attribute("id").unwrap_or(""), node.attribute("type").unwrap_or(""));
@@ -301,7 +304,7 @@ impl Metabase {
                             (Some(n), Some(v)) if e.has_tag_name("meta") || e.has_tag_name("replaygain") => entries.push(Entry {
                                 tag: e.tag_name().name().to_string(),
                                 name: n.to_string(),
-                                value: unescape_value(v),
+                                value: v.to_string(),
                             }),
                             _ => extra.push(text[e.range()].to_string()),
                         }
@@ -548,7 +551,7 @@ fn disc_fields(t: &Track) -> Fields {
     let mut f = Fields::new();
     let Ok(tracks) = Disc::tracks(&t.path) else { return f };
     // Tracks in this track's part of the disc (SACD area, DVD-Audio title, Blu-ray stream).
-    let total = tracks.iter().filter(|d| d.subtrack / 100 == t.subtrack / 100).count();
+    let total = tracks.iter().filter(|d| crate::sort::disc_part(d) == crate::sort::disc_part(t)).count();
     let Some(d) = tracks.iter().find(|d| d.subtrack == t.subtrack) else { return f };
     // "Track 3" / "Title 1.2 Track 3" are barfoo's stand-ins for a disc without text, not titles.
     let placeholder = d.title == format!("Track {}", d.track_no) || (d.title.starts_with("Title ") && d.title.contains(" Track "));

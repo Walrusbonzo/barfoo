@@ -9,7 +9,7 @@
 // permitted provided that the conditions of the Xiph.Org BSD-style licence are met: see
 // COPYING.Xiph at the root of this repository for the full text and the disclaimer.
 
-//! The encoder's kernels for x86-64 processors with AVX2, chosen at run time.
+//! The encoder's kernels for x86-64 processors with AVX2, and a few for AVX-512, chosen at run time.
 //!
 //! Every kernel here gives exactly the results of the portable routine it replaces, for any
 //! input, and the tests at the end of this file check that. Some are the portable source
@@ -21,7 +21,8 @@
 //! file that is, or calls, such code is private. The only way in is [`install`], which puts
 //! the kernels in the encoder's table after it has checked that the processor has AVX2 (and
 //! BMI1, BMI2 and LZCNT, which every processor with AVX2 has, and which the compiler may then
-//! use). The `unsafe` blocks that call across that boundary say so. The remaining ones are
+//! use). The `unsafe` blocks that call across that boundary say so. What needs AVX-512 or VNNI asks for it at
+//! each call (`avx512vl`, `vnni`). The remaining ones are
 //! unaligned loads and stores through pointers taken from slices or arrays of the right size,
 //! and the assembly of the Rice coder, whose bounds are argued where it stands.
 
@@ -1445,8 +1446,7 @@ fn steps_per_group(available: usize, blocks: usize) -> usize {
 /// take about as long together as the longer takes alone (Zen 4: for a block of 16-bit
 /// stereo, the hash and the first call's autocorrelations in the time of the hash). The
 /// steps that go with the hash read the first copies only: choosing between the copies takes
-/// integer instructions, which is what the hash is short of, and with them a quarter of the
-/// gain went.
+/// integer instructions, which is what the hash is short of.
 #[target_feature(enable = "avx2")]
 fn autocorrelation_pair_vectors<const V: usize, const N: usize, const P: usize, const W: usize>(
     a: &lpc::Windowed,
@@ -1595,9 +1595,9 @@ autocorrelation_entry!(autocorrelation_32 = 8, 32);
 autocorrelation_entry!(autocorrelation_36 = 9, 36);
 
 /// Whether the encoder should give the pair kernel for `max_lag` its signals twice. Inside
-/// the encoder (Zen 4) the second copies paid for themselves only with four vectors a signal,
-/// a lag of 13 to 16: levels 7 and 8 were 1.5 to 3.5% faster for them. With fewer vectors
-/// the kernel alone was 14 to 34% faster with them, but the encoder as a whole was not.
+/// the encoder (Zen 4) the second copies pay for themselves only with four vectors a signal, a
+/// lag of 13 to 16. With fewer the kernel alone is faster with them, but the encoder as a whole
+/// is not.
 fn autocorrelation_pair_wants_twins(max_lag: u32) -> bool {
     (13..=16).contains(&max_lag)
 }
@@ -1911,7 +1911,7 @@ macro_rules! rice_append_pair {
 /// one followed by the low bits, with a length of high part + 1 + `parameter`. The eight
 /// numbers and lengths are computed in one go and joined two and two, and those again if the
 /// result is short enough. Each append waits for the one before it, so it is their number that
-/// counts: with fours this takes half the time that pairs took in the loop before this one.
+/// counts.
 ///
 /// In assembly as the compiler's version of the same loop takes a fifth longer.
 #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]

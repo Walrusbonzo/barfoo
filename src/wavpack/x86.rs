@@ -399,7 +399,8 @@ unsafe fn steps<const G: usize, const ENCODE: bool>(s: &mut State, frame: *mut [
     }
 }
 
-/// Whether to use what is here. `BARFOO_WAVPACK=plain` forces the portable code, for testing.
+/// Whether to use what is here. `BARFOO_WAVPACK=plain` forces the portable code
+/// for PCM, for testing.
 pub(super) fn avx2() -> bool {
     static USE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *USE.get_or_init(|| {
@@ -423,7 +424,7 @@ pub(super) unsafe fn passes<const ENCODE: bool>(passes: &mut [Pass], frames: &mu
     }
 }
 
-/// In AVX-512 it is 6% slower (Zen 4, 2026-12-23).
+/// An AVX-512 version is 6% slower on Zen 4.
 ///
 /// # Safety
 /// As for `wave::fan`, with `avx2()`.

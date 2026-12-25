@@ -1019,7 +1019,7 @@ fn noise_is_no_stream() {
                 let at = rng.from(0, noise.len() as i64 - 1) as usize;
                 noise[at] = rng.next() as u8;
             }
-            // MLP's six channels through the assembly, then TrueHD's eight through the plain loops.
+            // MLP's six channels through the assembly, then TrueHD's eight.
             let channels = last + 1;
             d.format = Some(Format { truehd, rate: 48000, bits: 24, order: [0, 1, 2, 3, 4, 5, 6, 7], channels, substreams: 2, mask: 3, objects: None, metadata: false });
             d.substreams = std::array::from_fn(|_| s.clone());
@@ -1241,4 +1241,88 @@ fn damaged_objects_are_survived() {
         objects::payloads(&d).iter().for_each(|(at, p)| _ = oamd::read(p, *at));
         oamd::read(&d[rng.from(0, 20) as usize..], 0);
     }
+}
+
+/// Objects come out the same by all ways, damaged streams that pass the checks included.
+#[test]
+fn objects_by_all_ways() {
+    if fast::Fast::new().is_none() {
+        return;
+    }
+    let mut rng = Rng(0xa7_a7a7);
+    let (mut errors, mut good) = (0, 0);
+    for round in 0..700u32 {
+        let kind = Kind::atmos(&mut rng);
+        let rate_code = [0, 1, 8, 9][round as usize % 4];
+        let mut units = random_stream(&mut rng, Plan { rate_code, assignment: 0, units: 12, spare: 0, loud: round % 3 == 0, kind });
+        if round % 2 == 1 {
+            for unit in &mut units[1..] {
+                let len = unit.len() as i64;
+                if rng.one_in(3) {
+                    unit[rng.from(8, len - 1) as usize] ^= 1 << rng.from(0, 7);
+                }
+            }
+        }
+        // As in `assembly_as_the_plain_loops`.
+        let mut ways: [Decoder; 4] = std::array::from_fn(|_| Decoder::with_objects());
+        for (i, way) in ways.iter_mut().enumerate() {
+            way.unchecked = round % 4 == 3;
+            let fast = way.fast.as_mut().unwrap();
+            fast.asked = u32::MAX;
+            fast.wide = i != 1 && (fast.wide || cfg!(target_arch = "aarch64"));
+        }
+        ways[2].fast = None;
+        for (n, unit) in units.iter().enumerate() {
+            if cfg!(target_arch = "aarch64") && rng.one_in(2) {
+                let wide = &mut ways[3].fast.as_mut().unwrap().wide;
+                *wide = !*wide;
+            }
+            let mut out: [Vec<i32>; 4] = Default::default();
+            let got: Vec<_> = ways.iter_mut().zip(&mut out).map(|(d, out)| (d.decode(unit, out), d.mismatched())).collect();
+            assert!(got.iter().all(|g| *g == got[2]), "round {round}, unit {n}: {got:?}");
+            assert!(out.iter().all(|o| *o == out[2]), "round {round}, unit {n}");
+            if got[0].0.is_err() {
+                errors += 1;
+                continue;
+            }
+            good += 1;
+            let format = ways[0].format().unwrap();
+            let [a, others @ ..] = ways.each_ref().map(|d| d.objects().unwrap());
+            for (i, b) in others.iter().enumerate() {
+                assert!(a.metadata == b.metadata, "round {round}, unit {n}, way {i}");
+                for (c, (a, b)) in a.samples.iter().zip(&b.samples).take(format.channels()).enumerate() {
+                    assert!(a[..format.unit()] == b[..format.unit()], "round {round}, unit {n}, way {i}, channel {c}");
+                }
+            }
+        }
+    }
+    assert!(errors > 100 && good > 6000, "{errors}, {good}");
+}
+
+/// A unit whose directory points past its end, with the parity still right.
+#[test]
+fn a_wrong_directory_is_damage() {
+    let mut rng = Rng(0xbad5);
+    let mut tried = 0;
+    for _ in 0..40 {
+        let kind = Kind::atmos(&mut rng);
+        let units = random_stream(&mut rng, Plan { rate_code: 0, assignment: 0, units: 12, spare: 0, loud: false, kind });
+        for n in 1..12 {
+            if units[n][4..7] == SYNC[..3] {
+                continue;
+            }
+            let mut at = 4;
+            for _ in 0..3 {
+                at += if units[n][at] & 0x80 != 0 { 4 } else { 2 };
+            }
+            let mut u = units[n].clone();
+            u[at] ^= 0x08;
+            u[at + 1] ^= 0x80;
+            let mut d = Decoder::with_objects();
+            units[..n].iter().for_each(|u| _ = d.decode(u, &mut vec![]).unwrap());
+            assert!(d.decode(&u, &mut vec![]).is_err());
+            tried += 1;
+        }
+    }
+    assert!(tried > 100);
 }

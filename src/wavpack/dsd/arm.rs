@@ -467,7 +467,7 @@ unsafe fn write_one(data: &[u8], state: &mut High, c: &mut Coder, out: &mut [u8]
     to.offset_from(range.start) as usize
 }
 
-/// Two blocks of the fast mode, on their way through `super::read_fast`.
+/// A block of the fast mode, on its way through `super::read_fast`.
 pub(super) struct Reader {
     pub bins: *const super::Bin,
     pub text: *const u8,

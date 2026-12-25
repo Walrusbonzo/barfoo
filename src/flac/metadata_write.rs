@@ -16,8 +16,7 @@ use super::format::{
     MetadataBlock, Picture, SeekPoint, MAX_BLOCK_LENGTH, SEEKPOINT_LENGTH, SEEKPOINT_PLACEHOLDER, STREAMINFO_LENGTH,
 };
 
-/// Offsets inside a stream info block (header included) of the fields the encoder completes
-/// when it finishes: see `update_metadata_` in stream_encoder.c.
+/// Length in bytes of a metadata block's header.
 pub const BLOCK_HEADER_LENGTH: usize = 4;
 
 /// The 4-byte header of a metadata block.
@@ -183,57 +182,6 @@ fn seektable_grow(points: &mut Vec<SeekPoint>, additional: u64) -> bool {
     true
 }
 
-/// `FLAC__metadata_object_seektable_template_append_placeholders`
-#[allow(dead_code)]
-pub fn seektable_template_append_placeholders(points: &mut Vec<SeekPoint>, num: u32) -> bool {
-    seektable_grow(points, u64::from(num))
-}
-
-/// `FLAC__metadata_object_seektable_template_append_point`: a point to be filled in at the
-/// frame that holds `sample_number`.
-#[allow(dead_code)]
-pub fn seektable_template_append_point(points: &mut Vec<SeekPoint>, sample_number: u64) -> bool {
-    seektable_template_append_points(points, &[sample_number])
-}
-
-/// `FLAC__metadata_object_seektable_template_append_points`
-#[allow(dead_code)]
-pub fn seektable_template_append_points(points: &mut Vec<SeekPoint>, sample_numbers: &[u64]) -> bool {
-    let start = points.len();
-    if !seektable_grow(points, sample_numbers.len() as u64) {
-        return false;
-    }
-    for (p, &sample_number) in points[start..].iter_mut().zip(sample_numbers) {
-        *p = SeekPoint { sample_number, stream_offset: 0, frame_samples: 0 };
-    }
-    true
-}
-
-/// `FLAC__metadata_object_seektable_template_append_spaced_points`: `num` points spread evenly
-/// over `total_samples`, the first at sample 0.
-#[allow(dead_code)]
-pub fn seektable_template_append_spaced_points(points: &mut Vec<SeekPoint>, num: u32, total_samples: u64) -> bool {
-    if num > 0 && total_samples > 0 {
-        let start = points.len();
-        if !seektable_grow(points, u64::from(num)) {
-            return false;
-        }
-        let num = u64::from(num);
-        for (j, p) in points[start..].iter_mut().enumerate() {
-            let j = j as u64;
-            let sample_number = if total_samples < u64::MAX / num {
-                // No risk of overflow
-                total_samples * j / num
-            } else {
-                // Less precise, but can handle total_samples near UINT64_MAX
-                total_samples / num * j
-            };
-            *p = SeekPoint { sample_number, stream_offset: 0, frame_samples: 0 };
-        }
-    }
-    true
-}
-
 /// `FLAC__metadata_object_seektable_template_append_spaced_points_by_samples`: a point every
 /// `samples` samples from 0 up to, not including, `total_samples`. At most 32768 points: beyond
 /// that the spacing is widened.
@@ -269,16 +217,6 @@ pub fn seektable_template_append_spaced_points_by_samples(
         }
     }
     true
-}
-
-/// `FLAC__metadata_object_seektable_template_sort`: sorts and removes duplicates; with
-/// `compact` the table is also shortened to the unique points.
-#[allow(dead_code)]
-pub fn seektable_template_sort(points: &mut Vec<SeekPoint>, compact: bool) {
-    let unique = seektable_sort(points);
-    if compact {
-        points.truncate(unique);
-    }
 }
 
 /// `utf8len_`: the length in bytes of the UTF-8 sequence at the start of `utf8`, or 0 if there
@@ -487,25 +425,6 @@ mod tests {
         points.clear();
         assert!(seektable_template_append_spaced_points_by_samples(&mut points, 100, 0));
         assert!(points.is_empty());
-
-        assert!(seektable_template_append_spaced_points(&mut points, 4, 1000));
-        assert_eq!(points.iter().map(|p| p.sample_number).collect::<Vec<_>>(), [0, 250, 500, 750]);
-        assert!(seektable_template_append_placeholders(&mut points, 2));
-        assert!(seektable_template_append_point(&mut points, 250));
-        assert!(seektable_template_append_points(&mut points, &[10, 750]));
-        assert!(!seektable_is_legal(&points));
-        seektable_template_sort(&mut points, false);
-        assert_eq!(
-            points.iter().map(|p| p.sample_number).collect::<Vec<_>>(),
-            [0, 10, 250, 500, 750, SEEKPOINT_PLACEHOLDER, SEEKPOINT_PLACEHOLDER, SEEKPOINT_PLACEHOLDER, SEEKPOINT_PLACEHOLDER]
-        );
-        assert!(seektable_is_legal(&points));
-        seektable_template_sort(&mut points, true);
-        // every placeholder counts as unique, so compacting keeps the two real ones and the
-        // two that replaced the duplicates
-        assert_eq!(points.len(), 9);
-
-        assert!(!seektable_template_append_placeholders(&mut points, 1 << 20));
     }
 
     #[test]

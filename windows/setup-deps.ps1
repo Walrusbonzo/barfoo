@@ -4,7 +4,7 @@
 # -DaemonOnly leaves GTK out.
 #
 # vcpkg's ffmpeg port has no libbluray option, and barfoo reads Blu-ray discs through FFmpeg's
-# `bluray:` protocol, so the port is copied and given a `bluray` feature. Its LAME is still 3.100,
+# `bluray:` protocol, so the port is copied and given a `bluray` feature. Its LAME is 3.100,
 # so barfoo has its own port of 4.1, in windows\ports.
 
 param([switch]$DaemonOnly)

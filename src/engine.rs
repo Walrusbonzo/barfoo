@@ -204,7 +204,7 @@ impl Player {
                 let sink = crate::output::passthrough_codecs(&device);
                 let mut e = Engine {
                     rx, etx, queue: q, hdmi: (device.clone(), sink.clone()), device, buffer_ms, cur: None, sink, out: None,
-                    paused: false, dlna: false, link: None, renderer: None, remote: None, shuffle: false, order: Vec::new(),
+                    paused: false, toggled: None, dlna: false, link: None, renderer: None, remote: None, shuffle: false, order: Vec::new(),
                     pipewire: false, gain_mode: Gain::Off, gain: 1.0, gain_info: String::new(),
                     volume: None, volume_check: Instant::now(),
                     phone: false, phone_client: String::new(), phone_quality: Quality::High, phone_server: None, phone_now: None,
@@ -280,6 +280,8 @@ struct Engine {
     sink: Vec<String>,
     out: Option<DeviceOut>,
     paused: bool,
+    /// When pause was last changed here and the phone hasn't said yet that it followed.
+    toggled: Option<Instant>,
     /// DLNA output selected; `link` is the renderer and the media server once found.
     dlna: bool,
     link: Option<(Renderer, Arc<Server>)>,
@@ -329,6 +331,9 @@ struct OnPhone {
 /// then between reports.
 const PHONE_START: Duration = Duration::from_secs(30);
 const PHONE_SILENCE: Duration = Duration::from_secs(20);
+/// How long the phone may take to follow a pause or resume made here: it asks for the state every
+/// two seconds with its screen off.
+const PHONE_FOLLOWS: Duration = Duration::from_secs(4);
 
 /// What the renderer is playing on our behalf.
 struct Remote {
@@ -374,6 +379,16 @@ enum Load {
 /// How long a renderer may go without answering before contact counts as lost.
 const LOST: Duration = Duration::from_secs(10);
 
+/// Put the items in a random order (xorshift; the seed can't be 0).
+pub fn shuffle<T>(items: &mut [T], seed: &mut u64) {
+    for i in (1..items.len()).rev() {
+        *seed ^= *seed << 13;
+        *seed ^= *seed >> 7;
+        *seed ^= *seed << 17;
+        items.swap(i, (*seed % (i as u64 + 1)) as usize);
+    }
+}
+
 impl Engine {
     /// Make `order` a random permutation of the queue that starts with `current`.
     fn sync_order(&mut self, current: usize) {
@@ -387,12 +402,7 @@ impl Engine {
             .map(|d| d.as_nanos() as u64)
             .unwrap_or(1)
             | 1;
-        for i in (1..rest.len()).rev() {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            rest.swap(i, (seed % (i as u64 + 1)) as usize);
-        }
+        shuffle(&mut rest, &mut seed);
         self.order = std::iter::once(current).filter(|c| *c < len).chain(rest).collect();
     }
 
@@ -792,8 +802,12 @@ impl Engine {
                 }
                 let paused = state == PhoneState::Paused;
                 self.emit(Event::Position(position.max(0.0)));
-                // Paused or resumed on the phone itself (headphones pulled out, say).
-                if paused != self.paused {
+                // Paused or resumed on the phone itself (headphones pulled out, say). A report
+                // sent before the phone heard of a change made here doesn't undo that.
+                if paused == self.paused {
+                    self.toggled = None;
+                } else if self.toggled.is_none_or(|t| t.elapsed() > PHONE_FOLLOWS) {
+                    self.toggled = None;
                     self.paused = paused;
                     self.emit(Event::Paused(paused));
                 }
@@ -849,6 +863,7 @@ impl Engine {
             Cmd::TogglePause => {
                 if at.is_some() {
                     self.paused = !self.paused;
+                    self.toggled = Some(Instant::now());
                     self.emit(Event::Paused(self.paused));
                 }
             }

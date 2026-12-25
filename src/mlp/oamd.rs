@@ -156,8 +156,8 @@ pub fn read(payload: &[u8], at: usize) -> Option<Metadata> {
     let alternate = bits.flag();
     let elements = count(bits, 4, 5);
     let mut updates: Vec<(usize, usize)> = Vec::new();
-    // For each object its state at each of the updates.
-    let mut stored: Vec<Vec<Stored>> = Vec::new();
+    // For each object its states, one for each of the updates.
+    let mut stored: Vec<Stored> = Vec::new();
     for _ in 0..elements {
         let id = bits.get(4);
         let size = 8 * (variable(bits, 4, 4) as usize + 1);
@@ -172,7 +172,7 @@ pub fn read(payload: &[u8], at: usize) -> Option<Metadata> {
             }
             5 => {
                 let before = stored.clone();
-                extend(bits, &mut stored, fixed);
+                extend(bits, &mut stored, fixed, updates.len());
                 if bits.at() > end {
                     stored = before;
                 }
@@ -187,14 +187,17 @@ pub fn read(payload: &[u8], at: usize) -> Option<Metadata> {
             bits.go_to(end);
         }
     }
+    let count = updates.len();
     for (n, (at, ramp)) in updates.into_iter().enumerate() {
-        metadata.updates.push(Update { at, ramp, objects: stored.iter().map(|o| o[n].object()).collect() });
+        let mut objects = Vec::with_capacity(stored.len() / count);
+        objects.extend(stored.chunks_exact(count).map(|states| states[n].object()));
+        metadata.updates.push(Update { at, ramp, objects });
     }
     Some(metadata)
 }
 
 /// When the updates begin and how long they take, and each object's state at each.
-type Positions = (Vec<(usize, usize)>, Vec<Vec<Stored>>);
+type Positions = (Vec<(usize, usize)>, Vec<Stored>);
 
 /// Read the object element.
 fn positions(bits: &mut Bits, objects: usize, fixed: usize, at: usize) -> Option<Positions> {
@@ -224,11 +227,10 @@ fn positions(bits: &mut Bits, objects: usize, fixed: usize, at: usize) -> Option
     }
     // The gains of the object before.
     let mut gains = [0; 8];
-    let mut all = Vec::with_capacity(objects);
+    let mut all: Vec<Stored> = Vec::with_capacity(objects.min(super::ROW) * count);
     for n in 0..objects {
-        let mut states: Vec<Stored> = Vec::with_capacity(count);
+        let mut before = RESET;
         for (update, gain) in gains.iter_mut().enumerate().take(count) {
-            let before = states.last().copied().unwrap_or(RESET);
             let mut o = Stored { active: !bits.flag(), ..before };
             // 0 for what is usual, 1 for everything anew, 2 for all as before, 3 for some of it.
             let kind = if !o.active { 0 } else if update == 0 { 1 } else { bits.get(2) };
@@ -264,12 +266,12 @@ fn positions(bits: &mut Bits, objects: usize, fixed: usize, at: usize) -> Option
                 let more = bits.get(4) as usize + 1;
                 bits.skip(8 * more);
             }
-            states.push(o);
+            all.push(o);
+            before = o;
         }
         if bits.overran() {
             return None;
         }
-        all.push(states);
     }
     Some((updates, all))
 }
@@ -316,7 +318,7 @@ impl Stored {
     fn object(&self) -> Object {
         let place = |i: usize| self.place[i] + self.more[i];
         Object {
-            gain: if self.gain == SILENT { 0.0 } else { 10f32.powf(self.gain as f32 / 20.0) },
+            gain: factor(self.gain),
             place: [place(0).clamp(0.0, 1.0) * 2.0 - 1.0, 1.0 - place(1).clamp(0.0, 1.0) * 2.0, place(2).clamp(-1.0, 1.0)],
             size: self.size,
             zones: self.zones,
@@ -328,13 +330,21 @@ impl Stored {
     }
 }
 
-/// Read the extended object element: divergence, and places more exactly.
-fn extend(bits: &mut Bits, stored: &mut [Vec<Stored>], fixed: usize) {
-    let Some(stored) = stored.get_mut(fixed..) else { return };
+/// The factor for a gain in decibels, which are from -49 to 15 or `SILENT`.
+fn factor(gain: i32) -> f32 {
+    static FACTORS: std::sync::OnceLock<[f32; 65]> = std::sync::OnceLock::new();
+    let factors = FACTORS.get_or_init(|| std::array::from_fn(|i| 10f32.powf((i as i32 - 49) as f32 / 20.0)));
+    factors.get((gain + 49) as usize).copied().unwrap_or(0.0)
+}
+
+/// Read the extended object element: divergence, and places more exactly. There are `count` states of
+/// each object.
+fn extend(bits: &mut Bits, stored: &mut [Stored], fixed: usize, count: usize) {
+    let Some(stored) = stored.get_mut(fixed * count..) else { return };
     const TABLE: [f32; 4] = [0.500755, 0.608529, 0.704833, 1.0];
     const STEPS: [f32; 4] = [1.0, 2.0, -1.0, -2.0];
     if bits.flag() {
-        for states in stored.iter_mut() {
+        for states in stored.chunks_exact_mut(count.max(1)) {
             let mut before = 0.0;
             for o in states {
                 o.divergence = if !o.active || !bits.flag() {
@@ -355,7 +365,7 @@ fn extend(bits: &mut Bits, stored: &mut [Vec<Stored>], fixed: usize) {
         }
     }
     if bits.flag() {
-        for o in stored.iter_mut().flatten().filter(|o| o.active) {
+        for o in stored.iter_mut().filter(|o| o.active) {
             if bits.flag() {
                 let which = bits.get(3);
                 for (i, part) in [310.0, 310.0, 75.0].into_iter().enumerate() {

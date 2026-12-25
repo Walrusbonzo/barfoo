@@ -105,8 +105,23 @@ fn convolve(out: &mut [f32], filter: &[f32], past: &[f32], taps: usize) {
         }
         out.iter_mut().zip(&sum).for_each(|(o, s)| *o += s);
     }
-    let (many, rest) = out.as_chunks_mut::<32>();
     let mut at = taps;
+    #[cfg(target_arch = "x86_64")]
+    let out = if super::fast::usable() {
+        // SAFETY: the processor has what it takes.
+        let done = unsafe { x86::convolve(out, filter, past, taps) };
+        at += done;
+        &mut out[done..]
+    } else {
+        out
+    };
+    #[cfg(target_arch = "aarch64")]
+    let out = {
+        let done = arm::convolve(out, filter, past, taps);
+        at += done;
+        &mut out[done..]
+    };
+    let (many, rest) = out.as_chunks_mut::<32>();
     for o in many {
         some(o, filter, &past[..at + 32]);
         at += 32;
@@ -119,6 +134,26 @@ fn convolve(out: &mut [f32], filter: &[f32], past: &[f32], taps: usize) {
     for o in rest {
         some(std::array::from_mut(o), filter, &past[..at + 1]);
         at += 1;
+    }
+}
+
+super::fast::versions! {
+    /// Whether all are 0, of either sign.
+    zeros = plain_zeros(v: &[f32]) -> bool
+}
+#[inline(always)]
+fn plain_zeros(v: &[f32]) -> bool {
+    v.iter().fold(0, |all, v| all | v.to_bits() << 1) == 0
+}
+
+super::fast::versions! {
+    /// The sums and the differences of two channels.
+    both = plain_both(a: &[f32], b: &[f32], sum: &mut [f32], difference: &mut [f32])
+}
+#[inline(always)]
+fn plain_both(a: &[f32], b: &[f32], sum: &mut [f32], difference: &mut [f32]) {
+    for (((s, d), a), b) in sum.iter_mut().zip(difference).zip(a).zip(b) {
+        (*s, *d) = (a + b, a - b);
     }
 }
 
@@ -168,7 +203,7 @@ impl Ears {
         let [mut alike, mut apart] = [[0.0f32; MAX_UNIT]; 2];
         for w in &mut self.ways {
             let [a, b] = w.speakers.map(|n| &speakers[n][..unit]);
-            let silent = a.iter().chain(b).all(|v| *v == 0.0);
+            let silent = zeros(a) && zeros(b);
             if silent && w.quiet {
                 continue;
             }
@@ -176,9 +211,7 @@ impl Ears {
             if w.speakers[0] == w.speakers[1] {
                 sum[taps..taps + unit].copy_from_slice(a);
             } else {
-                for (((s, d), a), b) in sum[taps..].iter_mut().zip(&mut difference[taps..]).zip(a).zip(b) {
-                    (*s, *d) = (a + b, a - b);
-                }
+                both(a, b, &mut sum[taps..], &mut difference[taps..]);
                 convolve(&mut apart[..unit], &w.filters[1], difference, taps);
                 difference.copy_within(unit..unit + taps, 0);
             }
@@ -188,10 +221,159 @@ impl Ears {
                 convolve(&mut alike[..unit], &w.filters[0], sum, taps);
             }
             sum.copy_within(unit..unit + taps, 0);
-            w.quiet = silent && [sum, difference].iter().all(|p| p[..taps].iter().all(|v| *v == 0.0));
+            w.quiet = silent && zeros(&sum[..taps]) && zeros(&difference[..taps]);
         }
-        for i in 0..unit {
-            (speakers[0][i], speakers[1][i]) = (alike[i] + apart[i], alike[i] - apart[i]);
+        let [left, right, ..] = speakers;
+        both(&alike[..unit], &apart[..unit], left, right);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn filters_as_one_by_one() {
+    let noise = |n: usize| ((n * n * 7919 + n * 104_729) % 65_537) as f32 / 32_768.0 - 1.0;
+    let taps = 180;
+    let past: Vec<f32> = (0..taps + 160).map(noise).collect();
+    for len in [1, 8, 31, 32, 33, 63, 64, 97, 128, 150, taps + 1] {
+        let filter: Vec<f32> = (0..len).map(|n| noise(n + 1000)).collect();
+        for count in [1, 7, 8, 31, 40, 47, 80, 113, 160] {
+            let mut out: Vec<f32> = (0..count).map(|n| noise(n + 2000)).collect();
+            let expected: Vec<f64> = (0..count).map(|n| out[n] as f64 + (0..len).map(|k| filter[k] as f64 * past[taps + n - k] as f64).sum::<f64>()).collect();
+            convolve(&mut out, &filter, &past[..taps + count], taps);
+            for (n, (a, b)) in out.iter().zip(&expected).enumerate() {
+                assert!((*a as f64 - b).abs() < 2e-5, "{len} taps, sample {n} of {count}: {a} {b}");
+            }
         }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+mod x86 {
+    use std::arch::x86_64::*;
+
+    /// `convolve` for forty samples at a time, as many as an access unit has at 48 kHz. Gives how many that
+    /// made. There are two sums for each sample, so that one tap needn't wait for the last.
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn convolve(out: &mut [f32], filter: &[f32], past: &[f32], taps: usize) -> usize {
+        let count = out.len() / 40 * 40;
+        assert!(past.len() >= taps + count && filter.len() <= taps + 1);
+        let (pairs, last) = filter.as_chunks::<2>();
+        for at in (0..count).step_by(40) {
+            let mut sums = [_mm256_setzero_ps(); 5];
+            let mut others = sums;
+            let mut from = past.as_ptr().add(taps + at);
+            for [a, b] in pairs {
+                let (a, b) = (_mm256_set1_ps(*a), _mm256_set1_ps(*b));
+                for i in 0..5 {
+                    sums[i] = _mm256_fmadd_ps(a, _mm256_loadu_ps(from.add(8 * i)), sums[i]);
+                    others[i] = _mm256_fmadd_ps(b, _mm256_loadu_ps(from.sub(1).add(8 * i)), others[i]);
+                }
+                from = from.sub(2);
+            }
+            if let [a] = last {
+                for (i, sum) in sums.iter_mut().enumerate() {
+                    *sum = _mm256_fmadd_ps(_mm256_set1_ps(*a), _mm256_loadu_ps(from.add(8 * i)), *sum);
+                }
+            }
+            for i in 0..5 {
+                let to = out.as_mut_ptr().add(at + 8 * i);
+                _mm256_storeu_ps(to, _mm256_add_ps(_mm256_loadu_ps(to), _mm256_add_ps(sums[i], others[i])));
+            }
+        }
+        count
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+mod arm {
+    use std::arch::aarch64::*;
+
+    /// Samples worked out at a time, as many as an access unit has at 48 kHz, and taps.
+    const ROWS: usize = 40;
+    const TAPS: usize = 32;
+
+    /// `convolve` for `ROWS` samples at a time. Gives how many that made.
+    pub fn convolve(out: &mut [f32], filter: &[f32], past: &[f32], taps: usize) -> usize {
+        let count = out.len() / ROWS * ROWS;
+        assert!(past.len() >= taps + count && filter.len() <= taps + 1);
+        let (many, rest) = filter.as_chunks::<TAPS>();
+        for at in (0..count).step_by(ROWS) {
+            // SAFETY: `past` reaches from `filter.len() - 1` samples before the first one to the last.
+            unsafe {
+                let mut from = past.as_ptr().add(taps + at);
+                let mut sums = [vdupq_n_f32(0.0); ROWS / 4];
+                for by in many {
+                    add(&mut sums, by, from);
+                    from = from.sub(TAPS);
+                }
+                for by in rest {
+                    for (i, sum) in sums.iter_mut().enumerate() {
+                        *sum = vfmaq_n_f32(*sum, vld1q_f32(from.add(4 * i)), *by);
+                    }
+                    from = from.sub(1);
+                }
+                for (i, sum) in sums.iter().enumerate() {
+                    let to = out.as_mut_ptr().add(at + 4 * i);
+                    vst1q_f32(to, vaddq_f32(vld1q_f32(to), *sum));
+                }
+            }
+        }
+        count
+    }
+
+    /// Add what `TAPS` taps give. `from` is where the first sample is for the first tap.
+    ///
+    /// Four samples from any place on are the ones that several sums want, each for another tap. So they
+    /// are loaded once, and added to all of those: a small core spends a cycle on each load. They are
+    /// loaded two steps ahead.
+    #[inline]
+    unsafe fn add(sums: &mut [float32x4_t; ROWS / 4], by: &[f32; TAPS], from: *const f32) {
+        std::arch::asm!("
+            ldp q10, q11, [{by}]
+            ldp q12, q13, [{by}, #32]
+            ldp q14, q15, [{by}, #64]
+            ldp q16, q17, [{by}, #96]
+            ldr q29, [{from}], #4
+            ldr q30, [{from}], #4
+            // Seventeen times four steps: from 31 samples before the first to 36 after it.
+            .irp four, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16
+            .irp lane, 3,2,1,0
+            // Which of the three registers has this step's samples, and which is free.
+            .irp now, 0,1,2
+            .if (4 * \\four + 3 - \\lane) % 3 == \\now
+            .if 4 * \\four + 3 - \\lane < 66
+            .if \\now == 0
+            ldr q31, [{from}], #4
+            .elseif \\now == 1
+            ldr q29, [{from}], #4
+            .else
+            ldr q30, [{from}], #4
+            .endif
+            .endif
+            .irp sum, 0,1,2,3,4,5,6,7,8,9
+            .irp tap, 0,1,2,3,4,5,6,7
+            .if \\sum + 7 - \\tap == \\four
+            .if \\now == 0
+            fmla.4s v\\sum, v29, v1\\tap[\\lane]
+            .elseif \\now == 1
+            fmla.4s v\\sum, v30, v1\\tap[\\lane]
+            .else
+            fmla.4s v\\sum, v31, v1\\tap[\\lane]
+            .endif
+            .endif
+            .endr
+            .endr
+            .endif
+            .endr
+            .endr
+            .endr",
+            by = in(reg) by,
+            from = inout(reg) from.sub(TAPS - 1) => _,
+            inout("v0") sums[0], inout("v1") sums[1], inout("v2") sums[2], inout("v3") sums[3], inout("v4") sums[4],
+            inout("v5") sums[5], inout("v6") sums[6], inout("v7") sums[7], inout("v8") sums[8], inout("v9") sums[9],
+            out("v10") _, out("v11") _, out("v12") _, out("v13") _, out("v14") _, out("v15") _, out("v16") _, out("v17") _,
+            out("v29") _, out("v30") _, out("v31") _,
+            options(nostack, readonly),
+        );
     }
 }

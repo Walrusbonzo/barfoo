@@ -21,8 +21,9 @@ BLURAY=libbluray-1.5.0
 UDFREAD=libudfread-1.2.0
 SOXR=soxr-0.1.3-Source
 LAME=lame-4.1
-# What FFmpeg is built with: a change rebuilds it. A new LAME does too.
-FFMPEG_WITH="libbluray libsoxr $LAME aac"
+# What FFmpeg is and is built with: a change rebuilds it, and so does a new LAME. For a new version
+# of one of the others, delete its library in $OUT/lib first.
+FFMPEG_WITH="$FFMPEG libbluray libsoxr $LAME aac"
 MESON=${MESON:-$DEPS/venv/bin/meson}
 
 case $ABI in

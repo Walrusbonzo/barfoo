@@ -59,7 +59,7 @@ impl Dts {
     pub fn contained(ictx: ff::format::context::Input, stream: usize, length: Option<f64>) -> Result<Option<Self>> {
         let Some(st) = ictx.stream(stream) else { bail!("no such stream") };
         let tb = f64::from(st.time_base());
-        let start = if st.start_time() == ff::ffi::AV_NOPTS_VALUE { 0.0 } else { st.start_time() as f64 * tb };
+        let start = crate::decode::start_of(&st);
         Self::new(ictx, stream, tb, start, length, None)
     }
 

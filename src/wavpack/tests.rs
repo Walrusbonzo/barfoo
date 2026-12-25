@@ -196,6 +196,34 @@ fn seeking_is_exact_in_a_long_file() {
     }
     d.seek(1e6).unwrap();
     assert!(!d.read().unwrap());
+    assert!(d.damage().is_empty());
+}
+
+/// Seeks into a block that turns out to be damaged: silence from there to its end, and then the
+/// sound at its time, also when the block after it is shorter than what was to be left out.
+#[test]
+fn seeking_into_damage() {
+    let samples: Vec<_> = (0..85_000i32).map(|x| (x.wrapping_mul(7919) & 0xfffff) << 8).collect();
+    let file = Fixture::new("wv-seek-lost");
+    file.encode(&samples, &[0, 1], 24, 1);
+    let mut bytes = fs::read(&file.0).unwrap();
+    let marks: Vec<_> = (0..bytes.len() - 4).filter(|&i| &bytes[i..i + 4] == b"wvpk").collect();
+    // Three whole blocks, a short one, and the one with the MD5.
+    assert_eq!(marks.len(), 5);
+    bytes[marks[2] + 900] ^= 1;
+    fs::write(&file.0, &bytes).unwrap();
+    for frame in [24_000, 29_000, 35_000, 35_999, 36_000] {
+        let mut d = file.open();
+        d.seek(frame as f64 / 48_000.0).unwrap();
+        let mut got = Vec::new();
+        while d.read().unwrap() {
+            assert_eq!(d.at(), (frame + got.len() / 2) as f64 / 48_000.0, "{frame}");
+            got.append(&mut d.data);
+        }
+        let mut expected = samples[2 * frame..].to_vec();
+        expected[..2 * (36_000 - frame)].fill(0);
+        assert!(got == expected, "{frame}");
+    }
 }
 
 #[test]
@@ -390,7 +418,7 @@ fn dsd_comes_back_as_it_was() {
 fn reference_dsd() {
     use md5::{Digest, Md5};
     // WavPack 5.9.0 --no-threads -m, without and with -h, of the same audio in a DFF. Its files
-    // were the same but for the length, which it has in every block when it knows it.
+    // are the same but for the length, which it has in every block when it knows it.
     let golden = [
         ["d520d0d74f0c0c360dd23935501ca7bc", "1c99695718bd4e32aea6fcef80c044c5"],
         ["808e59cdce7341937a82baa5d35bda57", "a163be7fe6d5582d0e7e4fb4cdc5ecc6"],

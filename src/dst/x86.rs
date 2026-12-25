@@ -20,7 +20,7 @@ use std::mem::{offset_of, size_of};
 /// The far parts of the predictions are worked out this many bits ahead of the group being
 /// decoded, all of a prediction at once. The rows that the other versions add up (`Rows`) take
 /// fewer instructions, but with six channels they are too much for a 32 KB first-level cache,
-/// which cost more than they saved (Zen 4: 3.4 ns a bit against 3.05).
+/// which costs more than they save (on Zen 4).
 const AHEAD: usize = 8;
 
 /// A channel's newest bits, as 32 bits and as the low byte.
@@ -129,7 +129,7 @@ macro_rules! part {
             "sub r11, r8\n",
             "cmovae r9, r11\n",
             "cmovae r8, rbp\n",
-            // The prediction was wrong if the code is below the split.
+            // The prediction was right if the code is below the split.
             "setc sil\n",
             "xor ", newest_byte!($c), ", sil\n",
             "lzcnt r11, r8\n",

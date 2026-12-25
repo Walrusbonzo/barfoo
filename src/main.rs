@@ -16,7 +16,7 @@ mod dtssrc;
 mod dvda;
 mod engine;
 mod errlog;
-// Copied from the FLAC port's own repository: what barfoo doesn't call stays as it is there.
+// The whole of libFLAC's coding is here, whether barfoo calls it or not.
 #[allow(dead_code, unused_imports)]
 mod flac;
 mod flacsrc;
@@ -73,7 +73,8 @@ fn usage() {
          \x20                            quick: leave out what follows from a better version playing)\n\
          barfoo profile show         what the renderer was found to play\n\
          barfoo profile formats      the formats in your music\n\
-         (set BARFOO_OUTPUT=dlna to play through the DLNA renderer instead of HDMI)"
+         (BARFOO_OUTPUT=hdmi or dlna chooses another output for play than the system's; the daemon's\n\
+         \x20usual one is dlna)"
     );
 }
 
@@ -192,7 +193,7 @@ fn main() {
                 ..Default::default()
             });
             let changes: titlefmt::Fields = args[3..].iter().filter_map(|a| a.split_once('=')).map(|(k, v)| (k.to_lowercase(), v.to_string())).collect();
-            if let Err(e) = tags::write_t(&t, &Default::default(), &changes) {
+            if let Err(e) = tags::read_t(&t).and_then(|current| tags::write_t(&t, &current, &changes)) {
                 eprintln!("{e:#}");
             }
             match tags::read_t(&t) {
@@ -760,7 +761,7 @@ fn verify(paths: Vec<PathBuf>) {
     let (mut ok, mut bad, mut skipped) = (0, 0, 0);
     let files = scan::expand(&paths).into_iter().filter_map(|f| {
         let stored = match flac_streaminfo(&f) {
-            Some((md5, bits)) => (md5 != [0; 16] && bits % 8 == 0).then_some((md5, None)),
+            Some((md5, bits)) => (md5 != [0; 16] && bits > 8 && bits % 8 == 0).then_some((md5, None)),
             None => wavpack::stored_md5(&f).and_then(|s| match s.order {
                 wavpack::Order::Pcm(8) => None,
                 wavpack::Order::Pcm(_) => Some((s.md5, None)),

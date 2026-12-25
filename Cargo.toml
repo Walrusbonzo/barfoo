@@ -2,7 +2,7 @@
 name = "barfoo"
 version = "0.1.0"
 edition = "2021"
-description = "Bit-perfect Linux audio player"
+description = "Bit-perfect audio player"
 
 [dependencies]
 ffmpeg-next = "9.1"

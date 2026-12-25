@@ -177,7 +177,7 @@ const HOLD_TO: f64 = 0.998_849;
 /// else track gain; with `hold`, lowered so the peak doesn't clip. None without ReplayGain
 /// tags. The text says what was applied ("album gain -6.20 dB, held to -4.10 dB by the peak").
 pub fn factor(tags: &Fields, album: bool, hold: bool) -> Option<(f64, String)> {
-    let num = |k: &str| tags.get(k).and_then(|v| v.trim().trim_end_matches("dB").trim().parse::<f64>().ok());
+    let num = |k: &str| tags.get(k).and_then(|v| v.trim().trim_end_matches("dB").trim().parse::<f64>().ok()).filter(|v| v.is_finite());
     let (g, p, which) = match (album, num("replaygain_album_gain")) {
         (true, Some(g)) => (g, num("replaygain_album_peak"), "album"),
         _ => (num("replaygain_track_gain")?, num("replaygain_track_peak"), "track"),

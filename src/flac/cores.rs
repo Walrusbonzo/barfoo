@@ -1,4 +1,4 @@
-//! What kind of ARM core a thread is on.
+//! What kind of ARM core a thread is on, and macros that lay out assembly for it.
 
 /// Whether the thread is on one of the small cores that run instructions in the order given: some
 /// arrangements that keep a larger core busy only hold those up. Threads move between cores, so
@@ -33,12 +33,10 @@ pub(crate) fn in_order() -> bool {
 }
 
 /// The lines of a list of instructions.
-#[cfg(target_arch = "aarch64")]
 macro_rules! straight {
     ([$($line:literal)*]) => { concat!($($line, "\n"),*) };
 }
 /// The lines of two lists by turns, and then what is left of the longer one.
-#[cfg(target_arch = "aarch64")]
 macro_rules! woven {
     ([$a:literal $($more_a:literal)*] [$b:literal $($more_b:literal)*]) => {
         concat!($a, "\n", $b, "\n", woven!([$($more_a)*] [$($more_b)*]))
@@ -47,12 +45,10 @@ macro_rules! woven {
     ([] [$($b:literal)*]) => { straight!([$($b)*]) };
 }
 /// The same with two lines of the first list to one of the second, which must be the shorter by half.
-#[cfg(target_arch = "aarch64")]
 macro_rules! woven_two {
     ([$a:literal $b:literal $($more:literal)*] [$c:literal $($more_c:literal)*]) => {
         concat!($a, "\n", $b, "\n", $c, "\n", woven_two!([$($more)*] [$($more_c)*]))
     };
     ([$($a:literal)*] []) => { straight!([$($a)*]) };
 }
-#[cfg(target_arch = "aarch64")]
 pub(crate) use {straight, woven, woven_two};

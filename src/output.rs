@@ -54,16 +54,18 @@ impl DeviceOut {
                 .map_err(|_| anyhow!("{device} does not accept {} channels", fmt.channels))?;
             hwp.set_rate(fmt.rate, ValueOr::Nearest)
                 .map_err(|_| anyhow!("{device} does not accept {} Hz", fmt.rate))?;
-            // Every candidate carries all valid bits, so each choice is lossless.
+            // Every candidate carries all valid bits, so each choice is lossless, except the last
+            // two for 32 bits: many DACs take 24 at most, and 32-bit samples nearly always come
+            // from lossy formats, which have no exact 32-bit form to keep.
             let candidates: &[Format] = match fmt.bits {
                 16 => &[Format::S16LE, Format::S243LE, Format::S24LE, Format::S32LE],
                 24 => &[Format::S243LE, Format::S24LE, Format::S32LE],
-                _ => &[Format::S32LE],
+                _ => &[Format::S32LE, Format::S243LE, Format::S24LE],
             };
             let sf = *candidates
                 .iter()
                 .find(|f| hwp.test_format(**f).is_ok())
-                .ok_or_else(|| anyhow!("{device} has no lossless sample format for {} bit", fmt.bits))?;
+                .ok_or_else(|| anyhow!("{device} has no sample format for {} bit", fmt.bits))?;
             hwp.set_format(sf)?;
             hwp.set_buffer_time_near(buffer_ms * 1000, ValueOr::Nearest)?;
             pcm.hw_params(&hwp)?;
@@ -77,7 +79,9 @@ impl DeviceOut {
         // Channel order: ask the device to adopt ours; otherwise permute to its map.
         let want: Vec<ChmapPosition> = fmt.chmap.iter().map(|c| position(*c)).collect();
         let mut perm = None;
-        if fmt.channels > 2 && fmt.spdif.is_none() && pcm.set_chmap(&Chmap::from(&want[..])).is_err() {
+        // Channels that name no speaker go out in the order they have.
+        let named = !want.contains(&ChmapPosition::Unknown);
+        if fmt.channels > 2 && fmt.spdif.is_none() && named && pcm.set_chmap(&Chmap::from(&want[..])).is_err() {
             if let Ok(dev) = pcm.get_chmap() {
                 let dev: Vec<ChmapPosition> = (&dev).into();
                 // Speakers above aren't to be left out, nor to be mistaken for others.
@@ -226,6 +230,11 @@ pub fn hdmi_ports() -> Vec<HdmiPort> {
         let mut pcms: Vec<u32> = names
             .iter()
             .filter_map(|n| n.strip_prefix("pcm")?.strip_suffix('p')?.parse().ok())
+            // A card can have analog outputs too, which have no ELD.
+            .filter(|n| {
+                let info = std::fs::read_to_string(card.path().join(format!("pcm{n}p/info"))).unwrap_or_default();
+                info.lines().any(|l| l.starts_with("id:") && l.contains("HDMI"))
+            })
             .collect();
         pcms.sort();
         let mut elds: Vec<&String> = names.iter().filter(|n| n.starts_with("eld#")).collect();

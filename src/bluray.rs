@@ -401,6 +401,10 @@ pub fn is_bluray(path: &str) -> bool {
         return known;
     }
     let yes = Handle::open(path).is_ok();
+    // An image that can't be reached now (its share isn't mounted, say) may be one after all.
+    if !yes && crate::vfs::File::open(path).is_err() {
+        return false;
+    }
     KNOWN.lock().unwrap().get_or_insert_with(HashMap::new).insert(path.to_string(), yes);
     yes
 }

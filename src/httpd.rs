@@ -49,8 +49,8 @@ fn untested_mime(track: &Track) -> Option<&'static str> {
     let ext = track.path.rsplit('.').next()?.to_ascii_lowercase();
     let codec = track.codec.as_str();
     let (ch, rate, bits) = (track.channels, track.rate, track.bits);
-    // Limits below are what the renderer barfoo was tested with played correctly; anything
-    // outside them is decoded and sent as WAV, which it played up to 7.1 and 192 kHz.
+    // Limits below are what a Sony TA-AN1000 plays correctly; anything outside them is decoded
+    // and sent as WAV, which it plays up to 7.1 and 192 kHz.
     Some(match (ext.as_str(), codec) {
         // 7.1 and 32-bit FLAC are accepted but silent.
         ("flac", "flac") if ch <= 6 && bits <= 24 && rate <= 192_000 => "audio/flac",
@@ -82,8 +82,7 @@ pub struct Published {
     pub spans: bool,
 }
 
-/// The WAV for a renderer without a profile: as the source, within what the renderer barfoo was
-/// developed with plays.
+/// The WAV for a renderer without a profile: as the source, within what a Sony TA-AN1000 plays.
 const UNTESTED_WAV: WavSpec = WavSpec { max_rate: crate::config::DLNA_MAX_RATE, bits: 0, channels: 0 };
 
 /// A way of sending a track that the format test asks for.
@@ -414,9 +413,8 @@ fn wav_decoder(track: &Track, spec: WavSpec) -> Result<Decoder> {
     Ok(dec)
 }
 
-/// Sample size in the WAV. Without one asked for, the source's: 32-bit only arises from lossy
-/// codecs decoded in float, and 24 bits carries all of it that matters and is what renderers
-/// accept.
+/// Sample size in the WAV. Without one asked for, the source's, up to the 24 bits renderers
+/// accept: 32 come from lossy codecs decoded in float, or a rare 32-bit file, and are dithered.
 fn wav_bits(fmt: &PcmFormat, spec: WavSpec) -> u8 {
     if spec.bits == 0 { fmt.bits.min(24) } else { spec.bits }
 }
@@ -445,7 +443,8 @@ struct WavMix {
 impl WavMix {
     fn new(fmt: &PcmFormat, spec: WavSpec) -> WavMix {
         let ch = fmt.channels as usize;
-        let known = fmt.chmap.len() == ch;
+        // A mask names 18 speakers; a channel without one has the id -1.
+        let known = fmt.chmap.len() == ch && fmt.chmap.iter().all(|c| (0..18).contains(c));
         let target = crate::convert::LAYOUTS.iter().find(|(_, ids)| spec.channels != fmt.channels && ids.len() == spec.channels as usize);
         if let Some((_, ids)) = target {
             let source: Vec<i32> = if known { fmt.chmap.clone() } else { (0..ch as i32).collect() };
@@ -459,7 +458,7 @@ impl WavMix {
             order.sort_by_key(|i| fmt.chmap[*i]);
         }
         let ids: Vec<i32> = if known { order.iter().map(|i| fmt.chmap[*i]).collect() } else { Vec::new() };
-        let mask = ids.iter().map(|c| 1u32 << (*c).clamp(0, 17)).sum();
+        let mask = ids.iter().map(|c| 1u32 << c).sum();
         WavMix { ids, mask, perm: Some(order.into_iter().map(Some).collect()), mix: Vec::new() }
     }
 
@@ -573,7 +572,7 @@ fn serve(mut conn: TcpStream, items: &Items, fetched: &Ids, unreadable: &Ids) ->
     };
     match delivery {
         Delivery::Dsd51 => {
-            let mut dsd = crate::dsdpad::Dsd51::open(&track.path).map_err(failed)?.ok_or_else(|| failed(anyhow::anyhow!("not 5.0 DSD")))?;
+            let mut dsd = crate::dsdpad::Dsd51::open(&track.path).map_err(failed)?.ok_or_else(|| failed(anyhow::anyhow!("not 3.0, 4.0 or 5.0 DSD64")))?;
             let len = dsd.len();
             let Some((start, end)) = span(range, len) else { return unsatisfiable(&mut conn, len) };
             respond(&mut conn, "audio/dsd", range.is_some(), start, end, len)?;

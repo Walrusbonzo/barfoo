@@ -164,8 +164,12 @@ impl File {
                 return Err((conn, e));
             }
             let mut st = Stat::default();
-            let size = if unsafe { smb2_fstat(conn.0, fh, &mut st) } == 0 { st.size } else { 0 };
-            Ok(File { conn: Some(conn), key: key.clone(), fh, size, broken: false })
+            if unsafe { smb2_fstat(conn.0, fh, &mut st) } != 0 {
+                let e = conn.failure(anyhow!("open {path}: {}", conn.error()));
+                unsafe { smb2_close(conn.0, fh) };
+                return Err((conn, e));
+            }
+            Ok(File { conn: Some(conn), key: key.clone(), fh, size: st.size, broken: false })
         })
     }
 

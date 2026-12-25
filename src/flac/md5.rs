@@ -5,7 +5,8 @@
 //! The MD5 of the unencoded audio that a FLAC stream carries in its stream info block.
 //!
 //! The audio is hashed as interleaved little-endian samples, each `ceil(bits / 8)` bytes wide.
-//! The decoder and the encoder pack their samples into bytes themselves and call [`Md5::update`].
+//! The decoder and the encoder pack their samples into bytes themselves; the decoder calls
+//! [`Md5::update`], the encoder [`Md5::defer`].
 //!
 //! MD5 is one long chain of additions and rotations: each of a block's 64 steps needs the
 //! result of the one before, so a processor that could run six instructions at a time runs

@@ -13,7 +13,9 @@ somewhere and start barfoo.exe. Keep the other files beside it.
   device meanwhile.
 - For network amps and TVs: Settings > Outputs > Search network.
 
-The built-in WavPack codec handles lossless integer PCM. Its licence is in licenses/wavpack.txt.
+barfoo's FLAC decoder and encoder are ported from libFLAC: licenses/flac.txt.
+The lossless integer PCM and DSD codec is based on WavPack 5.9.0: licenses/wavpack.txt.
+The MLP and TrueHD decoder is ported from the Rust crates truehd and oamd: licenses/truehd.txt.
 The DTS-HD Master Audio decoder follows FFmpeg's and is under the GNU LGPL 2.1 or later:
 licenses/dts.txt says where its source is.
 

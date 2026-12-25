@@ -9,8 +9,8 @@
 // permitted provided that the conditions of the Xiph.Org BSD-style licence are met: see
 // COPYING.Xiph at the root of this repository for the full text and the disclaimer.
 
-//! Kernels for ARM's 64-bit processors, all of which have NEON, so nothing is checked at run
-//! time. They give exactly what the portable kernels give. The compiler vectorises most of
+//! Kernels for ARM's 64-bit processors, all of which have NEON, so that isn't checked. Which
+//! arrangement suits the core is asked for each frame (`arrangement`). They give exactly what the portable kernels give. The compiler vectorises most of
 //! those for NEON well enough; here is what it does not find, or what needs another layout.
 
 use super::super::{straight, woven};

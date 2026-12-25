@@ -7,7 +7,7 @@
 // Licensed under the GNU Lesser General Public License, version 2.1 or later: see COPYING.DTS at
 // the root of this repository for the full text.
 
-//! The lossy core: up to five channels and the LFE at 48 kHz, in 32 bands, as whole numbers. Its
+//! The lossy core: up to five channels and the LFE at up to 48 kHz, in 32 bands, as whole numbers. Its
 //! arithmetic is exact, as the lossless part is the difference to what comes out here.
 //!
 //! A frame has up to 16 subframes, each with its bands' scale factors and up to four parts of

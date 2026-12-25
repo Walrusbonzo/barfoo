@@ -222,7 +222,7 @@ impl DeviceOut {
         } else {
             // Every candidate carries all valid bits, so each choice is lossless, except the
             // last two for 32 bits: HDMI and most DACs take 24 at most. 32-bit samples nearly
-            // always come from lossy formats and DSD, which have no exact 32-bit form to keep.
+            // always come from lossy formats, which have no exact 32-bit form to keep.
             let candidates: &[(u16, u16)] = match fmt.bits {
                 16 => &[(16, 16), (24, 24), (32, 24), (32, 32)],
                 24 => &[(24, 24), (32, 24), (32, 32)],

@@ -381,6 +381,13 @@ fn run_conversion(ui: &Rc<Ui>, tracks: Vec<Track>, s: Settings) {
             }
         });
     }
+    {
+        let cancel = cancel.clone();
+        win.connect_close_request(move |_| {
+            cancel.store(true, Ordering::Relaxed);
+            glib::Propagation::Proceed
+        });
+    }
     if let Some(folder) = s.folder.clone() {
         open.connect_clicked(move |_| {
             super::actions::show_folder(&folder);
@@ -498,8 +505,7 @@ pub fn properties(ui: &Rc<Ui>) {
     let tracks: Vec<Track> = all.iter().filter(|t| tags::taggable(t)).map(|t| (**t).clone()).collect();
     let skipped = all.len() - tracks.len();
     if tracks.is_empty() {
-        return message(ui, "barfoo can write tags to FLAC, MP3, MP4/M4A, WavPack and Ogg/Opus files, and to SACD and \
-                            DVD-Audio images (in an XML file beside the image). Cue-sheet tracks and other formats can't be tagged here.");
+        return message(ui, "Tracks of a cue sheet over a FLAC, MP3, M4A, WavPack or Ogg file can't be tagged here.");
     }
     let list = tracks.clone();
     let read = move |cancel: &AtomicBool| -> Result<(Vec<Fields>, u64), String> {
@@ -632,7 +638,7 @@ fn properties_window(ui: &Rc<Ui>, tracks: Vec<Track>, skipped: usize, current: V
     let root = gtk::Box::new(gtk::Orientation::Vertical, 8);
     root.append(&notebook);
     if skipped > 0 {
-        let l = label(&format!("{skipped} selected track{} can't be tagged (cue sheets or other formats) and {} left alone.",
+        let l = label(&format!("{skipped} selected track{} can't be tagged (cue sheets over files with tags of their own) and {} left alone.",
             if skipped == 1 { "" } else { "s" }, if skipped == 1 { "is" } else { "are" }));
         l.set_wrap(true);
         l.set_margin_start(14);

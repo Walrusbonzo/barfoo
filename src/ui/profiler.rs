@@ -1,4 +1,4 @@
-//! Settings > Test formats: plays the formats in the user's music on the DLNA renderer to find
+//! Settings > Outputs > Test formats…: plays the formats in the user's music on the DLNA renderer to find
 //! out which it supports (the work is in profile.rs). This shows the test that formattest.rs
 //! runs, which the companion app can show and answer too.
 

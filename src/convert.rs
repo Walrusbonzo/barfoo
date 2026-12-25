@@ -108,7 +108,7 @@ pub struct Settings {
     pub rate: Option<u32>,
     /// Index into LAYOUTS.
     pub layout: Option<usize>,
-    /// Downmix to stereo or mono with foobar2000's table (unnormalised, LFE included)
+    /// Mix as foobar2000 does (its table for stereo and mono; not normalised, LFE included)
     /// instead of the normalised ITU mix.
     pub foobar_downmix: bool,
     /// None: next to the source file.
@@ -257,7 +257,7 @@ fn scan_outputs(outputs: &[Option<PathBuf>], mode: OutputScan, cancel: &Arc<Atom
                     said.push(format!("album {}", crate::rg::fmt_gain(g)));
                 }
                 if f.is_empty() {
-                    Err("too quiet to measure".to_string())
+                    Err("too quiet or too short to measure".to_string())
                 } else {
                     tags::read(&t.path)
                         .and_then(|cur| tags::write(&t.path, &cur, &f))
@@ -289,7 +289,8 @@ fn plan(fmt: &PcmFormat, s: &Settings) -> Plan {
     // Atmos can be rendered for more speakers than these hold.
     if matches!(s.codec, Codec::Flac | Codec::Aac) && (layout.len() > 8 || s.codec == Codec::Aac && layout.contains(&12)) {
         layout = LAYOUTS[4].1.to_vec();
-        notes.push(format!("{} can't hold these height speakers: mixed to 7.1", if s.codec == Codec::Flac { "FLAC" } else { "AAC" }));
+        let what = if s.codec == Codec::Flac { "FLAC can't hold more than 8 channels" } else { "AAC can't hold these channels" };
+        notes.push(format!("{what}: mixed to 7.1"));
     }
     let mut rate = s.rate.unwrap_or(fmt.rate);
     let mut bits = s.bits.unwrap_or(fmt.bits).clamp(16, 32);
@@ -507,7 +508,13 @@ impl Swr {
             let (engine, precision) = (c"resampler", c"precision");
             ff::ffi::av_opt_set_int(ctx as *mut _, engine.as_ptr(), 1, 0);
             ff::ffi::av_opt_set_double(ctx as *mut _, precision.as_ptr(), 28.0, 0);
-            if ff::ffi::swr_init(ctx) < 0 {
+            // FFmpeg's own resampler only if this build lacks SoX's, as for playback.
+            let mut ok = ff::ffi::swr_init(ctx) >= 0;
+            if !ok {
+                ff::ffi::av_opt_set_int(ctx as *mut _, engine.as_ptr(), 0, 0);
+                ok = ff::ffi::swr_init(ctx) >= 0;
+            }
+            if !ok {
                 ff::ffi::swr_free(&mut ctx);
                 bail!("cannot set up sample rate conversion");
             }
@@ -748,15 +755,14 @@ fn stream_source(t: &Track, start: f64, kind: StreamKind) -> Result<(Decoder, Pu
 /// Encode a track from `start` seconds on into `out`, as it is made: for streaming to the
 /// companion app. Ends when the track does, or with an error once `out` stops taking data.
 pub fn stream(t: &Track, start: f64, kind: StreamKind, out: &mut dyn Write) -> Result<()> {
+    let (mut dec, mut pump) = stream_source(t, start, kind)?;
     if kind == StreamKind::Flac16 {
         // Encoded here, each block sent as it is made. When the listener goes away, writing
         // fails and that ends it.
-        let (mut dec, mut pump) = stream_source(t, start, kind)?;
         let enc = FlacEncoder::new(out, flac_config(&pump, 5, &Fields::new()))?;
         return pump.run_flac(&mut dec, enc, &AtomicBool::new(false), &|_| {});
     }
     // LAME, in this process too: each frame is sent as it is made.
-    let (mut dec, mut pump) = stream_source(t, start, kind)?;
     let spec = lossy_spec(Codec::Mp3, 5, pump.out_ch).unwrap();
     let enc = lossy::Encoder::to_stream(spec, pump.out_ch, channel_mask(&pump.layout), pump.rate, out)?;
     pump.run_lossy(&mut dec, enc, &AtomicBool::new(false), &|_| {})
@@ -835,7 +841,8 @@ fn encode_dsd(dsd: &mut crate::dsdsrc::Dsd, s: &Settings, fields: &Fields, tmp: 
 fn convert(t: &Track, s: &Settings, taken: &std::sync::Mutex<HashSet<PathBuf>>, cancel: &AtomicBool, progress: &dyn Fn(f64)) -> Result<(PathBuf, String)> {
     let fields = tags::fields(t);
     let out = output_path(t, &fields, s);
-    if Path::new(&t.path).canonicalize().ok() == out.canonicalize().ok() {
+    // A file on a share has no such path, nor has an output that isn't there yet.
+    if out.canonicalize().is_ok_and(|o| Path::new(&t.path).canonicalize().is_ok_and(|s| s == o)) {
         bail!("the output would replace the source file");
     }
     if !taken.lock().unwrap().insert(out.clone()) {
@@ -865,7 +872,10 @@ fn convert(t: &Track, s: &Settings, taken: &std::sync::Mutex<HashSet<PathBuf>>, 
             let _ = std::fs::remove_file(&tmp);
             return Err(e);
         }
-        std::fs::rename(&tmp, &out).with_context(|| format!("move into place: {}", out.display()))?;
+        if let Err(e) = std::fs::rename(&tmp, &out) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e).with_context(|| format!("move into place: {}", out.display()));
+        }
         progress(1.0);
         Ok(())
     };

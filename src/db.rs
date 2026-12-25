@@ -7,6 +7,9 @@ use rusqlite::{params, Connection};
 
 pub struct Db {
     conn: Connection,
+    /// The highest id of a playlist deleted since the start. SQLite would give it to the next one
+    /// made, and tracks still being added to the old one would land there.
+    deleted: std::cell::Cell<i64>,
 }
 
 impl Db {
@@ -45,7 +48,7 @@ impl Db {
         if conn.execute("ALTER TABLE tracks ADD COLUMN pos INTEGER", []).is_ok() {
             conn.execute("UPDATE tracks SET pos=id", [])?;
         }
-        Ok(Db { conn })
+        Ok(Db { conn, deleted: Default::default() })
     }
 
     pub fn playlists(&self) -> Result<Vec<(i64, String)>> {
@@ -55,7 +58,8 @@ impl Db {
     }
 
     pub fn create_playlist(&self, name: &str) -> Result<i64> {
-        self.conn.execute("INSERT INTO playlists(name) VALUES(?1)", [name])?;
+        let next = "INSERT INTO playlists(id, name) SELECT max(ifnull(max(id), 0), ?2) + 1, ?1 FROM playlists";
+        self.conn.execute(next, params![name, self.deleted.get()])?;
         Ok(self.conn.last_insert_rowid())
     }
 
@@ -67,6 +71,7 @@ impl Db {
     pub fn delete_playlist(&self, id: i64) -> Result<()> {
         self.conn.execute("DELETE FROM tracks WHERE playlist_id=?1", [id])?;
         self.conn.execute("DELETE FROM playlists WHERE id=?1", [id])?;
+        self.deleted.set(self.deleted.get().max(id));
         Ok(())
     }
 
@@ -112,6 +117,9 @@ impl Db {
     /// Append tracks, filling in their ids.
     pub fn add_tracks(&mut self, playlist: i64, tracks: &mut [Track]) -> Result<()> {
         let tx = self.conn.transaction()?;
+        if !tx.prepare("SELECT 1 FROM playlists WHERE id=?1")?.exists([playlist])? {
+            anyhow::bail!("the playlist is gone");
+        }
         {
             let mut st = tx.prepare(
                 "INSERT INTO tracks(playlist_id, path, title, artist, album, track_no, year, duration, codec, rate, bits, channels, subtrack, start_s, end_s, disc, album_artist,
