@@ -227,15 +227,12 @@ macro_rules! groups {
                     ".p2align 5\n",
                     "2:\n",
                     $(part!($($part)*),)*
-                    // The group's bits as samples, and every second group the finished bytes.
-                    // Channel 0 has had the prediction of its next bit put in, so its bits
-                    // are one place up.
-                    "lsr w3, w20, #1\n",
-                    $("ubfx w1, ", finished!($c), ", #0, #4\n",
-                      "ldr x2, [x0, x1, lsl #3]\n",
-                      "str x2, [x13, #{new_samples} + ", $c, "*{samples_size}]\n",)*
+                    // Every second group finishes a byte. Channel 0 already has its next
+                    // prediction in the low bit.
                     "tbz x13, #3, 5f\n",
-                    $("strb ", finished!($c), ", [x17], #1\n",)*
+                    "lsr w3, w20, #1\n",
+                    $("strb ", finished!($c), ", [x17, #", $c, "]\n",)*
+                    "add x17, x17, #", $n, "\n",
                     "5:\n",
                     "ldr x1, [x0, #{last}]\n",
                     "add x13, x13, #8\n",
@@ -274,8 +271,6 @@ macro_rules! groups {
                 tables = const TABLES,
                 sums = const offset_of!(Work, sums),
                 sums_size = const size_of::<[i16; WINDOW + SPILL]>(),
-                new_samples = const offset_of!(Work, samples) + 2 * LAGS,
-                samples_size = const size_of::<[i16; LAGS + WINDOW]>(),
             )
         }
     };
@@ -326,8 +321,6 @@ groups! { groups_6, 6: (0 1 2 3 4 5)
              [bit 3 4 3 {add1 5}] [bit 4 5 3 {add2 5}] [bit 5 0 4 {add3 5}]
 }
 
-/// It leaves `Work::sums` as the version in Rust does.
-pub(super) const KEEPS_SUMS: bool = true;
 /// One channel alone would have nothing to weave in: its next prediction waits for its bit.
 pub(super) const MIN_CHANNELS: usize = 2;
 /// A group takes at most a byte of code for each of its bits, and eight are read at a time.
@@ -345,7 +338,7 @@ pub(super) unsafe fn decode_groups<const N: usize>(work: &mut Work) {
     // The numbers written into the code above.
     const {
         assert!(GROUP == 4 && NEAR == 16 && super::REACH == 7 * 16 + 8 && LAGS == 128 && super::AC_QSTEP == 3 && AC_HISMAX == 64);
-        assert!(offset_of!(Work, table) == 0 && offset_of!(Work, v) == offset_of!(Work, a) + 8);
+        assert!(offset_of!(Work, v) == offset_of!(Work, a) + 8);
         assert!(offset_of!(Tables, near1) == 2 * 256 && offset_of!(Tables, p) == 4 * 256 && TABLES < 1 << 24);
         assert!(4 * super::MAX_CHANNELS + 8 <= MARGIN);
     };

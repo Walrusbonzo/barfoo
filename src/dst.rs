@@ -9,9 +9,8 @@
 //! arithmetic decoder says whether the prediction was right. Nearly all the time goes on
 //! that, in `stretch`. The prediction is split in two: the sixteen newest bits go through
 //! lookup tables, and what the 112 before them come to is added up beforehand, four bits at a
-//! time (`Rows`; the x86 assembly multiplies them out instead), while the CPU waits for the arithmetic decoder. There are three versions of
-//! the loop, chosen when the program runs: one in assembly (`x86`) for x86 CPUs with AVX2, one
-//! in assembly for 64-bit ARM (`arm`), and one in Rust that asks nothing of the CPU.
+//! time (`Rows`), while the CPU waits for the arithmetic decoder. The loop is in assembly for
+//! x86-64 with AVX2, 64-bit ARM and 32-bit ARM with NEON, and in portable Rust.
 //! Where several frames are wanted, `DstFrames` does eight at once on x86 CPUs (`many`).
 //! `dstbench` in main.rs times them.
 
@@ -53,7 +52,7 @@ const LAGS: usize = 128;
 const NEAR: usize = 16;
 /// The bits before those are predicted from sums made as the bits come in: see `Rows`.
 const FAR: usize = LAGS - NEAR;
-/// How many bits a channel's sample buffer takes before its contents are moved back down.
+/// How many bits a channel's sums take before they are moved back down.
 const WINDOW: usize = 512;
 /// Bits are added to those sums this many at a time.
 const GROUP: usize = 4;
@@ -164,7 +163,6 @@ pub struct DstDecoder {
     half_prob: Vec<bool>,
     /// Per filter, what the arithmetic decoder's bit loop reads: see `ChanWork`.
     near: Vec<[[i16; 256]; 2]>,
-    far: Vec<[i16; FAR]>,
     /// Per filter: see `Rows`.
     rows: Vec<Rows>,
     /// Per probability table, likewise.
@@ -206,7 +204,6 @@ impl DstDecoder {
             p_one: vec![[0; AC_HISMAX]; 2 * channels],
             half_prob: vec![false; channels],
             near: vec![[[0; 256]; 2]; 2 * channels],
-            far: vec![[0; FAR]; 2 * channels],
             rows: vec![Rows([[0; LAGS]; 16]); 2 * channels],
             p_code: vec![[0; AC_HISMAX]; 2 * channels],
             work: Box::new(Work::new()),
@@ -349,11 +346,15 @@ impl DstDecoder {
     /// `tier`: which copy of the bit loop to use. The CPU must be able to run it.
     fn decode_with(&mut self, data: &[u8], out: &mut [u8], tier: Tier) -> Result<()> {
         if let Some(ac) = self.begin(data, out)? {
-            let padded = std::mem::take(&mut self.padded);
-            self.decode_bits(ac, &padded, out, tier);
-            self.padded = padded;
+            self.finish(ac, out, tier);
         }
         Ok(())
+    }
+
+    fn finish(&mut self, start: Start, out: &mut [u8], tier: Tier) {
+        let padded = std::mem::take(&mut self.padded);
+        self.decode_bits(start, &padded, out, tier);
+        self.padded = padded;
     }
 
     /// Reads a frame's header, up to where the arithmetic code gives the first bit. None if the
@@ -526,8 +527,7 @@ impl DstDecoder {
         let filters = self.filters;
         // What the bit loop reads for each filter. The newest sixteen bits go through two
         // lookup tables, eight coefficients each, indexed by those bits as a byte; each entry
-        // comes from one already filled in. The older bits are multiplied out, so the rest
-        // of the coefficients are kept as they are, oldest first. Coefficients past the
+        // comes from one already filled in. The older bits go through `Rows`. Coefficients past the
         // filter's order are zero.
         for f in 0..filters {
             let coef = &self.coef[f];
@@ -538,10 +538,7 @@ impl DstDecoder {
                     table[i] = table[i & (i - 1)] + 2 * c[i.trailing_zeros() as usize];
                 }
             }
-            for (m, v) in self.far[f].iter_mut().enumerate() {
-                *v = coef[LAGS - 1 - m];
-            }
-            self.rows[f].fill(&self.far[f]);
+            self.rows[f].fill(coef);
         }
         // And for each probability table: the probabilities placed where the decoder's
         // arithmetic wants them. Entries past the table's length repeat its last one, which is
@@ -562,13 +559,13 @@ impl DstDecoder {
             work.small = tier == Tier::NeonSmall;
         }
         work.near = [0xaaaa; MAX_CHANNELS];
-        for samples in &mut work.samples[..ch_count] {
-            for (m, v) in samples[..LAGS].iter_mut().enumerate() {
-                *v = if m % 2 == 0 { 1 } else { -1 };
+        let total_bits = self.frame_len * 8;
+        let mut half_bits = [0; MAX_CHANNELS];
+        for (ch, bits) in half_bits[..ch_count].iter_mut().enumerate() {
+            if self.half_prob[ch] {
+                *bits = self.pred_order[self.fseg.table[ch][0] as usize];
             }
         }
-        let total_bits = self.frame_len * 8;
-        let half_bits: Vec<usize> = (0..ch_count).map(|ch| self.pred_order[self.fseg.table[ch][0] as usize]).collect();
 
         // Every bit position where some channel changes filter, probability table or leaves
         // its half-probability lead-in. Between two of them nothing changes, so the tables are
@@ -583,7 +580,7 @@ impl DstDecoder {
                 }
             }
         }
-        bounds.extend(half_bits.iter().copied());
+        bounds.extend(half_bits[..ch_count].iter().copied().filter(|&bits| bits != 0));
         bounds.retain(|b| *b <= total_bits);
         bounds.sort_unstable();
         bounds.dedup();
@@ -597,14 +594,13 @@ impl DstDecoder {
             let (start, end) = (w[0], w[1]);
             for (ch, chan) in work.ch.iter_mut().enumerate().take(ch_count) {
                 let f = self.fseg.table_at(ch, start);
-                let half = self.half_prob[ch] && start < half_bits[ch];
+                let half = start < half_bits[ch];
                 let table = if half { None } else { Some(self.pseg.table_at(ch, start)) };
                 let first = held[ch].0 == usize::MAX;
                 if first || held[ch].0 != f {
                     chan.near = self.near[f];
                     #[cfg(target_arch = "aarch64")]
                     chan.arm.set_near(&self.near[f]);
-                    chan.far = self.far[f];
                     work.rows[ch] = &raw const self.rows[f];
                     chan.sums_current = false;
                 }
@@ -702,23 +698,25 @@ impl Worker {
     /// `decode` for no more than there are decoders.
     fn decode_some(&mut self, frames: &[impl AsRef<[u8]>], out: &mut [Result<Vec<u8>>]) {
         #[cfg(target_arch = "x86_64")]
-        if let Some(many) = self.many.as_mut().filter(|_| frames.len() >= many::WORTH) {
-            let mut starts = Vec::with_capacity(frames.len());
-            for ((dst, frame), out) in self.decoders.iter_mut().zip(frames).zip(out.iter_mut()) {
-                let start = out.as_mut().map_or(Ok(None), |bytes| dst.begin(frame.as_ref(), bytes));
-                starts.push(start.unwrap_or_else(|e| {
-                    *out = Err(e);
-                    None
-                }));
-            }
+        if let Some(many) = self.many.as_mut().filter(|m| frames.len() >= m.minimum(self.decoders[0].channels)) {
+            let minimum = many.minimum(self.decoders[0].channels);
             let mut ready: Vec<many::Frame> = Vec::with_capacity(frames.len());
-            for ((dst, start), out) in self.decoders.iter().zip(starts).zip(out) {
-                if let (Some(start), Ok(bytes)) = (start, out) {
-                    ready.push((dst, start, bytes));
+            for ((dst, frame), out) in self.decoders.iter_mut().zip(frames).zip(out) {
+                let start = out.as_mut().map_or(Ok(None), |bytes| dst.begin(frame.as_ref(), bytes));
+                match (start, out) {
+                    (Ok(Some(start)), Ok(bytes)) => ready.push((dst, start, bytes)),
+                    (Err(e), out) => *out = Err(e),
+                    _ => {}
                 }
             }
-            if !ready.is_empty() {
+            // Plain DSD and failed headers need no arithmetic decoding. If too few
+            // frames remain, use the single-frame loop with the headers already read.
+            if ready.len() >= minimum {
                 many.decode(&mut ready);
+            } else {
+                for (dst, start, bytes) in ready {
+                    dst.finish(start, bytes, Tier::best());
+                }
             }
             return;
         }
@@ -755,8 +753,6 @@ struct ChanWork {
     near: [[i16; 256]; 2],
     /// Probability of a prediction this far from zero being wrong, shifted up by `AC_TOP`.
     p: [Word; AC_HISMAX],
-    /// The filter's other coefficients, the one for the oldest bit first.
-    far: [i16; FAR],
     /// Whether `sums` were worked out with this filter.
     sums_current: bool,
     /// The bits of the group before the one in progress, the newest lowest. For the version in
@@ -767,12 +763,10 @@ struct ChanWork {
     arm: arm::Tables,
 }
 
-/// What the bit loop works on. The fields up to `rows`, `most` and `table` are for the
+/// What the bit loop works on. The fields up to `rows` and `most` are for the
 /// assembly versions, which keep the arithmetic decoder here between runs.
 #[repr(C, align(64))]
 struct Work {
-    /// `SAMPLES`.
-    table: [[i16; GROUP]; 16],
     /// `Ac::a`, `Ac::v` and `Ac::valid`.
     a: u64,
     v: u64,
@@ -793,12 +787,8 @@ struct Work {
     /// The highest index into `ChanWork::p`. Its size keeps what follows on whole words.
     most: u64,
     /// The far parts of each channel's predictions, by step of the window. They are complete
-    /// at least a group ahead; what lies past the window moves to its start with the samples.
+    /// at least a group ahead; what lies past the window moves to its start.
     sums: [[i16; WINDOW + SPILL]; MAX_CHANNELS],
-    /// Every bit as +1 or -1, oldest first. At step `at` of the window, a channel's
-    /// `samples[at..]` starts with the bit `LAGS` back and the bit about to be decoded goes in
-    /// `samples[at + LAGS]`. After `WINDOW` steps the last `LAGS` are moved to the start.
-    samples: [[i16; LAGS + WINDOW]; MAX_CHANNELS],
     ch: [ChanWork; MAX_CHANNELS],
     /// Whether to run the assembly for small cores.
     #[cfg(target_arch = "aarch64")]
@@ -810,14 +800,12 @@ impl Work {
         let chan = ChanWork {
             near: [[0; 256]; 2],
             p: [0; AC_HISMAX],
-            far: [0; FAR],
             sums_current: false,
             last_group: 0,
             #[cfg(target_arch = "aarch64")]
             arm: arm::Tables::new(),
         };
         Work {
-            table: SAMPLES,
             a: 0,
             v: 0,
             valid: 0,
@@ -830,7 +818,6 @@ impl Work {
             near: [0; MAX_CHANNELS],
             most: AC_HISMAX as u64 - 1,
             sums: [[0; WINDOW + SPILL]; MAX_CHANNELS],
-            samples: [[0; LAGS + WINDOW]; MAX_CHANNELS],
             ch: [chan; MAX_CHANNELS],
             #[cfg(target_arch = "aarch64")]
             small: false,
@@ -920,31 +907,39 @@ impl Ac<'_> {
 struct Rows([[i16; LAGS]; 16]);
 
 impl Rows {
-    fn fill(&mut self, far: &[i16; FAR]) {
+    fn fill(&mut self, coef: &[i16; LAGS]) {
         for (row, samples) in self.0.iter_mut().zip(&SAMPLES) {
             *row = [0; LAGS];
             for (m, sample) in samples.iter().enumerate() {
                 // Bit `m` of the group is `NEAR + 1` bits before the prediction `m + 1` on from
-                // the first, and that is the distance of the last coefficient in `far`.
-                for (sum, coef) in row[m + 1..].iter_mut().zip(far.iter().rev()) {
+                // the first, so the first coefficient it uses there is `coef[NEAR]`.
+                for (sum, coef) in row[m + 1..].iter_mut().zip(&coef[NEAR..]) {
                     *sum += coef * sample;
                 }
             }
         }
     }
-}
 
-/// Works out the sums for the next `count` steps from step `at` of the window on directly, from
-/// the samples, as far as the bits before the group in progress make them up. With `count`
-/// `LAGS`, that is what `stretch` would have left had it used this filter from the start.
-#[inline(never)]
-fn whole_sums(sums: &mut [i16; WINDOW + SPILL], samples: &[i16; LAGS + WINDOW], far: &[i16; FAR], at: usize, count: usize) {
-    // The groups added in by now: all before the one in progress, or, at the start of a group,
-    // all but the last, which is added during this one.
-    let known = if at % GROUP == 0 { at + LAGS - GROUP } else { at / GROUP * GROUP + LAGS };
-    for (t, sum) in (at..).zip(&mut sums[at..at + count]) {
-        let bits = &samples[t.min(known)..known.min(t + FAR)];
-        *sum = bits.iter().zip(far).map(|(b, c)| b * c).sum();
+    /// At a filter change, replay the four-bit groups that would already have been added.
+    /// Changes are on byte boundaries, so the output holds the entire history we need.
+    /// The most recent group is still due in the bit loop. Before the frame the bytes are 0xaa.
+    fn restart(&self, sums: &mut [i16], out: &[u8], channels: usize, ch: usize, start: usize) {
+        const { assert!(GROUP == 4 && LAGS == 128 && NEAR >= GROUP) };
+        debug_assert_eq!(start % 8, 0);
+        let sums = &mut sums[..LAGS];
+        sums.fill(0);
+        for back in (GROUP..LAGS).step_by(GROUP) {
+            // The group ends `back` bits before the new segment.
+            let byte = if back < start { out[((start - back - 1) / 8) * channels + ch] } else { 0xaa };
+            let bits = (byte >> (back % 8)) & 15;
+            // As in `add_group`, offset the row by NEAR - GROUP, then skip
+            // anything that fell before the change.
+            let offset = NEAR - GROUP;
+            let row = &self.0[bits as usize][back.saturating_sub(offset)..REACH];
+            for (sum, add) in sums[offset.saturating_sub(back)..].iter_mut().zip(row) {
+                *sum = sum.wrapping_add(*add);
+            }
+        }
     }
 }
 
@@ -1003,28 +998,12 @@ fn stretch<'a, const N: usize, const ASM: bool>(ac: Ac<'a>, work: &mut Work, row
     // Everything the bit loop changes at every bit is a local, so that it stays in registers.
     let mut ac = ac;
     let mut near: [u32; N] = work.near[..N].try_into().unwrap();
-    // The version in Rust and some of the others keep all the sums up to date with `Rows`. The
-    // rest work out a few whole ones ahead of each group, and leave them behind for the next.
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "arm"))]
-    let rows_kept = !ASM || asm::KEEPS_SUMS;
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "arm")))]
-    let rows_kept = true;
-    macro_rules! whole_sums {
-        () => {
-            for ch in 0..N {
-                whole_sums(&mut work.sums[ch], &work.samples[ch], &work.ch[ch].far, at, NEAR - GROUP);
-            }
-        };
-    }
     for (ch, near) in near.iter().enumerate() {
         let chan = &mut work.ch[ch];
         chan.last_group = *near as u8;
-        if rows_kept && !std::mem::replace(&mut chan.sums_current, true) {
-            whole_sums(&mut work.sums[ch], &work.samples[ch], &chan.far, at, LAGS);
+        if !std::mem::replace(&mut chan.sums_current, true) {
+            rows[ch].restart(&mut work.sums[ch][at..], out, N, ch, start);
         }
-    }
-    if !rows_kept {
-        whole_sums!();
     }
     // Adds the group of channel `ch`'s bits that ended before step `first` of the window to the
     // sums it has a part in. The first of those is wanted at `first + NEAR - GROUP`, so any
@@ -1044,10 +1023,9 @@ fn stretch<'a, const N: usize, const ASM: bool>(ac: Ac<'a>, work: &mut Work, row
         };
     }
     let mut bit_nr = start;
-    // One step: a bit of every channel. `$last`: it ends a group, so the group's samples are
-    // due. `$k`: its place in a whole group, during which the group before is added to the
-    // sums, one channel's after every fourth bit. Spread like that the additions fill the time
-    // the CPU spends waiting for the arithmetic decoder.
+    // One step: a bit of every channel. `$last`: it ends a group. `$k`: its place in a
+    // whole group, during which the group before is added to the sums, one channel's after
+    // every fourth bit. The additions fill the time spent waiting for the arithmetic decoder.
     macro_rules! step {
         ($last:expr, $k:expr) => {{
             // Written out for each channel, not looped over, so that each copy has its
@@ -1073,13 +1051,10 @@ fn stretch<'a, const N: usize, const ASM: bool>(ac: Ac<'a>, work: &mut Work, row
                 let predicted = (h << 1) | (predict as u16 >> 15) as u32;
                 near[$ch] = predicted ^ ac.bit(chan.p[idx as usize]);
                 if $last {
-                    // Safety: `at < WINDOW`, so the group of samples that ends with this
-                    // step's is inside the channel's samples. `bit_nr < end`, so by the
-                    // assertion above its byte is inside `out`.
-                    unsafe {
-                        *work.samples[$ch].as_mut_ptr().add(at + LAGS + 1 - GROUP).cast() = SAMPLES[(near[$ch] & 15) as usize];
-                        chan.last_group = near[$ch] as u8;
-                        if bit_nr % 8 == 7 {
+                    chan.last_group = near[$ch] as u8;
+                    if bit_nr % 8 == 7 {
+                        // Safety: `bit_nr < end`, so by the assertion above the byte is inside `out`.
+                        unsafe {
                             // The eight newest bits are a finished byte, oldest bit first.
                             *out.as_mut_ptr().add((bit_nr >> 3) * N + $ch) = near[$ch] as u8;
                         }
@@ -1089,7 +1064,7 @@ fn stretch<'a, const N: usize, const ASM: bool>(ac: Ac<'a>, work: &mut Work, row
                     // The group's bits number from 0 to `GROUP * N`, so this comes to every
                     // channel once.
                     let bit: usize = k * N + $ch;
-                    if rows_kept && bit % GROUP == (N > 1) as usize && bit / GROUP < N {
+                    if bit % GROUP == (N > 1) as usize && bit / GROUP < N {
                         add_group!(bit / GROUP, at - k);
                     }
                 }
@@ -1099,7 +1074,6 @@ fn stretch<'a, const N: usize, const ASM: bool>(ac: Ac<'a>, work: &mut Work, row
     while bit_nr < end {
         if at == WINDOW {
             for ch in 0..N {
-                work.samples[ch].copy_within(WINDOW.., 0);
                 work.sums[ch].copy_within(WINDOW.., 0);
             }
             at = 0;
@@ -1136,9 +1110,6 @@ fn stretch<'a, const N: usize, const ASM: bool>(ac: Ac<'a>, work: &mut Work, row
                 }
                 continue;
             }
-            if !rows_kept {
-                whole_sums!();
-            }
             // A whole group, with nothing to test along the way.
             const { assert!(GROUP == 4) };
             step!(false, Some(0));
@@ -1147,12 +1118,8 @@ fn stretch<'a, const N: usize, const ASM: bool>(ac: Ac<'a>, work: &mut Work, row
             step!(true, Some(3));
         } else {
             if at % GROUP == 0 {
-                if rows_kept {
-                    for ch in 0..N {
-                        add_group!(ch, at);
-                    }
-                } else {
-                    whole_sums!();
+                for ch in 0..N {
+                    add_group!(ch, at);
                 }
             }
             step!(at % GROUP == GROUP - 1, None::<usize>);
@@ -1347,6 +1314,32 @@ pub(crate) mod tests {
         let mut frames: Vec<_> = (0..count).map(|_| random_segmented_frame(channels, 4704, &mut random)).collect();
         frames[count / 2].truncate(3);
         frames
+    }
+
+    /// Check the shared history reconstruction against direct convolution. At the
+    /// start of a group the last four bits are still waiting to be added.
+    #[test]
+    fn restart_matches_filter() {
+        let mut random = Random(0x92c3_a73d_c567_9510);
+        let coef = std::array::from_fn(|_| random.below(512) as i16 - 256);
+        let mut rows = Rows([[0; LAGS]; 16]);
+        rows.fill(&coef);
+        let out: Vec<u8> = (0..MAX_CHANNELS * WINDOW / 8).map(|_| random.next() as u8).collect();
+        for start in [0, WINDOW] {
+            for ch in 0..MAX_CHANNELS {
+                let mut sums = [123; LAGS];
+                rows.restart(&mut sums, &out, MAX_CHANNELS, ch, start);
+                for (step, sum) in sums.iter().enumerate() {
+                    let mut want = 0;
+                    for lag in NEAR.max(step + GROUP)..LAGS {
+                        let back = lag - step;
+                        let byte = if start == 0 { 0xaa } else { out[((start - 1 - back) / 8) * MAX_CHANNELS + ch] };
+                        want += if byte & (1 << (back % 8)) == 0 { -coef[lag] } else { coef[lag] };
+                    }
+                    assert_eq!(*sum, want, "start {start}, channel {ch}, step {step}");
+                }
+            }
+        }
     }
 
     /// Every way of running the bit loop that this CPU has gives the same bits, and they

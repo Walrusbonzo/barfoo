@@ -20,7 +20,7 @@
 //!   v0 to v7, v16 to v31    scratch: the additions'
 //! On the stack: the channels' rows, the `Work`, the groups left and where the next finished bytes go.
 
-use super::super::{ChanWork, Work, GROUP, LAGS, SPILL, WINDOW};
+use super::super::{ChanWork, Work, GROUP, SPILL, WINDOW};
 use super::TABLES;
 use std::arch::naked_asm;
 use std::mem::{offset_of, size_of};
@@ -482,24 +482,21 @@ macro_rules! two_bits {
     };
 }
 
-/// The group's bits as samples, and the finished bytes if it is the second of two. Channel 0 has had the prediction of
-/// its next bit put in, so its bits are one place up. Then on to the next group, if there is one and the code for it.
+/// Write the finished bytes every second group. Channel 0 already has its next prediction
+/// in the low bit. Then check for another group and enough code to read it.
 macro_rules! ending {
-    (@samples ($($c:tt)*)) => {
-        concat!(
-            $("ubfx w1, ", finished!($c), ", #0, #4\n",
-              "ldr x2, [x5, x1, lsl #3]\n",
-              "str x2, [x13, #{new_samples} + ", $c, "*{samples_size}]\n",)*
-        )
-    };
     (@bytes ($($c:tt)*)) => {
-        concat!("ldr x6, [sp, #64]\n", $("strb ", finished!($c), ", [x6], #1\n",)* "str x6, [sp, #64]\n")
+        concat!(
+            "ldr x6, [sp, #64]\n",
+            "lsr w3, w20, #1\n",
+            $("strb ", finished!($c), ", [x6, #", $c, "]\n",)*
+            "add x6, x6, #{channels}\n",
+            "str x6, [sp, #64]\n",
+        )
     };
     ($all:tt $($bytes:tt)?) => {
         concat!(
             "ldr x5, [sp, #48]\n",
-            "lsr w3, w20, #1\n",
-            ending!(@samples $all),
             $(ending!(@$bytes $all),)?
             "ldr x2, [sp, #56]\n",
             "ldr x1, [x5, #{last}]\n",
@@ -600,6 +597,7 @@ macro_rules! groups {
                     "add sp, sp, #176\n",
                     "ret\n",
                 ),
+                channels = const [$($c),*].len(),
                 a = const offset_of!(Work, a),
                 valid = const offset_of!(Work, valid),
                 next = const offset_of!(Work, next),
@@ -613,8 +611,6 @@ macro_rules! groups {
                 tables = const TABLES,
                 sums = const offset_of!(Work, sums),
                 sums_size = const size_of::<[i16; WINDOW + SPILL]>(),
-                new_samples = const offset_of!(Work, samples) + 2 * LAGS,
-                samples_size = const size_of::<[i16; LAGS + WINDOW]>(),
             )
         }
     };

@@ -15,13 +15,7 @@
 
 use super::{ChanWork, Work, GROUP, LAGS, NEAR, SPILL, WINDOW};
 use std::arch::naked_asm;
-use std::mem::{offset_of, size_of};
-
-/// The far parts of the predictions are worked out this many bits ahead of the group being
-/// decoded, all of a prediction at once. The rows that the other versions add up (`Rows`) take
-/// fewer instructions, but with six channels they are too much for a 32 KB first-level cache,
-/// which costs more than they save (on Zen 4).
-const AHEAD: usize = 8;
+use std::mem::{align_of, offset_of, size_of};
 
 /// A channel's newest bits, as 32 bits and as the low byte.
 macro_rules! newest {
@@ -55,24 +49,13 @@ macro_rules! of {
     ($c:tt, $field:literal) => { concat!("{ch} + ", $c, "*{size} + {", $field, "}") };
 }
 
-/// One of the four predictions `sums` works out: ymm0 to ymm6 hold the coefficients, rsi
-/// points at the samples, `$at` is the prediction's distance from there in bytes.
-macro_rules! sum {
-    ($sum:literal, $at:literal) => {
+/// Add sixteen predictions at a time. The row is aligned, the sums move eight bytes per group.
+macro_rules! add {
+    ($v:literal, $at:literal) => {
         concat!(
-            "vpmaddwd ", $sum, ", ymm0, ymmword ptr [rsi + ", $at, "]\n",
-            "vpmaddwd ymm12, ymm1, ymmword ptr [rsi + 32 + ", $at, "]\n",
-            "vpmaddwd ymm13, ymm2, ymmword ptr [rsi + 64 + ", $at, "]\n",
-            "vpmaddwd ymm14, ymm3, ymmword ptr [rsi + 96 + ", $at, "]\n",
-            "vpaddd ", $sum, ", ", $sum, ", ymm12\n",
-            "vpaddd ymm13, ymm13, ymm14\n",
-            "vpmaddwd ymm12, ymm4, ymmword ptr [rsi + 128 + ", $at, "]\n",
-            "vpmaddwd ymm14, ymm5, ymmword ptr [rsi + 160 + ", $at, "]\n",
-            "vpmaddwd ymm15, ymm6, ymmword ptr [rsi + 192 + ", $at, "]\n",
-            "vpaddd ", $sum, ", ", $sum, ", ymm13\n",
-            "vpaddd ymm12, ymm12, ymm14\n",
-            "vpaddd ", $sum, ", ", $sum, ", ymm15\n",
-            "vpaddd ", $sum, ", ", $sum, ", ymm12\n",
+            "vmovdqa ", $v, ", [rsi + ", $at, "]\n",
+            "vpaddw ", $v, ", ", $v, ", [rdi + ", $at, "]\n",
+            "vmovdqu [rdi + ", $at, "], ", $v, "\n",
         )
     };
 }
@@ -138,29 +121,25 @@ macro_rules! part {
             "sub r10, r11\n",
         )
     };
-    // The far parts of channel `$c`'s predictions for the group `AHEAD` on. They read
-    // bits decoded before the group in progress, which are among the samples by then.
-    (sums $c:tt) => {
+    // As in `add_group`: the previous group's four bits, now `$k` places up,
+    // select a 256-byte row. Its first sum is due twelve steps from the group's start.
+    (sums $c:tt $k:tt) => {
         concat!(
-            "lea rsi, [r15 + r14*2 + {ahead_samples} + ", $c, "*{samples_size}]\n",
-            "vmovdqu ymm0, ymmword ptr [r15 + ", of!($c, "far"), "]\n",
-            "vmovdqu ymm1, ymmword ptr [r15 + ", of!($c, "far"), " + 32]\n",
-            "vmovdqu ymm2, ymmword ptr [r15 + ", of!($c, "far"), " + 64]\n",
-            "vmovdqu ymm3, ymmword ptr [r15 + ", of!($c, "far"), " + 96]\n",
-            "vmovdqu ymm4, ymmword ptr [r15 + ", of!($c, "far"), " + 128]\n",
-            "vmovdqu ymm5, ymmword ptr [r15 + ", of!($c, "far"), " + 160]\n",
-            "vmovdqu ymm6, ymmword ptr [r15 + ", of!($c, "far"), " + 192]\n",
-            sum!("ymm8", 0),
-            sum!("ymm9", 2),
-            sum!("ymm10", 4),
-            sum!("ymm11", 6),
-            "vphaddd ymm8, ymm8, ymm9\n",
-            "vphaddd ymm10, ymm10, ymm11\n",
-            "vphaddd ymm8, ymm8, ymm10\n",
-            "vextracti128 xmm9, ymm8, 1\n",
-            "vpaddd xmm8, xmm8, xmm9\n",
-            "vpackssdw xmm8, xmm8, xmm8\n",
-            "vmovq qword ptr [r15 + r14*2 + {ahead_sums} + ", $c, "*{sums_size}], xmm8\n",
+            "mov esi, ", newest!($c), "\n",
+            "shl esi, 8 - ", $k, "\n",
+            "and esi, 0xf00\n",
+            "add rsi, [r15 + {rows} + 8*", $c, "]\n",
+            "lea rdi, [r15 + r14*2 + {sums} + ", $c, "*{sums_size} + 24]\n",
+            add!("ymm0", 0),
+            add!("ymm1", 32),
+            add!("ymm2", 64),
+            add!("ymm3", 96),
+            add!("ymm4", 128),
+            add!("ymm5", 160),
+            add!("ymm6", 192),
+            // The last eight sums have had nothing added yet.
+            "vmovdqa xmm7, [rsi + 224]\n",
+            "vmovdqu [rdi + 224], xmm7\n",
         )
     };
 }
@@ -182,13 +161,6 @@ macro_rules! groups {
                     ".p2align 5\n",
                     "2:\n",
                     $(part!($($part)*),)*
-                    // The group's bits as samples, and every second group the finished bytes.
-                    $(
-                        "mov esi, ", newest!($c), "\n",
-                        "and esi, 15\n",
-                        "mov rsi, qword ptr [r15 + rsi*8 + {table}]\n",
-                        "mov qword ptr [r15 + r14*2 + {new_samples} + ", $c, "*{samples_size}], rsi\n",
-                    )*
                     "test r14b, 4\n",
                     "jz 5f\n",
                     "mov rsi, qword ptr [r15 + {out}]\n",
@@ -218,19 +190,14 @@ macro_rules! groups {
                 groups = const offset_of!(Work, groups),
                 newest = const offset_of!(Work, near),
                 most = const offset_of!(Work, most),
-                table = const offset_of!(Work, table),
+                rows = const offset_of!(Work, rows),
                 ch = const offset_of!(Work, ch),
                 size = const size_of::<ChanWork>(),
                 near0 = const offset_of!(ChanWork, near),
                 near1 = const offset_of!(ChanWork, near) + 512,
                 p = const offset_of!(ChanWork, p),
-                far = const offset_of!(ChanWork, far),
                 sums = const offset_of!(Work, sums),
                 sums_size = const size_of::<[i16; WINDOW + SPILL]>(),
-                ahead_sums = const offset_of!(Work, sums) + 2 * AHEAD,
-                ahead_samples = const offset_of!(Work, samples) + 2 * AHEAD,
-                new_samples = const offset_of!(Work, samples) + 2 * LAGS,
-                samples_size = const size_of::<[i16; LAGS + WINDOW]>(),
             )
         }
     };
@@ -239,43 +206,41 @@ macro_rules! groups {
 // The order: a step of every channel, four times over, with one channel's sums after every
 // fourth bit, and refills as often as `refill` needs.
 groups! { groups_1, 1: (0)
-    [refill] [bit 0 0] [sums 0] [bit 0 1]
+    [refill] [bit 0 0] [sums 0 1] [bit 0 1]
     [refill] [bit 0 2] [bit 0 3]
 }
 groups! { groups_2, 2: (0 1)
-    [refill] [bit 0 0] [bit 1 0] [sums 0] [bit 0 1] [bit 1 1]
-    [refill] [bit 0 2] [bit 1 2] [sums 1] [bit 0 3] [bit 1 3]
+    [refill] [bit 0 0] [bit 1 0] [sums 0 1] [bit 0 1] [bit 1 1]
+    [refill] [bit 0 2] [bit 1 2] [sums 1 3] [bit 0 3] [bit 1 3]
 }
 groups! { groups_3, 3: (0 1 2)
-    [refill] [bit 0 0] [bit 1 0] [sums 0] [bit 2 0]
-             [bit 0 1] [bit 1 1] [bit 2 1] [sums 1]
+    [refill] [bit 0 0] [bit 1 0] [sums 0 1] [bit 2 0]
+             [bit 0 1] [bit 1 1] [bit 2 1] [sums 1 2]
     [refill] [bit 0 2] [bit 1 2] [bit 2 2]
-             [bit 0 3] [sums 2] [bit 1 3] [bit 2 3]
+             [bit 0 3] [sums 2 3] [bit 1 3] [bit 2 3]
 }
 groups! { groups_4, 4: (0 1 2 3)
-    [refill] [bit 0 0] [bit 1 0] [sums 0] [bit 2 0] [bit 3 0]
-    [refill] [bit 0 1] [bit 1 1] [sums 1] [bit 2 1] [bit 3 1]
-    [refill] [bit 0 2] [bit 1 2] [sums 2] [bit 2 2] [bit 3 2]
-    [refill] [bit 0 3] [bit 1 3] [sums 3] [bit 2 3] [bit 3 3]
+    [refill] [bit 0 0] [bit 1 0] [sums 0 1] [bit 2 0] [bit 3 0]
+    [refill] [bit 0 1] [bit 1 1] [sums 1 2] [bit 2 1] [bit 3 1]
+    [refill] [bit 0 2] [bit 1 2] [sums 2 2] [bit 2 2] [bit 3 2]
+    [refill] [bit 0 3] [bit 1 3] [sums 3 3] [bit 2 3] [bit 3 3]
 }
 groups! { groups_5, 5: (0 1 2 3 4)
-    [refill] [bit 0 0] [bit 1 0] [sums 0] [bit 2 0] [bit 3 0] [bit 4 0]
-    [refill] [bit 0 1] [sums 1] [bit 1 1] [bit 2 1] [bit 3 1] [bit 4 1] [sums 2]
-    [refill] [bit 0 2] [bit 1 2] [bit 2 2] [bit 3 2] [sums 3] [bit 4 2]
-    [refill] [bit 0 3] [bit 1 3] [bit 2 3] [sums 4] [bit 3 3] [bit 4 3]
+    [refill] [bit 0 0] [bit 1 0] [sums 0 1] [bit 2 0] [bit 3 0] [bit 4 0]
+    [refill] [bit 0 1] [sums 1 1] [bit 1 1] [bit 2 1] [bit 3 1] [bit 4 1] [sums 2 2]
+    [refill] [bit 0 2] [bit 1 2] [bit 2 2] [bit 3 2] [sums 3 3] [bit 4 2]
+    [refill] [bit 0 3] [bit 1 3] [bit 2 3] [sums 4 3] [bit 3 3] [bit 4 3]
 }
 groups! { groups_6, 6: (0 1 2 3 4 5)
-    [refill] [bit 0 0] [bit 1 0] [sums 0] [bit 2 0] [bit 3 0] [bit 4 0] [bit 5 0] [sums 1]
-    [refill] [bit 0 1] [bit 1 1] [bit 2 1] [bit 3 1] [sums 2] [bit 4 1] [bit 5 1]
-    [refill] [bit 0 2] [bit 1 2] [sums 3] [bit 2 2] [bit 3 2] [bit 4 2] [bit 5 2] [sums 4]
-    [refill] [bit 0 3] [bit 1 3] [bit 2 3] [bit 3 3] [sums 5] [bit 4 3] [bit 5 3]
+    [refill] [bit 0 0] [bit 1 0] [sums 0 1] [bit 2 0] [bit 3 0] [bit 4 0] [bit 5 0] [sums 1 1]
+    [refill] [bit 0 1] [bit 1 1] [bit 2 1] [bit 3 1] [sums 2 2] [bit 4 1] [bit 5 1]
+    [refill] [bit 0 2] [bit 1 2] [sums 3 2] [bit 2 2] [bit 3 2] [bit 4 2] [bit 5 2] [sums 4 3]
+    [refill] [bit 0 3] [bit 1 3] [bit 2 3] [bit 3 3] [sums 5 3] [bit 4 3] [bit 5 3]
 }
 
-/// It leaves `Work::sums` right only for the next `AHEAD` steps,
-pub(super) const KEEPS_SUMS: bool = false;
-/// does any number of channels,
+/// Handles every channel count.
 pub(super) const MIN_CHANNELS: usize = 1;
-/// and reads up to the end of the code: eight bytes at a time.
+/// Reads up to the end of the code: eight bytes at a time.
 pub(super) const MARGIN: usize = 8;
 
 /// Decode `work.groups` groups of `N` channels, at least one.
@@ -285,10 +250,13 @@ pub(super) const MARGIN: usize = 8;
 /// The CPU has AVX2, BMI2 and LZCNT. `work.at` is a multiple of `GROUP`, and the groups end
 /// inside the window. `work.last` points at eight readable bytes, `work.next` at or after the
 /// code's first byte in the same buffer, and `work.valid` is below 64. `work.out` has room for
-/// `N` bytes for every group that ends a byte.
+/// `N` bytes for every group that ends a byte. `work.rows` points to the channels' filters.
 pub(super) unsafe fn decode_groups<const N: usize>(work: &mut Work) {
     // The numbers written into the code above.
-    const { assert!(GROUP == 4 && NEAR == 16 && super::FAR == 7 * 16 && AHEAD + GROUP <= NEAR && super::AC_QSTEP == 3 && super::AC_HISMAX == 64) };
+    const {
+        assert!(GROUP == 4 && NEAR == 16 && super::FAR == 7 * 16 && super::REACH == 120 && LAGS == 128);
+        assert!(super::AC_QSTEP == 3 && super::AC_HISMAX == 64 && align_of::<super::Rows>() >= 32);
+    }
     debug_assert!(work.groups > 0 && work.at as usize % GROUP == 0 && work.at as usize + work.groups as usize * GROUP <= super::WINDOW);
     debug_assert!(work.valid < 64);
     // Safety: as the caller promises.

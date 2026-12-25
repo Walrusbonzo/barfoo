@@ -269,9 +269,10 @@ Official `wavpack` with its assembly, Zen 4, 16-bit: encode 664 / 553 / 437 / 33
 
 | Part | Rust, all processors | x86-64 | ARM |
 |---|---|---|---|
-| Bit loop | Newest 16 bits from tables, the rest summed ahead from `Rows` | Assembly, AVX2: far predictions multiplied out while the arithmetic decoder waits | Assembly, 32-bit multiplications; an order of its own for small cores from 3 channels on ([small.rs](src/dst/arm/small.rs)) |
-| Several frames | One by one | Eight at once, a lane each, AVX2 or AVX-512 ([many.rs](src/dst/many.rs)) | One by one |
+| Bit loop | Newest 16 bits from tables, the rest summed ahead from `Rows` | Assembly, AVX2: adds a row every fourth bit | Assembly, 32-bit multiplications; an order of its own for small cores from 3 channels on ([small.rs](src/dst/arm/small.rs)) |
+| Several frames | One by one | Eight at once, in two AVX2 vectors or one AVX-512 vector (two halves for mono) ([many.rs](src/dst/many.rs)) | One by one |
 
+- A change of filter replays the last 128 bits from the output, leaving the newest four for the bit loop. No separate sample history.
 - Ported from libdstdec. `DstFrames` is what playback, the converter and the DSF stream use.
 - `cargo test dst::` compares all versions with fixed checksums. `barfoo dstbench <sacd.iso> [frames] [stereo|multi]` times real frames;
   its MD5 must not change.

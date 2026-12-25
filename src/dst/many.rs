@@ -11,15 +11,14 @@
 //! bit is added to the predictions that are left of it by multiplying: those are few, and the
 //! same for all lanes.
 //!
-//! The numbers are those of `Ac`, one place lower, since AVX2 only compares signed ones.
+//! The arithmetic decoders fit in one AVX-512 vector. With two AVX2 vectors the numbers
+//! are one place lower than in `Ac`, since AVX2 only compares signed ones.
 
 use super::{DstDecoder, Start, AC_HISMAX, AC_QSTEP, LAGS, MAX_CHANNELS, PADDING};
 use std::arch::x86_64::*;
 
 /// How many frames.
 pub(super) const LANES: usize = 8;
-/// From how many it is faster than one after the other.
-pub(super) const WORTH: usize = 5;
 /// Bits in a group: a byte.
 const GROUP: usize = 8;
 /// How many predictions the sums take before what is left of them is moved to the start.
@@ -27,8 +26,14 @@ const WINDOW: usize = 64;
 /// The lanes of the 16-bit vectors that are in the first and the second 64-bit vector. In this
 /// order it takes the fewest instructions to go from the one kind to the other.
 const ORDER: [[usize; 4]; 2] = [[0, 1, 4, 5], [2, 3, 6, 7]];
-/// The interval's highest bit.
+/// The interval's highest bit with signed comparisons.
 const TOP: u32 = 62;
+
+/// For mono the next prediction immediately needs the bit just decoded. Keeping
+/// the two halves separate is faster there, even when AVX-512 is available.
+const fn full_width(wide: bool, channels: usize) -> bool {
+    wide && channels > 1
+}
 
 /// What four bits, the newest lowest, add to the predictions from the next bit's on. Each row is
 /// four cache lines: those of eight frames are more than a first-level cache holds.
@@ -78,7 +83,7 @@ pub(super) struct Many {
 }
 
 /// A frame: the decoder that has read its header, where that ended, and where the bits go.
-pub(super) type Frame<'a> = (&'a DstDecoder, Start, &'a mut [u8]);
+pub(super) type Frame<'a> = (&'a mut DstDecoder, Start, &'a mut [u8]);
 
 /// Addresses and the arithmetic decoders, when the loop starts.
 struct Lanes {
@@ -109,6 +114,17 @@ impl Many {
         })
     }
 
+    /// Break-even batch size. The single-frame loop can overlap more of the
+    /// predictions as the channel count grows.
+    pub(super) fn minimum(&self, channels: usize) -> usize {
+        match channels {
+            1 | 2 => 4,
+            3 => 5,
+            _ if self.wide => 5,
+            _ => 6,
+        }
+    }
+
     /// Decodes the bits of one to eight frames of the same number of channels and length.
     pub(super) fn decode(&mut self, frames: &mut [Frame]) {
         let (channels, frame_len) = (frames[0].0.channels, frames[0].0.frame_len);
@@ -116,43 +132,44 @@ impl Many {
         assert!((1..=LANES).contains(&frames.len()) && (1..=MAX_CHANNELS).contains(&channels));
         self.spare.resize(total, 0);
         let mut lanes = Lanes { a: [0; LANES], v: [0; LANES], valid: [0; LANES], next: [0; LANES], last: [0; LANES], out: [self.spare.as_mut_ptr(); LANES] };
-        for (lane, rows) in self.rows.iter_mut().enumerate() {
-            // Lanes left over do the first frame again.
+        let down = u32::from(!full_width(self.wide, channels));
+        let rows = &mut self.rows[..frames.len()];
+        for lane in 0..LANES {
+            // Lanes left over do the first frame again and share its filter rows.
             let of = if lane < frames.len() { lane } else { 0 };
             let (dst, start, out) = &mut frames[of];
             assert!(dst.channels == channels && dst.frame_len == frame_len && out.len() >= total);
-            // One place lower there is no room for a 64th bit: its byte is read again.
+            // Refills expect fewer than 64 bits. Read the last byte again if necessary.
             let (valid, byte) = if start.valid == 64 { (56, start.byte - 1) } else { (start.valid, start.byte) };
-            lanes.a[lane] = (start.a >> 1) as i64;
-            lanes.v[lane] = (start.v >> 1) as i64;
+            lanes.a[lane] = (start.a >> down) as i64;
+            lanes.v[lane] = (start.v >> down) as i64;
             lanes.valid[lane] = valid as i64;
             let code = dst.padded.as_ptr().expose_provenance();
             lanes.next[lane] = (code + byte) as i64;
             const { assert!(PADDING >= 8) };
             lanes.last[lane] = (code + dst.padded.len() - 8) as i64;
-            if lane < frames.len() {
-                lanes.out[lane] = frames[lane].2.as_mut_ptr();
-            }
-            let dst = frames[of].0;
-            if rows.len() < dst.filters {
-                rows.resize(dst.filters, Rows([[0; LAGS]; 16]));
-            }
-            for (rows, coef) in rows.iter_mut().zip(&dst.coef[..dst.filters]) {
-                rows.fill(coef);
+            if let Some(rows) = rows.get_mut(lane) {
+                lanes.out[lane] = out.as_mut_ptr();
+                if rows.len() < dst.filters {
+                    rows.resize(dst.filters, Rows([[0; LAGS]; 16]));
+                }
+                for (rows, coef) in rows.iter_mut().zip(&dst.coef[..dst.filters]) {
+                    rows.fill(coef);
+                }
             }
             for ch in 0..channels {
                 self.work.held[ch][lane] = None;
                 self.work.even[ch][lane] = if dst.half_prob[ch] { dst.pred_order[dst.fseg.table[ch][0] as usize] } else { 0 };
             }
         }
-        let decoders: [&DstDecoder; LANES] = std::array::from_fn(|lane| frames[if lane < frames.len() { lane } else { 0 }].0);
+        let decoders: [&DstDecoder; LANES] = std::array::from_fn(|lane| &*frames[if lane < frames.len() { lane } else { 0 }].0);
         macro_rules! go {
             ($($n:literal)*) => {
                 // Safety: `new` has found the features. Every `out` has room for the frame, and
                 // every `next` is in a buffer with eight bytes from `last` on.
                 match channels {
-                    $($n if self.wide => unsafe { run_avx512::<$n>(&mut self.work, &self.rows, &decoders, lanes) },
-                      $n => unsafe { run_avx2::<$n>(&mut self.work, &self.rows, &decoders, lanes) },)*
+                    $($n if self.wide => unsafe { run_avx512::<$n>(&mut self.work, rows, &decoders, lanes) },
+                      $n => unsafe { run_avx2::<$n>(&mut self.work, rows, &decoders, lanes) },)*
                     _ => unreachable!(),
                 }
             };
@@ -190,7 +207,7 @@ impl Work {
                     self.p[ch][lane] = std::array::from_fn(|i| (p[i.min(last)] as u64) << 24);
                 }
                 if held.is_none_or(|held| held.0 != filter) {
-                    let rows = &rows[lane][filter];
+                    let rows = &rows.get(lane).unwrap_or(&rows[0])[filter];
                     self.rows[ch][lane] = rows;
                     for (distance, near) in self.near[ch].iter_mut().enumerate().skip(1) {
                         near[lane] = dst.coef[filter][distance - 1];
@@ -265,7 +282,7 @@ unsafe fn run_avx2<const C: usize>(work: &mut Work, rows: &[Vec<Rows>], decoders
     unsafe { run::<C, false>(work, rows, decoders, lanes) };
 }
 
-/// `run` for CPUs with AVX-512, of which the number of registers helps most.
+/// `run` for CPUs with AVX-512.
 ///
 /// # Safety
 /// As for `run`.
@@ -359,7 +376,7 @@ unsafe fn group<const C: usize, const EVEN: bool, const WIDE: bool>(work: &mut W
 unsafe fn step<const C: usize, const EVEN: bool, const K: usize, const WIDE: bool>(work: &mut Work, s: &mut State, g: &mut Group<C>) {
     for ch in 0..C {
         if (K * C + ch) % 6 == 0 {
-            unsafe { refill(s) };
+            unsafe { refill::<C, WIDE>(s) };
         }
         let prediction = g.predictions[ch][K];
         let size = _mm_srli_epi16(_mm_abs_epi16(prediction), AC_QSTEP as i32);
@@ -388,7 +405,11 @@ unsafe fn step<const C: usize, const EVEN: bool, const K: usize, const WIDE: boo
                 ]
             }
         };
-        let right = unsafe { bit::<WIDE>(s, p) };
+        let right = if full_width(WIDE, C) {
+            unsafe { bit_512(s, p) }
+        } else {
+            unsafe { bit_256::<WIDE>(s, p) }
+        };
         // All ones for a 1. The sign says what was predicted, a 0 if negative, and that holds where
         // `right` is all ones.
         let bit = _mm_xor_si128(_mm_srai_epi16(prediction, 15), right);
@@ -412,7 +433,7 @@ unsafe fn step<const C: usize, const EVEN: bool, const K: usize, const WIDE: boo
 /// # Safety
 /// `next` is in a buffer with eight bytes from `last` on.
 #[inline(always)]
-unsafe fn refill(s: &mut State) {
+unsafe fn refill<const C: usize, const WIDE: bool>(s: &mut State) {
     let swap = _mm256_broadcastsi128_si256(_mm_setr_epi8(7, 6, 5, 4, 3, 2, 1, 0, 15, 14, 13, 12, 11, 10, 9, 8));
     for i in 0..2 {
         let past = _mm256_cmpgt_epi64(s.next[i], s.last[i]);
@@ -421,7 +442,8 @@ unsafe fn refill(s: &mut State) {
         // Safety: there are eight bytes from each.
         let code = unsafe { from_four!(from[0], from[1], from[2], from[3]) };
         let code = _mm256_shuffle_epi8(code, swap);
-        s.v[i] = _mm256_or_si256(s.v[i], _mm256_srlv_epi64(_mm256_srli_epi64(code, 1), s.valid[i]));
+        let code = if full_width(WIDE, C) { code } else { _mm256_srli_epi64(code, 1) };
+        s.v[i] = _mm256_or_si256(s.v[i], _mm256_srlv_epi64(code, s.valid[i]));
         let bytes = _mm256_srli_epi64(_mm256_sub_epi64(_mm256_set1_epi64x(63), s.valid[i]), 3);
         s.next[i] = _mm256_add_epi64(s.next[i], bytes);
         s.valid[i] = _mm256_add_epi64(s.valid[i], _mm256_slli_epi64(bytes, 3));
@@ -430,8 +452,38 @@ unsafe fn refill(s: &mut State) {
 
 /// `Ac::bit` for every lane: the probabilities are shifted up by 24. All ones for a
 /// 1, in the order of the lanes.
+///
+/// # Safety
+/// The CPU has the AVX-512 features checked in `Many::new`.
 #[inline(always)]
-unsafe fn bit<const WIDE: bool>(s: &mut State, p: [__m256i; 2]) -> __m128i {
+unsafe fn bit_512(s: &mut State, p: [__m256i; 2]) -> __m128i {
+    // State and the table loads are in two halves. Joining them keeps the lanes in ORDER.
+    unsafe {
+        let a: __m512i = std::mem::transmute(s.a);
+        let v: __m512i = std::mem::transmute(s.v);
+        let valid: __m512i = std::mem::transmute(s.valid);
+        // The top four bits rounded by the fifth, shifted up by 28. The product
+        // is shifted up by 52, just as in Ac.
+        let fifth = _mm512_and_si512(_mm512_add_epi64(a, a), _mm512_set1_epi64(1 << 60));
+        let high = _mm512_srli_epi64(_mm512_or_si512(a, fifth), 32);
+        let p: __m512i = std::mem::transmute(p);
+        let ap = _mm512_mul_epu32(_mm512_and_si512(high, _mm512_set1_epi64(15 << 28)), p);
+        let h = _mm512_sub_epi64(a, ap);
+        let one = _mm512_cmpgt_epu64_mask(h, v);
+        let a = _mm512_mask_blend_epi64(one, ap, h);
+        let v = _mm512_mask_sub_epi64(v, !one, v, h);
+        let shift = _mm512_lzcnt_epi64(a);
+        s.a = std::mem::transmute(_mm512_sllv_epi64(a, shift));
+        s.v = std::mem::transmute(_mm512_sllv_epi64(v, shift));
+        s.valid = std::mem::transmute(_mm512_sub_epi64(valid, shift));
+        // Undo ORDER by swapping the middle pairs of 16-bit lanes.
+        _mm_shuffle_epi32::<0xd8>(_mm_movm_epi16(one))
+    }
+}
+
+/// As above, in two halves with signed comparisons.
+#[inline(always)]
+unsafe fn bit_256<const WIDE: bool>(s: &mut State, p: [__m256i; 2]) -> __m128i {
     let mut ones = [_mm256_setzero_si256(); 2];
     for i in 0..2 {
         let a = s.a[i];
