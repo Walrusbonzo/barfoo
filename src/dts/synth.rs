@@ -268,17 +268,6 @@ fn plain_64<E: Eight>(past: &mut [[Num; PAST + LANES]; 64], bands: &[Lanes; 64],
     put::<E, 64, 20>(past, &DOUBLE, &DOUBLE, to);
 }
 
-/// The sums of every second value of a row, from `from` backwards, times those of `by`.
-#[inline(always)]
-fn products<E: Eight, const BITS: i32>(by: &[Num; 8], row: &[Num; PAST + LANES], from: usize) -> E {
-    let value = |k: usize| E::load(row[from - 2 * k..].first_chunk().unwrap());
-    let mut sum = value(0).times(by[0]);
-    for k in 1..8 {
-        sum = value(k).times_add(by[k], sum);
-    }
-    E::round::<BITS>(sum)
-}
-
 /// Make the first output again with the window before in its second sum.
 #[cold]
 #[inline(never)]
@@ -286,8 +275,8 @@ fn change<const N: usize, const BITS: i32>(past: &[[Num; PAST + LANES]; 64], las
     let half = N / 2;
     for (i, out) in out.iter_mut().enumerate() {
         let at = if i < half { i } else { N - 1 - i };
-        let first = products::<Plain, BITS>(&window[i][0], &past[at], PAST);
-        let second = products::<Plain, BITS>(&last[i][1], &past[half + at], PAST - 1);
+        let [first, _] = Plain::products::<BITS>([&window[i][0]; 2], past[at][PAST - 14..].first_chunk().unwrap());
+        let [second, _] = Plain::products::<BITS>([&last[i][1]; 2], past[half + at][PAST - 15..].first_chunk().unwrap());
         out[0] = first.add(second).clip().whole()[0];
     }
 }
@@ -297,11 +286,13 @@ fn change<const N: usize, const BITS: i32>(past: &[[Num; PAST + LANES]; 64], las
 fn put<E: Eight, const N: usize, const BITS: i32>(past: &mut [[Num; PAST + LANES]; 64], last: &Window<N>, window: &Window<N>, to: &mut [i32]) {
     let half = N / 2;
     let mut out = [[0i32; LANES]; N];
-    for (i, (out, [now, before])) in out.iter_mut().zip(window).enumerate() {
-        // The second half of the output has the transform's numbers backwards.
-        let at = if i < half { i } else { N - 1 - i };
-        let (first, second): (E, E) = (products::<E, BITS>(now, &past[at], PAST), products::<E, BITS>(before, &past[half + at], PAST - 1));
-        *out = first.add(second).clip().whole();
+    // The second half of the output has the transform's numbers backwards.
+    for i in 0..half {
+        let [a, b] = [&window[i], &window[N - 1 - i]];
+        let first: [E; 2] = E::products::<BITS>([&a[0], &b[0]], past[i][PAST - 14..].first_chunk().unwrap());
+        let second: [E; 2] = E::products::<BITS>([&a[1], &b[1]], past[half + i][PAST - 15..].first_chunk().unwrap());
+        out[i] = first[0].add(second[0]).clip().whole();
+        out[N - 1 - i] = first[1].add(second[1]).clip().whole();
     }
     if !std::ptr::eq(last, window) {
         change::<N, BITS>(past, last, window, &mut out);

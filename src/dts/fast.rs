@@ -24,9 +24,9 @@ thread_local! {
 pub fn level() -> u8 {
     use std::is_x86_feature_detected as has;
     static LEVEL: std::sync::LazyLock<u8> = std::sync::LazyLock::new(|| {
-        if wanted("plain") || !(has!("avx2") && has!("fma") && has!("bmi1") && has!("bmi2") && has!("lzcnt")) {
+        if wanted("plain") || !(has!("avx2") && has!("fma") && has!("bmi1") && has!("bmi2") && has!("lzcnt") && has!("movbe")) {
             0
-        } else if has!("avx512f") && !wanted("avx2") {
+        } else if has!("avx512f") && has!("avx512vl") && !wanted("avx2") {
             2
         } else {
             1
@@ -227,6 +227,22 @@ pub trait Eight: Copy {
     fn sub_wide(a: Self::Wide, b: Self::Wide) -> Self::Wide;
     /// Sums of products with factors of `BITS` bits, rounded with halves upwards.
     fn round<const BITS: i32>(sum: Self::Wide) -> Self;
+
+    /// The sums of eights of a row, from the last one on and each two before the one before, times
+    /// those of `by`: of one half of the window for an output, and of another for the output that is
+    /// made of the same values.
+    #[inline(always)]
+    fn products<const BITS: i32>(by: [&[Num; 8]; 2], row: &[Num; 14 + LANES]) -> [Self; 2] {
+        let value = |k: usize| Self::load(row[14 - 2 * k..].first_chunk().unwrap());
+        let v = value(0);
+        let (mut a, mut b) = (v.times(by[0][0]), v.times(by[1][0]));
+        for k in 1..8 {
+            let v = value(k);
+            a = v.times_add(by[0][k], a);
+            b = v.times_add(by[1][k], b);
+        }
+        [Self::round::<BITS>(a), Self::round::<BITS>(b)]
+    }
 }
 
 /// For any processor.
@@ -305,6 +321,18 @@ impl Eight for Plain {
     #[inline(always)]
     fn round<const BITS: i32>(sum: Self::Wide) -> Self {
         Plain(sum.map(round::<BITS>))
+    }
+    /// One by one, as there are too few registers for two sums at a time.
+    #[inline(always)]
+    fn products<const BITS: i32>(by: [&[Num; 8]; 2], row: &[Num; 14 + LANES]) -> [Self; 2] {
+        by.map(|by| {
+            let value = |k: usize| Self::load(row[14 - 2 * k..].first_chunk().unwrap());
+            let mut sum = value(0).times(by[0]);
+            for k in 1..8 {
+                sum = value(k).times_add(by[k], sum);
+            }
+            Self::round::<BITS>(sum)
+        })
     }
 }
 
@@ -521,6 +549,30 @@ mod neon {
             let [a, b, c, d] = sum;
             unsafe { Neon([vrshrn_high_n_s64::<BITS>(vrshrn_n_s64::<BITS>(a), b), vrshrn_high_n_s64::<BITS>(vrshrn_n_s64::<BITS>(c), d)]) }
         }
+        /// With factors by the four, where the compiler loads each by itself.
+        #[inline(always)]
+        fn products<const BITS: i32>(by: [&[i32; 8]; 2], row: &[i32; 14 + LANES]) -> [Self; 2] {
+            // SAFETY: all are where they are loaded from.
+            unsafe {
+                let [a, b] = by.map(|by| [vld1q_s32(by.as_ptr()), vld1q_s32(by.as_ptr().add(4))]);
+                let (mut x, mut y) = ([vdupq_n_s64(0); 4], [vdupq_n_s64(0); 4]);
+                macro_rules! add {
+                    ($($k:literal $half:literal $lane:literal)*) => {$(
+                        let v = [vld1q_s32(row.as_ptr().add(14 - 2 * $k)), vld1q_s32(row.as_ptr().add(18 - 2 * $k))];
+                        x[0] = vmlal_laneq_s32::<$lane>(x[0], vget_low_s32(v[0]), a[$half]);
+                        x[1] = vmlal_high_laneq_s32::<$lane>(x[1], v[0], a[$half]);
+                        x[2] = vmlal_laneq_s32::<$lane>(x[2], vget_low_s32(v[1]), a[$half]);
+                        x[3] = vmlal_high_laneq_s32::<$lane>(x[3], v[1], a[$half]);
+                        y[0] = vmlal_laneq_s32::<$lane>(y[0], vget_low_s32(v[0]), b[$half]);
+                        y[1] = vmlal_high_laneq_s32::<$lane>(y[1], v[0], b[$half]);
+                        y[2] = vmlal_laneq_s32::<$lane>(y[2], vget_low_s32(v[1]), b[$half]);
+                        y[3] = vmlal_high_laneq_s32::<$lane>(y[3], v[1], b[$half]);
+                    )*};
+                }
+                add!(0 0 0  1 0 1  2 0 2  3 0 3  4 1 0  5 1 1  6 1 2  7 1 3);
+                [Self::round::<BITS>(x), Self::round::<BITS>(y)]
+            }
+        }
     }
 }
 #[cfg(target_arch = "aarch64")]
@@ -558,32 +610,85 @@ macro_rules! by_eight {
 }
 pub(crate) use by_eight;
 
-/// What numbers are multiplied by, and then rounded and clipped to 24 bits. They may have 24 bits,
-/// and the factor 23.
-#[derive(Clone, Copy, Default)]
+/// What numbers are multiplied by, and then rounded and clipped to 24 bits: `by` over 2^`bits`. They
+/// may have 24 bits, and the factor 23.
+#[derive(Clone, Copy)]
 pub struct Scale {
-    by: f64,
-    little: f64,
+    by: i32,
+    bits: u32,
 }
 
 impl Scale {
-    /// `by` over 2^`bits`.
     #[inline(always)]
     pub fn new(by: i32, bits: u32) -> Self {
-        let one = 1.0 / (1u64 << bits) as f64;
-        // Half of the last place, so that halves are rounded upwards. A whole number has none.
-        Scale { by: by as f64 * one, little: if bits > 0 { one / 2.0 } else { 0.0 } }
+        Scale { by, bits }
     }
 
+    /// Multiply a row.
     #[inline(always)]
-    pub fn of<const FMA: bool>(&self, v: i32) -> i32 {
+    pub fn row<const FMA: bool>(self, row: &mut [i32]) {
+        #[cfg(target_arch = "aarch64")]
+        let row = if vectors() { self.eights(row) } else { row };
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: only true in functions for processors with AVX2 and FMA.
+        let row = if FMA { unsafe { self.eights(row) } } else { row };
+        // Half of the last place, so that halves are rounded upwards. A whole number has none.
+        let one = 1.0 / (1u64 << self.bits) as f64;
+        let (by, little) = (self.by as f64 * one, if self.bits > 0 { one / 2.0 } else { 0.0 });
         /// See `num`.
         const WHOLE: f64 = (3u64 << 51) as f64;
         const LEAST: f64 = WHOLE - 8_388_608.0;
         const MOST: f64 = WHOLE + 8_388_607.0;
-        let v = if FMA { (v as f64).mul_add(self.by, self.little) } else { v as f64 * self.by + self.little } + WHOLE;
-        let v = if v > LEAST { v } else { LEAST };
-        (if v < MOST { v } else { MOST }).to_bits() as i32
+        for v in row {
+            let new = *v as f64 * by + little + WHOLE;
+            let new = if new > LEAST { new } else { LEAST };
+            *v = (if new < MOST { new } else { MOST }).to_bits() as i32;
+        }
+    }
+
+    /// Multiply eight at a time, and return what is left.
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    unsafe fn eights(self, row: &mut [i32]) -> &mut [i32] {
+        use std::arch::x86_64::*;
+        let one = 1.0 / (1u64 << self.bits) as f64;
+        let by = _mm256_set1_pd(self.by as f64 * one);
+        let little = _mm256_set1_pd(if self.bits > 0 { one / 2.0 } else { 0.0 });
+        let (least, most) = (_mm256_set1_pd(-8_388_608.0), _mm256_set1_pd(8_388_607.0));
+        // See `num`.
+        let whole = _mm256_set1_pd((3u64 << 51) as f64);
+        let (eights, rest) = row.as_chunks_mut::<8>();
+        for row in eights {
+            let a = _mm256_fmadd_pd(_mm256_cvtepi32_pd(_mm_loadu_si128(row.as_ptr().cast())), by, little);
+            let b = _mm256_fmadd_pd(_mm256_cvtepi32_pd(_mm_loadu_si128(row.as_ptr().add(4).cast())), by, little);
+            let a = _mm256_add_pd(_mm256_min_pd(_mm256_max_pd(a, least), most), whole);
+            let b = _mm256_add_pd(_mm256_min_pd(_mm256_max_pd(b, least), most), whole);
+            let both = _mm256_shuffle_ps::<0x88>(_mm256_castpd_ps(a), _mm256_castpd_ps(b));
+            _mm256_storeu_si256(row.as_mut_ptr().cast(), _mm256_permute4x64_epi64::<0xd8>(_mm256_castps_si256(both)));
+        }
+        rest
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[inline(always)]
+    fn eights(self, row: &mut [i32]) -> &mut [i32] {
+        use std::arch::aarch64::*;
+        let (eights, rest) = row.as_chunks_mut::<8>();
+        // SAFETY: NEON is always there, and eight numbers are read and written where there are as many.
+        unsafe {
+            let (by, down) = (vdupq_n_s32(self.by), vdupq_n_s64(-(self.bits as i64)));
+            let (least, most) = (vdupq_n_s32(-(1 << 23)), vdupq_n_s32((1 << 23) - 1));
+            for row in eights {
+                for half in [0, 4] {
+                    let v = vld1q_s32(row.as_ptr().add(half));
+                    let a = vrshlq_s64(vmull_s32(vget_low_s32(v), vget_low_s32(by)), down);
+                    let b = vrshlq_s64(vmull_high_s32(v, by), down);
+                    let v = vqmovn_high_s64(vqmovn_s64(a), b);
+                    vst1q_s32(row.as_mut_ptr().add(half), vminq_s32(vmaxq_s32(v, least), most));
+                }
+            }
+        }
+        rest
     }
 }
 

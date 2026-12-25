@@ -72,11 +72,11 @@ struct Coding {
     same: bool,
     rice: [bool; CHANNELS],
     /// The length of single large samples among the Rice codes, or 0.
-    large: [u32; CHANNELS],
+    large: [u8; CHANNELS],
     /// The parameter for the first samples, those a predictor starts with, and for the rest.
-    first: [u32; CHANNELS],
-    rest: [u32; CHANNELS],
-    firsts: [usize; CHANNELS],
+    first: [u8; CHANNELS],
+    rest: [u8; CHANNELS],
+    firsts: [u8; CHANNELS],
 }
 
 #[derive(Default)]
@@ -320,25 +320,23 @@ impl Xll {
             set.prepare(self.bands, samples);
         }
         self.known = true;
+        let mut parts = Vec::with_capacity(sizes.len());
         let mut from = start / 8;
-        let mut got = Got::Frame;
         let mut sizes = sizes.into_iter();
         for band in 0..self.bands {
             for segment in 0..self.segments {
-                for set in &mut self.sets[..self.count] {
+                for set in 0..self.count {
                     let to = from + sizes.next().unwrap_or(0);
                     if to > data.len().min(self.size) {
                         return damaged("lossless part's place");
                     }
-                    let range = segment * self.segment..(segment + 1) * self.segment;
-                    if !read_part(set, data, from, to, band, range.start, range.len()) {
-                        set.silence(band, range);
-                        got = Got::Damaged;
-                    }
+                    parts.push(Part { set, band, start: segment * self.segment, from, to });
                     from = to;
                 }
             }
         }
+        let good = read_parts(&mut self.sets, data, &parts, self.segment);
+        let got = if good { Got::Frame } else { Got::Damaged };
         Ok(got)
     }
 
@@ -801,91 +799,272 @@ unsafe fn join_vectors<const BITS: i32>(_: &mut [i32], _: &mut [i32], _: &[i32])
     unreachable!()
 }
 
+/// A segment of a band of a set: the bytes `from` to `to` of the frame, for the samples at `start`.
+struct Part {
+    set: usize,
+    band: usize,
+    start: usize,
+    from: usize,
+    to: usize,
+}
+
+/// A part that is being read. Its Rice codes are left to others, as those of two parts may be read
+/// by turns.
+struct Reading<'a> {
+    data: &'a [u8],
+    part: &'a Part,
+    count: usize,
+    b: Bits<'a>,
+    coding: Coding,
+    /// The channel whose turn it is.
+    ch: usize,
+    /// Which of its samples are still to be read.
+    left: std::ops::Range<usize>,
+}
+
+impl<'a> Reading<'a> {
+    /// Read the head of a part. A set's parts must be begun in their order, as they may go on with
+    /// what the one before had.
+    #[inline(always)]
+    fn begin(set: &mut Set, data: &'a [u8], part: &'a Part, count: usize) -> Self {
+        let mut b = Bits::until(data, 8 * part.from, part.to);
+        let first = part.start == 0;
+        let band = &set.bands[part.band];
+        let c = &mut set.coding;
+        if first || !b.flag() {
+            c.same = b.flag();
+            let kinds = if c.same { 1 } else { set.channels };
+            for i in 0..kinds {
+                c.rice[i] = b.flag();
+                c.large[i] = if !c.same && c.rice[i] && b.flag() { b.get(set.parameter_bits) as u8 + 1 } else { 0 };
+            }
+            for i in 0..kinds {
+                // Plain numbers of one bit would be of no use, so 1 is 2.
+                let mut parameter = || {
+                    let v = b.get(set.parameter_bits) as u8;
+                    if !c.rice[i] && v > 0 { v + 1 } else { v }
+                };
+                (c.first[i], c.firsts[i]) = (0, 0);
+                if first {
+                    c.first[i] = parameter();
+                    let order = if c.same { band.adaptive[..set.channels].iter().max().copied().unwrap_or(0) } else { band.adaptive[i] };
+                    c.firsts[i] = order;
+                }
+                c.rest[i] = parameter();
+            }
+        }
+        Reading { data, part, count, b, coding: *c, ch: 0, left: 0..0 }
+    }
+
+    /// The parameter of the channel's Rice codes.
+    #[inline(always)]
+    fn k(&self) -> u32 {
+        self.coding.rest[if self.coding.same { 0 } else { self.ch }] as u32
+    }
+
+    /// The channel's samples that are still to be read.
+    #[inline(always)]
+    fn row<'s>(&self, set: &'s mut Set) -> &'s mut [i32] {
+        let at = PAST + self.part.start;
+        &mut set.bands[self.part.band].samples[self.ch][at + self.left.start..at + self.left.end]
+    }
+
+    /// Go on to the next channel with Rice codes. None when there is none, and then whether all was
+    /// right.
+    #[inline(always)]
+    fn go_on(&mut self, set: &mut Set) -> Option<bool> {
+        let c = &self.coding;
+        let b = &mut self.b;
+        let at = PAST + self.part.start;
+        while self.ch < set.channels {
+            let i = if c.same { 0 } else { self.ch };
+            let to = &mut set.bands[self.part.band].samples[self.ch][at..at + self.count];
+            let (firsts, rest) = to.split_at_mut((c.firsts[i] as usize).min(self.count));
+            if !c.rice[i] {
+                b.all_folded(c.first[i] as u32, firsts);
+                b.all_folded(c.rest[i] as u32, rest);
+                self.ch += 1;
+                continue;
+            }
+            b.rice(c.first[i] as u32, firsts);
+            if c.large[i] == 0 {
+                self.left = firsts.len()..self.count;
+                return None;
+            }
+            rest.fill(0);
+            let location_bits = self.count.ilog2();
+            for _ in 0..b.get(location_bits) {
+                match rest.get_mut(b.get(location_bits) as usize) {
+                    Some(v) => *v = 1,
+                    None => return Some(false),
+                }
+            }
+            for v in rest {
+                if *v == 1 {
+                    *v = b.folded(c.large[i] as u32);
+                } else {
+                    *v = b.rice_code(c.rest[i] as u32);
+                }
+            }
+            self.ch += 1;
+        }
+        Some(self.finish(set))
+    }
+
+    /// The channel's Rice codes that are left.
+    #[inline(always)]
+    fn read_left(&mut self, set: &mut Set) {
+        let k = self.k();
+        let mut b = self.b.clone();
+        b.rice(k, self.row(set));
+        self.b = b;
+        self.left = 0..0;
+        self.ch += 1;
+    }
+
+    /// The part is over. What can't be right is silent.
+    #[inline(always)]
+    fn end(&self, set: &mut Set, right: bool) -> bool {
+        if !right {
+            set.silence(self.part.band, self.part.start..self.part.start + self.count);
+        }
+        right
+    }
+
+    /// What comes after the channels.
+    #[inline(always)]
+    fn finish(&mut self, set: &mut Set) -> bool {
+        let b = &mut self.b;
+        if self.part.start == 0 && self.part.band > 0 {
+            let bits = b.get(5) + 1;
+            for past in &mut set.past[..set.channels] {
+                for v in &mut past[1..] {
+                    *v = b.signed(bits);
+                }
+            }
+        }
+        let band = &mut set.bands[self.part.band];
+        if band.low_bytes > 0 {
+            // They end where the part ends.
+            let Some(start) = (8 * self.part.to).checked_sub(8 * band.low_bytes).filter(|s| *s >= b.at()) else { return false };
+            *b = Bits::until(self.data, start, self.part.to);
+            for (low, bits) in band.low.iter_mut().zip(&band.low_bits).filter(|l| *l.1 > 0) {
+                b.all(*bits as u32, &mut low[self.part.start..self.part.start + self.count]);
+            }
+        }
+        !b.overran()
+    }
+}
+
+/// How many samples of a segment are worth reading together with those of another, and how many are
+/// better read by themselves at the end of a row.
+#[cfg(target_arch = "x86_64")]
+const LONG: usize = 128;
+#[cfg(target_arch = "x86_64")]
+const SHORT: usize = 32;
+
 compiled! {
-    /// Read a segment of a band, `count` samples at `start`: the bytes `from` to `to` of `data`.
-    /// False when they can't be right.
-    read_part = plain_read_part(set: &mut Set, data: &[u8], from: usize, to: usize, band: usize, start: usize, count: usize) -> bool
+    /// Read a frame's parts, of `count` samples each. False when some can't be right: these are
+    /// silent.
+    read_parts = plain_read_parts(sets: &mut [Set], data: &[u8], parts: &[Part], count: usize) -> bool
 }
 
 #[inline(always)]
-fn plain_read_part<const FMA: bool>(set: &mut Set, data: &[u8], from: usize, to: usize, band: usize, start: usize, count: usize) -> bool {
-    let mut b = Bits::until(data, 8 * from, to);
-    let end = to;
-    let (first, at) = (start == 0, start..start + count);
-    let location_bits = count.ilog2();
-    let which = band;
-    let band = &mut set.bands[band];
-    let c = &mut set.coding;
-    if first || !b.flag() {
-        c.same = b.flag();
-        let kinds = if c.same { 1 } else { set.channels };
-        for i in 0..kinds {
-            c.rice[i] = b.flag();
-            c.large[i] = if !c.same && c.rice[i] && b.flag() { b.get(set.parameter_bits) + 1 } else { 0 };
-        }
-        for i in 0..kinds {
-            // Plain numbers of one bit would be of no use, so 1 is 2.
-            let mut parameter = || {
-                let v = b.get(set.parameter_bits);
-                if !c.rice[i] && v > 0 { v + 1 } else { v }
-            };
-            (c.first[i], c.firsts[i]) = (0, 0);
-            if first {
-                c.first[i] = parameter();
-                let order = if c.same { band.adaptive[..set.channels].iter().max().copied().unwrap_or(0) } else { band.adaptive[i] };
-                c.firsts[i] = order as usize;
+fn plain_read_parts<const FMA: bool>(sets: &mut [Set], data: &[u8], parts: &[Part], count: usize) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    if FMA && count >= LONG {
+        return read_by_turns(sets, data, parts, count);
+    }
+    let mut good = true;
+    for part in parts {
+        let set = &mut sets[part.set];
+        let mut r = Reading::begin(set, data, part, count);
+        good &= loop {
+            match r.go_on(set) {
+                None => r.read_left(set),
+                Some(right) => break r.end(set, right),
             }
-            c.rest[i] = parameter();
+        };
+    }
+    good
+}
+
+/// The same with the Rice codes of two parts by turns, by assembly.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn read_by_turns(sets: &mut [Set], data: &[u8], parts: &[Part], count: usize) -> bool {
+    let mut good = true;
+    let mut parts = parts.iter();
+    let mut two: [Option<Reading>; 2] = [None, None];
+    loop {
+        for r in &mut two {
+            // Up to the next Rice codes, in this part or a later one.
+            loop {
+                if r.is_none() {
+                    *r = parts.next().map(|p| Reading::begin(&mut sets[p.set], data, p, count));
+                }
+                let Some(reading) = r else { break };
+                if !reading.left.is_empty() {
+                    break;
+                }
+                let set = &mut sets[reading.part.set];
+                match reading.go_on(set) {
+                    // A row may be so short that nothing is left of it.
+                    None if reading.left.is_empty() => reading.ch += 1,
+                    None => break,
+                    Some(right) => {
+                        good &= reading.end(set, right);
+                        *r = None;
+                    }
+                }
+            }
+        }
+        let [a, b] = &mut two;
+        let (a, b) = match (a, b) {
+            (Some(a), Some(b)) => (a, b),
+            (Some(r), None) | (None, Some(r)) => {
+                r.read_left(&mut sets[r.part.set]);
+                continue;
+            }
+            (None, None) => return good,
+        };
+        let (k_a, k_b) = (a.k(), b.k());
+        let [row_a, row_b] = two_rows(sets, a, b);
+        let done = Bits::rice_two((&mut a.b, k_a, row_a), (&mut b.b, k_b, row_b));
+        a.left.start += done;
+        b.left.start += done;
+        // The shorter one's end, and the other's too when there isn't much left of it.
+        let (left_a, left_b) = (a.left.len(), b.left.len());
+        if left_a <= left_b.max(SHORT) || done == 0 {
+            a.read_left(&mut sets[a.part.set]);
+        }
+        if left_b <= left_a.max(SHORT) || done == 0 {
+            b.read_left(&mut sets[b.part.set]);
         }
     }
-    for ch in 0..set.channels {
-        let i = if c.same { 0 } else { ch };
-        let to = &mut band.samples[ch][PAST + at.start..PAST + at.end];
-        let (firsts, rest) = to.split_at_mut(c.firsts[i].min(count));
-        if !c.rice[i] {
-            b.all_folded(c.first[i], firsts);
-            b.all_folded(c.rest[i], rest);
-            continue;
-        }
-        b.rice(c.first[i], firsts);
-        if c.large[i] == 0 {
-            b.rice(c.rest[i], rest);
-            continue;
-        }
-        rest.fill(0);
-        for _ in 0..b.get(location_bits) {
-            match rest.get_mut(b.get(location_bits) as usize) {
-                Some(v) => *v = 1,
-                None => return false,
-            }
-        }
-        for v in rest {
-            if *v == 1 {
-                *v = b.folded(c.large[i]);
-            } else {
-                b.rice(c.rest[i], std::slice::from_mut(v));
-            }
-        }
+}
+
+/// The rows that two parts are at.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn two_rows<'s>(sets: &'s mut [Set], a: &Reading, b: &Reading) -> [&'s mut [i32]; 2] {
+    let at = |r: &Reading| PAST + r.part.start + r.left.start..PAST + r.part.start + r.left.end;
+    let place = |r: &Reading| (r.part.set, r.part.band, r.ch);
+    if place(a) == place(b) {
+        let row = &mut sets[a.part.set].bands[a.part.band].samples[a.ch];
+        return row.get_disjoint_mut([at(a), at(b)]).unwrap();
     }
-    if first && which > 0 {
-        let bits = b.get(5) + 1;
-        for past in &mut set.past[..set.channels] {
-            for v in &mut past[1..] {
-                *v = b.signed(bits);
-            }
-        }
+    if a.part.set != b.part.set {
+        let [x, y] = sets.get_disjoint_mut([a.part.set, b.part.set]).unwrap();
+        return [a.row(x), b.row(y)];
     }
-    if band.low_bytes > 0 {
-        // They end where the part ends.
-        let Some(start) = (8 * end).checked_sub(8 * band.low_bytes).filter(|s| *s >= b.at()) else { return false };
-        b = Bits::until(data, start, end);
-        for (low, bits) in band.low.iter_mut().zip(&band.low_bits).filter(|l| *l.1 > 0) {
-            for v in &mut low[at.clone()] {
-                *v = b.get(*bits as u32) as i32;
-            }
-        }
+    let bands = &mut sets[a.part.set].bands;
+    if a.part.band != b.part.band {
+        let [x, y] = bands.get_disjoint_mut([a.part.band, b.part.band]).unwrap();
+        return [&mut x.samples[a.ch][at(a)], &mut y.samples[b.ch][at(b)]];
     }
-    !b.overran()
+    let [x, y] = bands[a.part.band].samples.get_disjoint_mut([a.ch, b.ch]).unwrap();
+    [&mut x[at(a)], &mut y[at(b)]]
 }
 
 impl Band {
@@ -1086,6 +1265,12 @@ fn restore_together<const PAIRS: usize>(rows: &mut Rows) {
     let orders: [usize; PAIRS] = std::array::from_fn(|p| rows[(2 * p + 1).min(rows.len() - 1)].2);
     let mut at = most;
     let none = [0; 8];
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    let mut out: Block = [[0; 8]; ORDER + BLOCK];
+    #[cfg(target_arch = "x86_64")]
+    let mut sums = None;
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    let halves = [rows[rows.len().min(4) - 1].2, if rows.len() > 4 { most } else { 0 }];
     while at < samples {
         let n = BLOCK.min(samples - at);
         for i in (0..n).step_by(8) {
@@ -1098,23 +1283,206 @@ fn restore_together<const PAIRS: usize>(rows: &mut Rows) {
                 }
             }
         }
-        // SAFETY: only called where AVX2 is there, or NEON.
-        unsafe { restore_block::<PAIRS>(&mut x, &by, &orders, n) };
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: only called where AVX2 is there, and AVX-512 when `level` says so.
+        let good = (super::fast::level() > 1 || halves[0] + halves[1] <= 13) && unsafe {
+            let sums = sums.get_or_insert_with(|| sums::begin(&x, &by, ORDER));
+            let restore = if super::fast::level() > 1 { sums::avx512 } else { sums::avx2 };
+            restore(&x, &mut out, &by, halves, sums, n)
+        };
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: NEON is always there.
+        let good = rows.len() > 6 && unsafe {
+            out[..ORDER].copy_from_slice(&x[..ORDER]);
+            unrolled::restore(&x, &mut out, &by, halves, n)
+        };
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        let good = false;
+        #[cfg(target_arch = "x86_64")]
+        if !good {
+            sums = None;
+        }
+        if !good {
+            // SAFETY: only called where AVX2 is there, or NEON.
+            unsafe { restore_block::<PAIRS>(&mut x, &by, &orders, n) };
+        }
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        let done = if good { &out } else { &x };
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        let done = &x;
         for i in (0..n).step_by(8) {
             if i + 8 <= n {
-                let block = turn(std::array::from_fn(|t| &x[ORDER + i + t]));
+                let block = turn(std::array::from_fn(|t| &done[ORDER + i + t]));
                 for (row, from) in rows.iter_mut().zip(&block) {
                     row.0[at + i..][..8].copy_from_slice(from);
                 }
             } else {
                 for (lane, row) in rows.iter_mut().enumerate() {
-                    (i..n).for_each(|i| row.0[at + i] = x[ORDER + i][lane]);
+                    (i..n).for_each(|i| row.0[at + i] = done[ORDER + i][lane]);
                 }
             }
         }
-        x.copy_within(n..n + ORDER, 0);
+        let last: [[i32; 8]; ORDER] = *done[n..].first_chunk().unwrap();
+        x[..ORDER].copy_from_slice(&last);
         at += n;
     }
+}
+
+/// Calls `$one` for the order `$order`, or the next larger one of those given, as its second
+/// constant.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+macro_rules! second {
+    ($a:literal: $($b:literal)*; $order:expr, $one:ident $with:tt) => {
+        match $order { $(..=$b => second!(@ $one $a $b $with),)* _ => unreachable!() }
+    };
+    (@ $one:ident $a:literal $b:literal ($($with:ident),*)) => { $one::<$a, $b>($($with),*) };
+}
+
+
+/// Calls `$one` for the orders of the first four rows and the others.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+macro_rules! orders {
+    ($orders:expr, $one:ident $with:tt) => {
+        match $orders[0] {
+            ..=2 => second!(2: 0 2 4 6 8 10 12 15; $orders[1], $one $with),
+            ..=4 => second!(4: 0 4 6 8 10 12 15; $orders[1], $one $with),
+            ..=6 => second!(6: 0 6 8 10 12 15; $orders[1], $one $with),
+            ..=8 => second!(8: 0 8 10 12 15; $orders[1], $one $with),
+            ..=10 => second!(10: 0 10 12 15; $orders[1], $one $with),
+            ..=12 => second!(12: 0 12 15; $orders[1], $one $with),
+            _ => second!(15: 0 15; $orders[1], $one $with),
+        }
+    };
+}
+
+/// The same for ARM, where sums that move on would need more registers than there are: with loops
+/// unrolled for the orders, and clipping only looked for.
+#[cfg(target_arch = "aarch64")]
+mod unrolled {
+    use super::{Block, ORDER};
+    use std::arch::aarch64::*;
+
+    /// Restore `n` samples to `to`, which has those before: the first four rows with predictors of
+    /// up to `A`, the others with up to `B`. False when something had to be clipped.
+    unsafe fn one<const A: usize, const B: usize>(x: &Block, to: &mut Block, by: &[[i32; 8]; ORDER], n: usize) -> bool {
+        let (from, to) = (x[ORDER..].as_ptr().cast::<i32>(), to[ORDER..].as_mut_ptr().cast::<i32>());
+        let middle = vdupq_n_s32(1 << 23);
+        let mut all = vdupq_n_s32(0);
+        for i in 0..n {
+            macro_rules! four {
+                ($at:literal, $order:ident) => {
+                    // The last one's come last, as they have only just been made.
+                    let mut k = $order - 1;
+                    let (v, f) = (vld1q_s32(to.add(8 * i + $at).sub(8 * (k + 1))), vld1q_s32(by[k].as_ptr().add($at)));
+                    let (mut a, mut b) = (vmull_s32(vget_low_s32(v), vget_low_s32(f)), vmull_high_s32(v, f));
+                    while k > 0 {
+                        k -= 1;
+                        let (v, f) = (vld1q_s32(to.add(8 * i + $at).sub(8 * (k + 1))), vld1q_s32(by[k].as_ptr().add($at)));
+                        a = vmlal_s32(a, vget_low_s32(v), vget_low_s32(f));
+                        b = vmlal_high_s32(b, v, f);
+                    }
+                    let sum = vrshrn_high_n_s64::<16>(vrshrn_n_s64::<16>(a), b);
+                    all = vorrq_s32(all, vaddq_s32(sum, middle));
+                    vst1q_s32(to.add(8 * i + $at), vsubq_s32(vld1q_s32(from.add(8 * i + $at)), sum));
+                };
+            }
+            four!(0, A);
+            if B > 0 {
+                four!(4, B);
+            }
+        }
+        vmaxvq_u32(vreinterpretq_u32_s32(all)) < 1 << 24
+    }
+
+    pub unsafe fn restore(x: &Block, to: &mut Block, by: &[[i32; 8]; ORDER], orders: [usize; 2], n: usize) -> bool {
+        orders!(orders, one(x, to, by, n))
+    }
+}
+
+/// The predictors of up to eight rows the other way round: each sample is multiplied by all factors
+/// at once, for sums that move on by one place with every sample. So nothing before has to be
+/// loaded again. What is predicted is hardly ever clipped, which would hold up the next sample: it
+/// is only looked for, and such a block is made again by `restore_block`.
+#[cfg(target_arch = "x86_64")]
+mod sums {
+    use super::{Block, BLOCK, ORDER};
+    use std::arch::x86_64::*;
+
+    /// For four rows each: what is still to be added for the samples to come, the next one's first.
+    type Sums = [[__m256i; ORDER + 1]; 2];
+
+    #[inline(always)]
+    unsafe fn wide(v: &[i32; 8], q: usize) -> __m256i {
+        _mm256_cvtepi32_epi64(_mm_loadu_si128(v.as_ptr().add(4 * q).cast()))
+    }
+
+    /// `x`: from the block's first sample back.
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn begin(x: &Block, by: &[[i32; 8]; ORDER], end: usize) -> Sums {
+        let mut sums = [[_mm256_set1_epi64x(1 << 15); ORDER + 1]; 2];
+        for (q, sums) in sums.iter_mut().enumerate() {
+            for (k, sum) in sums.iter_mut().enumerate() {
+                for j in k..ORDER {
+                    *sum = _mm256_add_epi64(*sum, _mm256_mul_epi32(wide(&x[end - 1 - (j - k)], q), wide(&by[j], q)));
+                }
+            }
+        }
+        sums
+    }
+
+    /// Restore `n` samples to `to`: the first four rows with predictors of up to `A`, the others
+    /// with up to `B`. False when something had to be clipped.
+    #[inline(always)]
+    unsafe fn block<const A: usize, const B: usize>(x: &Block, to: &mut Block, by: &[[i32; 8]; ORDER], sums: &mut Sums, n: usize) -> bool {
+        let mut factors = [[_mm256_setzero_si256(); ORDER]; 2];
+        for (q, to) in factors.iter_mut().enumerate() {
+            for (to, by) in to.iter_mut().zip(by) {
+                *to = wide(by, q);
+            }
+        }
+        let mut s = *sums;
+        let middle = _mm256_set1_epi32(1 << 23);
+        let mut all = _mm256_setzero_si256();
+        for i in ORDER..ORDER + n.min(BLOCK) {
+            macro_rules! four {
+                ($q:literal, $order:ident) => {
+                    let sum = _mm256_srli_epi64::<16>(s[$q][0]);
+                    let v = _mm256_sub_epi32(wide(&x[i], $q), sum);
+                    all = _mm256_or_si256(all, _mm256_add_epi32(sum, middle));
+                    let mut k = 0;
+                    while k < $order {
+                        s[$q][k] = _mm256_add_epi64(s[$q][k + 1], _mm256_mul_epi32(v, factors[$q][k]));
+                        k += 1;
+                    }
+                    let low = _mm256_castsi256_ps(v);
+                    let low = _mm_shuffle_ps::<0x88>(_mm256_castps256_ps128(low), _mm256_extractf128_ps::<1>(low));
+                    _mm_storeu_ps(to[i].as_mut_ptr().add(4 * $q).cast(), low);
+                };
+            }
+            four!(0, A);
+            if B > 0 {
+                four!(1, B);
+            }
+        }
+        *sums = s;
+        // The upper halves don't count.
+        _mm256_testz_si256(all, _mm256_set1_epi64x(0xff00_0000)) != 0
+    }
+
+    macro_rules! versions {
+        ($name:ident, $have:literal) => {
+            #[target_feature(enable = $have)]
+            pub unsafe fn $name(x: &Block, to: &mut Block, by: &[[i32; 8]; ORDER], orders: [usize; 2], sums: &mut Sums, n: usize) -> bool {
+                #[target_feature(enable = $have)]
+                unsafe fn one<const A: usize, const B: usize>(x: &Block, to: &mut Block, by: &[[i32; 8]; ORDER], sums: &mut Sums, n: usize) -> bool {
+                    block::<A, B>(x, to, by, sums, n)
+                }
+                orders!(orders, one(x, to, by, sums, n))
+            }
+        };
+    }
+    versions!(avx2, "avx2");
+    versions!(avx512, "avx2,avx512f,avx512vl");
 }
 
 /// Restore `n` samples of a block, by predictors of up to `orders` for each two rows, at least 1.
@@ -1180,4 +1548,46 @@ unsafe fn restore_block<const PAIRS: usize>(x: &mut Block, by: &[[i32; 8]; ORDER
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 unsafe fn restore_block<const PAIRS: usize>(_: &mut Block, _: &[[i32; 8]; ORDER], _: &[usize; PAIRS], _: usize) {
     unreachable!()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Predictors in vectors do as the plain loops, also where predictions are clipped.
+    #[test]
+    fn predictors_as_the_plain_ones() {
+        let mut seed = 1u64;
+        let mut next = |below: u32| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            ((seed >> 33) as u32) % below
+        };
+        for round in 0..3000 {
+            let samples = 1 + next(700) as usize;
+            // From quiet to so loud that most is clipped.
+            let bits = 1 + next(24);
+            let (loud, strong) = (2 + next(1 << bits) as i32, 2 << next(17));
+            let most = 1 + next(ORDER as u32 - 1);
+            let mut rows: Vec<(Vec<i32>, [i32; ORDER], usize)> = (0..1 + next(8))
+                .map(|_| {
+                    let order = 1 + next(most) as usize;
+                    let row = (0..samples).map(|_| next(2 * loud as u32) as i32 - loud).collect();
+                    (row, sum_of(&(0..order).map(|_| next(2 * strong) as i32 - strong as i32).collect::<Vec<_>>()), order)
+                })
+                .collect();
+            rows.sort_by_key(|r| r.2);
+            let done = |plain: bool| {
+                let mut rows = rows.clone();
+                let mut all: Vec<_> = rows.iter_mut().map(|r| (&mut r.0[..], r.1, r.2)).collect();
+                if plain { plain_restore::<false>(&mut all) } else { restore(&mut all) }
+                rows
+            };
+            let want = done(true);
+            for most in [1, u8::MAX] {
+                super::super::fast::MOST.set(most);
+                assert!(done(false) == want, "round {round}, {samples} samples, up to {most}");
+            }
+            super::super::fast::MOST.set(u8::MAX);
+        }
+    }
 }

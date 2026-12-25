@@ -11,7 +11,7 @@
 //! They are coded as the core's are, but for bands of noise.
 
 use super::bits::{sound, word, Bits, Codes, CODES};
-use super::core::{joint_scale, predict, quantised, scale, scale_index, scaled, step, take_joint, vector, Header, CHANNELS, CHOICE_BITS, PART, PAST, ROW};
+use super::core::{joint_scale, predict, quantised, scale, scale_index, step, take_joint, vector, Header, CHANNELS, CHOICE_BITS, PART, PAST, ROW};
 use super::fast::compiled;
 use super::tables::{LOSSLESS_STEP, LOSSY_STEP};
 use super::vq::HIGH_BANDS;
@@ -304,21 +304,29 @@ fn plain_read_samples<const FMA: bool>(x96: &mut X96, b: &mut Bits, h: &Header, 
             }
         }
     }
-    let steps = if h.fine { &LOSSLESS_STEP } else { &LOSSY_STEP };
     for part in 0..parts {
         for ch in first..end {
             let c = &x96.set[ch];
             for band in from..c.bands {
                 let allocation = c.allocations[band] as usize;
                 if allocation > 1 {
-                    let mut values = [0; PART];
-                    quantised(b, codes, &c.choice, allocation - 1, &mut values)?;
-                    scaled::<FMA>(&values, step(steps[allocation - 1], c.scales[band]), &mut x96.bands[row(ch, band) + at + part * PART..]);
+                    let to = x96.bands[row(ch, band) + at + part * PART..].first_chunk_mut().unwrap();
+                    quantised(b, codes, &c.choice, allocation - 1, to)?;
                 }
             }
         }
         if (part + 1 == parts || h.part_syncs) && b.get(16) != 0xffff {
             return damaged("X96 subframe's sync");
+        }
+    }
+    let steps = if h.fine { &LOSSLESS_STEP } else { &LOSSY_STEP };
+    for ch in first..end {
+        let c = &x96.set[ch];
+        for band in from..c.bands {
+            let allocation = c.allocations[band] as usize;
+            if allocation > 1 {
+                step(steps[allocation - 1], c.scales[band]).row::<FMA>(&mut x96.bands[row(ch, band) + at..][..samples]);
+            }
         }
     }
     for ch in first..end {

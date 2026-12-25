@@ -124,10 +124,11 @@ Official `wavpack` with its assembly, Zen 4, 16-bit: encode 664 / 553 / 437 / 33
 
 | | 7.1 24/48 clip | 7.1 24/96 | 7.1 24/192, two bands | 2.0 16/48, no core |
 |---|---|---|---|---|
-| Zen 4 | 138 → 433 | 69 → 185 | 35 → 95 | 1322 → 2224 |
-| Zen 4, portable code | 138 → 274 | 69 → 128 | 35 → 50 | 1322 → 2007 |
-| A76 | 70 → 140 | 38 → 63 | 18.5 → 29 | 628 → 860 |
-| A55 | 24 → 41 | 12.6 → 19 | 6.0 → 9.4 | 196 → 276 |
+| Zen 4 | 138 → 557 | 69 → 216 | 35 → 110 | 1322 → 2560 |
+| Zen 4, AVX2 only | 138 → 519 | 69 → 206 | 35 → 105 | 1322 → 2409 |
+| Zen 4, portable code | 138 → 275 | 69 → 128 | 35 → 50 | 1322 → 2140 |
+| A76 | 85 → 189 | 47 → 86 | 23 → 38 | 770 → 1150 |
+| A55 | 24 → 44 | 12.6 → 20.5 | 6.0 → 10.0 | 196 → 292 |
 
 ## FLAC ([src/flac](src/flac/mod.rs))
 
@@ -237,10 +238,10 @@ Official `wavpack` with its assembly, Zen 4, 16-bit: encode 664 / 553 / 437 / 33
 
 | Part | Rust, all processors | x86-64 | ARM |
 |---|---|---|---|
-| Core's synthesis and LFE | Eight samples of a band at once, products in `f64`, which are exact (`Eight` in [fast.rs](src/dts/fast.rs)) | Intrinsics, AVX2 and AVX-512 | NEON intrinsics, in whole numbers |
-| Core's samples | Factors made once a subframe, codes read several at a time, digits from tables | Compiled for AVX2 and FMA | Portable |
-| Rice codes | Two to four at a time, from memory loaded a group ahead | Compiled for AVX2 and BMI | Portable |
-| Predictors | A loop for each order | Intrinsics, AVX2: up to eight channels of all sets at once | The same in NEON |
+| Core's synthesis and LFE | Eight samples of a band at once, products in `f64`, which are exact (`Eight` in [fast.rs](src/dts/fast.rs)) | Intrinsics, AVX2 and AVX-512; the window makes two outputs from each load | The same in NEON, in whole numbers |
+| Core's samples | Codes read several at a time, digits from tables, whole rows scaled at once, two bands predicted together | Compiled for AVX2, scaled by intrinsics | Scaled in NEON |
+| Rice codes | Two to eight at a time, their length checked once a group | Assembly, two segments by turns when they have 128 samples or more ([x86.rs](src/dts/x86.rs)) | Portable |
+| Predictors | A loop for each order | Intrinsics, up to eight channels of all sets at once: sums that move on, a loop for each two orders, AVX-512's registers | NEON, unrolled for each two orders with 7 or 8 channels |
 | Joining two bands | One step after another | Intrinsics, AVX2: all steps at once for eight samples | The same in NEON |
 | Output | Eight by eight, turned round | SSE2 | NEON |
 
@@ -248,10 +249,14 @@ Official `wavpack` with its assembly, Zen 4, 16-bit: encode 664 / 553 / 437 / 33
 - Only for streams with a lossless part (`dtssrc::is_lossless`); any other kind goes back to FFmpeg. DTS:X objects aren't decoded.
 - The core is decoded in fixed point, as the lossless part is the difference to it. Seeks begin `PREROLL` earlier.
 - The last entries of `MOD64_A` and `MOD64_C` in tables.rs follow FFmpeg, not the crate.
-- Tests: `all_versions_agree`, `random_cores_as_ffmpeg`, `random_lossless_as_ffmpeg` (`BARFOO_DTS_ROUND` runs one round),
-  `files_as_ffmpeg` (ignored; `BARFOO_DTS_FILES`). FFmpeg can't check more than two XXCH channels, or an LFE in core frames of 256 samples.
-- Speed is measured on the decoder alone, on packets in memory. No assembly yet.
-- Vectors must not be made in closures or `array::from_fn`: AVX2 was less than half as fast with them.
+- Tests: `two_rows_as_one_by_one`, `predictors_as_the_plain_ones`, `all_versions_agree`, `random_cores_as_ffmpeg`,
+  `random_lossless_as_ffmpeg` (`BARFOO_DTS_ROUND` runs one round), `files_as_ffmpeg` (ignored; `BARFOO_DTS_FILES`). FFmpeg can't check more than two XXCH channels, or an LFE in core frames of 256 samples.
+- Speed is measured on the decoder alone, on packets in memory.
+- Predictors in vectors only look for clipping, and make a block again where there was some.
+- Vectors must not be made in closures or `array::from_fn`: AVX2 was less than half as fast with them. Rice codes neither:
+  a closure isn't compiled for BMI2.
+- No gain, don't add: the synthesis' history in 32 bits; on ARM two segments' Rice codes by turns (assembly, three ways), a Rice loop for
+  each parameter, `f64` for the synthesis. The window's loop there already keeps the multiplier busy.
 - Not tried on a real disc or the phone.
 
 ## Tags ([src/tags.rs](src/tags.rs))

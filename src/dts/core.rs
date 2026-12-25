@@ -339,14 +339,6 @@ pub fn step(step: i32, scale: i32) -> Scale {
     Scale::new((factor >> shift) as i32, 22u32.saturating_sub(shift))
 }
 
-/// Samples times a factor.
-#[inline(always)]
-pub fn scaled<const FMA: bool>(from: &[i32], by: Scale, to: &mut [i32]) {
-    for (to, v) in to.iter_mut().zip(from) {
-        *to = by.of::<FMA>(*v);
-    }
-}
-
 /// A row of the codebook of vectors, scaled. Products have at most 31 bits.
 #[inline(always)]
 pub fn vector(from: &[i8; 32], scale: i32, to: &mut [i32]) {
@@ -368,11 +360,30 @@ pub fn predict(row: &mut [i32], predictor: u16) {
     }
 }
 
+/// The same for two rows, whose sums don't wait for each other.
+#[inline(always)]
+fn predict_two(rows: [&mut [i32]; 2], predictors: [u16; 2]) {
+    let c = predictors.map(|p| PREDICTORS[p as usize].map(|c| c as i64));
+    let [a, b] = rows;
+    let ((past_a, a), (past_b, b)) = (a.split_at_mut(PAST), b.split_at_mut(PAST));
+    let mut x: [i64; PAST] = std::array::from_fn(|k| past_a[PAST - 1 - k] as i64);
+    let mut y: [i64; PAST] = std::array::from_fn(|k| past_b[PAST - 1 - k] as i64);
+    for (a, b) in a.iter_mut().zip(b) {
+        let sum_a = c[0][3] * x[3] + c[0][2] * x[2] + c[0][1] * x[1] + (1 << 12) + c[0][0] * x[0];
+        let sum_b = c[1][3] * y[3] + c[1][2] * y[2] + c[1][1] * y[1] + (1 << 12) + c[1][0] * y[0];
+        *a = clip23(*a as i64 + clip23(sum_a >> 13) as i64);
+        *b = clip23(*b as i64 + clip23(sum_b >> 13) as i64);
+        x = [*a as i64, x[0], x[1], x[2]];
+        y = [*b as i64, y[0], y[1], y[2]];
+    }
+}
+
 /// `n` samples at `from`, scaled (2^17), to `to`, which is another row.
 #[inline(always)]
 pub fn take_joint<const FMA: bool>(bands: &mut [i32], from: usize, to: usize, n: usize, scale: i32) {
     if let Ok([from, to]) = bands.get_disjoint_mut([from..from + n, to..to + n]) {
-        scaled::<FMA>(from, Scale::new(scale, 17), to);
+        to.copy_from_slice(from);
+        Scale::new(scale, 17).row::<FMA>(to);
     }
 }
 
@@ -885,47 +896,58 @@ fn plain_read_samples<const FMA: bool>(core: &mut Core, b: &mut Bits, h: &Header
             *v = clip23((*v as i64 * scale) >> 4);
         }
     }
-    let steps = if h.fine { &LOSSLESS_STEP } else { &LOSSY_STEP };
-    // Each band's factors before and after its transition.
-    let mut by = [[[Scale::default(); 2]; BANDS]; CHANNELS];
-    for ch in first..end {
-        let (c, s) = (&core.coding[ch], &core.side[ch]);
-        for band in (0..c.vectors_from).filter(|b| s.allocation[*b] > 0) {
-            let allocation = s.allocation[band] as usize;
-            let huffman = in_huffman(codes, &c.choice, allocation);
-            for i in 0..if s.transition[band] > 0 { 2 } else { 1 } {
-                let scale = s.scales[band][i];
-                let scale = if huffman { clip23((c.adjustment[allocation - 1] as i64 * scale as i64) >> 22) } else { scale };
-                by[ch][band][i] = step(steps[allocation], scale);
-            }
-        }
-    }
     for part in 0..parts {
         for ch in first..end {
             let (c, s) = (&core.coding[ch], &core.side[ch]);
             for band in 0..c.vectors_from {
-                let to = &mut core.bands[row(ch, band) + at + part * PART..][..PART];
+                let to = core.bands[row(ch, band) + at + part * PART..].first_chunk_mut().unwrap();
                 let allocation = s.allocation[band] as usize;
                 if allocation == 0 {
                     to.fill(0);
                     continue;
                 }
-                let mut values = [0; PART];
-                quantised(b, codes, &c.choice, allocation, &mut values)?;
-                let transition = s.transition[band] as usize;
-                scaled::<FMA>(&values, by[ch][band][usize::from(transition > 0 && part >= transition)], to);
+                quantised(b, codes, &c.choice, allocation, to)?;
             }
         }
         if (part + 1 == parts || h.part_syncs) && b.get(16) != 0xffff {
             return damaged("subframe's sync");
         }
     }
+    // Scaled in whole rows, as vectors can't soon read what was written one by one.
+    let steps = if h.fine { &LOSSLESS_STEP } else { &LOSSY_STEP };
     for ch in first..end {
-        for band in 0..core.coding[ch].bands {
-            if let Some(p) = core.side[ch].predictor[band] {
-                predict(&mut core.bands[row(ch, band) + at - PAST..][..PAST + samples], p);
+        let (c, s) = (&core.coding[ch], &core.side[ch]);
+        for band in (0..c.vectors_from).filter(|b| s.allocation[*b] > 0) {
+            let allocation = s.allocation[band] as usize;
+            let huffman = in_huffman(codes, &c.choice, allocation);
+            let row = &mut core.bands[row(ch, band) + at..][..samples];
+            let transition = s.transition[band] as usize;
+            let (before, after) = row.split_at_mut(if transition > 0 { samples.min(transition * PART) } else { samples });
+            for (row, scale) in [before, after].into_iter().zip(s.scales[band]) {
+                if !row.is_empty() {
+                    let scale = if huffman { clip23((c.adjustment[allocation - 1] as i64 * scale as i64) >> 22) } else { scale };
+                    step(steps[allocation], scale).row::<FMA>(row);
+                }
             }
         }
+    }
+    let mut waiting = None;
+    for ch in first..end {
+        for band in 0..core.coding[ch].bands {
+            let Some(p) = core.side[ch].predictor[band] else { continue };
+            let from = row(ch, band) + at - PAST;
+            waiting = match waiting {
+                None => Some((from, p)),
+                Some((other, q)) => {
+                    let n = PAST + samples;
+                    predict_two(core.bands.get_disjoint_mut([other..other + n, from..from + n]).unwrap(), [q, p]);
+                    None
+                }
+            };
+        }
+    }
+    if let Some((from, p)) = waiting {
+        predict(&mut core.bands[from..][..PAST + samples], p);
     }
     for ch in first..end {
         let c = core.coding[ch];

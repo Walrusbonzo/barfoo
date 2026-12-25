@@ -25,6 +25,8 @@ mod tables;
 #[cfg(test)]
 pub mod tests;
 mod vq;
+#[cfg(target_arch = "x86_64")]
+mod x86;
 mod x96;
 mod xll;
 

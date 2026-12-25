@@ -32,6 +32,42 @@ fn load_last(data: &[u8], from: usize) -> u64 {
     u64::from_be_bytes(last)
 }
 
+/// Two rows of Rice codes, for the assembly.
+#[cfg(target_arch = "x86_64")]
+#[repr(C)]
+pub struct Two {
+    /// What both are read from.
+    pub data: *const u8,
+    /// Which bit each is at.
+    pub at: [u64; 2],
+    /// How many low bits their codes have.
+    pub k: [u64; 2],
+    /// The bits of a group whose codes have no zeros in front.
+    pub least: [u64; 2],
+    pub to: [*mut i32; 2],
+    /// How many groups are left.
+    pub groups: u64,
+}
+
+/// Calls a function for groups of as many codes with `k` low bits as are likely to fit in 56 bits.
+/// Not by a closure, which would not be compiled for the same processor.
+macro_rules! groups {
+    ($k:expr, $on:ident.$do:ident $with:tt) => { groups!(@ $k, [$on.$do] $with) };
+    ($k:expr, Self::$do:ident $with:tt) => { groups!(@ $k, [Self::$do] $with) };
+    (@ $k:expr, [$($do:tt)*] $with:tt) => {
+        match $k {
+            0..=3 => $($do)*::<8>$with,
+            4 => $($do)*::<7>$with,
+            5 => $($do)*::<6>$with,
+            6..=7 => $($do)*::<5>$with,
+            8..=9 => $($do)*::<4>$with,
+            10..=14 => $($do)*::<3>$with,
+            15..=22 => $($do)*::<2>$with,
+            _ => 0,
+        }
+    };
+}
+
 impl<'a> Bits<'a> {
     /// From the bit `at` of `data` on; `at` always counts from the beginning of `data`.
     pub fn new(data: &'a [u8], at: usize) -> Self {
@@ -99,17 +135,26 @@ impl<'a> Bits<'a> {
         unfold(self.get(n))
     }
 
-    /// Numbers of `n` bits each, at most 32, as `folded` has them.
+    /// Numbers of `n` bits each, at most 32.
     #[inline(always)]
-    pub fn all_folded(&mut self, n: u32, to: &mut [i32]) {
+    pub fn all(&mut self, n: u32, to: &mut [i32]) {
         if n == 0 {
             return to.fill(0);
         }
         self.all_signed(n, to);
         // Without the copies of the sign.
-        let mask = u32::MAX >> (32 - n);
+        let mask = (u32::MAX >> (32 - n)) as i32;
         for v in to {
-            *v = unfold(*v as u32 & mask);
+            *v &= mask;
+        }
+    }
+
+    /// The same as `folded` has them.
+    #[inline(always)]
+    pub fn all_folded(&mut self, n: u32, to: &mut [i32]) {
+        self.all(n, to);
+        for v in to {
+            *v = unfold(*v as u32);
         }
     }
 
@@ -157,77 +202,91 @@ impl<'a> Bits<'a> {
     /// Rice codes with `k` low bits (at most 32), folded, into `to`.
     #[inline(always)]
     pub fn rice(&mut self, k: u32, to: &mut [i32]) {
-        let done = match k {
-            // The more there are to a refill, the shorter they must be.
-            0..=4 => self.rice_together::<4>(k, to),
-            5..=8 => self.rice_together::<3>(k, to),
-            9..=20 => self.rice_together::<2>(k, to),
-            _ => 0,
-        };
-        for v in &mut to[done..] {
-            if !self.rice_one(k, v) {
-                return;
-            }
-        }
+        self.rice_folded(k, to);
         // By themselves, as vectors can do it.
         for v in to {
             *v = unfold(*v as u32);
         }
     }
 
-    /// Read `N` codes at a time, not unfolded yet, and return how many were read: all but the last few, or up to the
-    /// end of the data. What a group is read from was loaded from where the group before began, so
-    /// that nothing has to wait for memory.
     #[inline(always)]
-    fn rice_together<const N: usize>(&mut self, k: u32, to: &mut [i32]) -> usize {
-        // A group's bits, and up to seven before it, must be within eight bytes.
-        let (longest, one) = (56 / N as u32, 1u32 << k);
-        let load = |from: usize| self.data.get(from..).and_then(|d| d.first_chunk::<16>()).map(|b| u128::from_be_bytes(*b));
-        let mut at = self.at;
-        let mut from = at / 8;
-        let Some(mut bytes) = load(from) else { return 0 };
-        let mut done = 0;
-        let (groups, _) = to.as_chunks_mut::<N>();
-        'groups: for group in groups {
-            let skip = (at - 8 * from) as u32;
-            let mut window = ((bytes >> 64) as u64) << skip | bytes as u64 >> 1 >> (63 - skip);
-            from = at / 8;
-            bytes = match load(from) {
-                Some(b) => b,
-                None => break,
-            };
-            let mut bits = 0;
-            for v in &mut *group {
-                let zeros = (window | 1).leading_zeros();
-                if zeros + k >= longest {
-                    // A long one, alone. The others are read again.
-                    let mut b = Bits { data: self.data, at, end: self.end };
-                    for v in &mut *group {
-                        if !b.rice_one(k, v) {
-                            at = b.at;
-                            break 'groups;
-                        }
-                    }
-                    at = b.at;
-                    from = at / 8;
-                    bytes = load(from).unwrap_or(0);
-                    done += N;
-                    if from + 16 > self.data.len() {
-                        break 'groups;
-                    }
-                    continue 'groups;
-                }
-                let rest = window << zeros;
-                // The one that ends the zeros is on top of the low bits.
-                *v = (zeros << k).wrapping_add((rest >> (63 - k)) as u32).wrapping_sub(one) as i32;
-                window = rest << (k + 1);
-                bits += zeros + k + 1;
+    fn rice_folded(&mut self, k: u32, to: &mut [i32]) {
+        let done = match Groups::begin(self, k) {
+            Some(mut a) => {
+                let done = groups!(k, a.all(to));
+                a.end(self);
+                done
             }
-            at += bits as usize;
-            done += N;
+            None => 0,
+        };
+        for v in &mut to[done..] {
+            if !self.rice_one(k, v) {
+                return;
+            }
         }
-        self.at = at;
-        done
+    }
+
+    /// Rice codes of two rows, which are in the same data, by turns, so that one's can be worked on
+    /// while the other's wait. As many of both as go well together: how many is returned.
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    pub fn rice_two(a: (&mut Self, u32, &mut [i32]), b: (&mut Self, u32, &mut [i32])) -> usize {
+        groups!(a.1.max(b.1), Self::rice_groups_of_two(a, b))
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    fn rice_groups_of_two<const N: usize>(a: (&mut Self, u32, &mut [i32]), b: (&mut Self, u32, &mut [i32])) -> usize {
+        let both = [a, b];
+        let data = both[0].0.data;
+        debug_assert!(std::ptr::eq(data, both[1].0.data));
+        let groups = both[0].2.len().min(both[1].2.len()) / N;
+        let mut two = Two {
+            data: data.as_ptr(),
+            at: [both[0].0.at as u64, both[1].0.at as u64],
+            k: [both[0].1 as u64, both[1].1 as u64],
+            least: [0, 1].map(|i| N as u64 * (both[i].1 as u64 + 1)),
+            to: [both[0].2.as_mut_ptr(), both[1].2.as_mut_ptr()],
+            groups: 0,
+        };
+        let mut done = 0;
+        while done < groups {
+            let far = (two.at[0].max(two.at[1]) / 8) as usize;
+            let n = (groups - done).min(data.len().saturating_sub(far + 8) / 8);
+            if n == 0 {
+                break;
+            }
+            two.groups = n as u64;
+            // SAFETY: BMI2 is there, where this is called. A group has at most 57 bits, so
+            // all bytes are there, as is room for `groups` groups.
+            let stopped = unsafe { super::x86::groups::<N>(&mut two) };
+            done += n - two.groups as usize;
+            if stopped == 0 {
+                continue;
+            }
+            // The group with a long code, and for the first one the other's too.
+            for i in stopped as usize - 1..2 {
+                let mut b = Bits { data, at: two.at[i] as usize, end: both[i].0.end };
+                for v in &mut both[i].2[N * done..N * (done + 1)] {
+                    *v = b.rice_code(both[i].1);
+                }
+                two.at[i] = b.at as u64;
+                two.to[i] = two.to[i].wrapping_add(N);
+            }
+            done += 1;
+        }
+        for (b, at) in both.into_iter().zip(two.at) {
+            b.0.at = at as usize;
+        }
+        N * done
+    }
+
+    /// A single Rice code. Past the end of the data it is anything.
+    #[inline(always)]
+    pub fn rice_code(&mut self, k: u32) -> i32 {
+        let mut v = 0;
+        self.rice_one(k, &mut v);
+        unfold(v as u32)
     }
 
     /// One code, not unfolded yet. False when the data ends before it does.
@@ -252,8 +311,92 @@ impl<'a> Bits<'a> {
     }
 }
 
+/// Reads Rice codes with `k` low bits, a group at a time. What a group is read from was loaded from
+/// where the one before began, so that nothing has to wait for memory.
+struct Groups<'a> {
+    data: &'a [u8],
+    end: usize,
+    k: u32,
+    at: usize,
+    /// The byte that `bytes` begin at.
+    from: usize,
+    bytes: u128,
+}
+
+impl<'a> Groups<'a> {
+    #[inline(always)]
+    fn load(data: &[u8], from: usize) -> Option<u128> {
+        data.get(from..)?.first_chunk::<16>().map(|b| u128::from_be_bytes(*b))
+    }
+
+    #[inline(always)]
+    fn begin(b: &Bits<'a>, k: u32) -> Option<Self> {
+        let from = b.at / 8;
+        Some(Groups { data: b.data, end: b.end, k, at: b.at, from, bytes: Self::load(b.data, from)? })
+    }
+
+    #[inline(always)]
+    fn end(self, b: &mut Bits) {
+        b.at = self.at;
+    }
+
+    /// Read groups until one can't be. How many codes they had is returned.
+    #[inline(always)]
+    fn all<const N: usize>(&mut self, to: &mut [i32]) -> usize {
+        let mut done = 0;
+        for group in to.as_chunks_mut::<N>().0 {
+            if !self.next(group) {
+                break;
+            }
+            done += N;
+        }
+        done
+    }
+
+    /// Read a group, not unfolded yet. False, and nothing is read, near the end of the data.
+    #[inline(always)]
+    fn next<const N: usize>(&mut self, group: &mut [i32; N]) -> bool {
+        let k = self.k;
+        let one = 1u32 << (k & 31);
+        let skip = (self.at - 8 * self.from) as u32;
+        let mut window = ((self.bytes >> 64) as u64) << (skip & 63) | self.bytes as u64 >> 1 >> (63 - (skip & 63));
+        let from = self.at / 8;
+        let Some(bytes) = Self::load(self.data, from) else { return false };
+        let mut bits = N as u32 * (k + 1);
+        for v in &mut *group {
+            // Nothing is left when a code was too long, which shows in the end.
+            let zeros = window.leading_zeros();
+            let rest = window.wrapping_shl(zeros);
+            // The one that ends the zeros is on top of the low bits.
+            *v = (zeros << (k & 31)).wrapping_add((rest >> (63 - (k & 31))) as u32).wrapping_sub(one) as i32;
+            window = rest << ((k + 1) & 63);
+            bits += zeros;
+        }
+        // This, and up to seven bits before it, must have been within eight bytes.
+        if bits > 56 {
+            return self.one_by_one(group);
+        }
+        (self.from, self.bytes) = (from, bytes);
+        self.at += bits as usize;
+        true
+    }
+
+    #[inline(always)]
+    fn one_by_one<const N: usize>(&mut self, group: &mut [i32; N]) -> bool {
+        let mut b = Bits { data: self.data, at: self.at, end: self.end };
+        let whole = group.iter_mut().all(|v| b.rice_one(self.k, v));
+        match Self::load(self.data, b.at / 8) {
+            Some(bytes) if whole => {
+                (self.at, self.from, self.bytes) = (b.at, b.at / 8, bytes);
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
 #[inline(always)]
-fn unfold(v: u32) -> i32 {
+pub fn unfold(v: u32) -> i32 {
     (v >> 1) as i32 ^ -((v & 1) as i32)
 }
 
@@ -365,4 +508,46 @@ pub fn crc16(data: &[u8]) -> u16 {
 /// Four bytes from `at` on, or 0 where there aren't as many.
 pub fn word(data: &[u8], at: usize) -> u32 {
     data.get(at..).and_then(|d| d.first_chunk()).map_or(0, |b| u32::from_be_bytes(*b))
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod tests {
+    use super::*;
+
+    /// Two rows by turns are what they are one by one, also with codes that are too long for a
+    /// group and where the data ends.
+    #[test]
+    fn two_rows_as_one_by_one() {
+        if super::super::fast::level() == 0 {
+            return;
+        }
+        let mut seed = 1u64;
+        let mut next = |below: u32| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            ((seed >> 33) as u32) % below
+        };
+        let mut together = 0;
+        for round in 0..20_000 {
+            // More or fewer zeros, and so longer or shorter codes.
+            let fewer = next(4);
+            let data: Vec<u8> = (0..next(1500)).map(|_| if next(8) < fewer { 0 } else { next(256) as u8 }).collect();
+            let rows: [_; 2] = std::array::from_fn(|_| (next(8 * data.len() as u32 + 1) as usize, next(24), next(400) as usize));
+            let mut b = rows.map(|(at, ..)| Bits::new(&data, at));
+            let mut got = rows.map(|(_, _, n)| vec![0; n]);
+            let [b0, b1] = &mut b;
+            let [got0, got1] = &mut got;
+            let n = Bits::rice_two((b0, rows[0].1, got0), (b1, rows[1].1, got1));
+            together += n;
+            for ((at, k, _), (b, got)) in rows.into_iter().zip(b.iter().zip(&got)) {
+                let mut one = Bits::new(&data, at);
+                let want: Vec<i32> = (0..n).map(|_| one.rice_code(k)).collect();
+                // Once the data has ended only that matters.
+                assert_eq!(one.overran(), b.overran(), "round {round}");
+                if !one.overran() {
+                    assert!(got[..n] == want && one.at() == b.at(), "round {round}, {k} low bits");
+                }
+            }
+        }
+        assert!(together > 100_000);
+    }
 }
