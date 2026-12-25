@@ -78,6 +78,10 @@ impl super::hybrid::Lanes for Neon {
         let x = vaddq_s32(self.0, vextq_s32::<2>(self.0, vdupq_n_s32(0)));
         Self(vaddq_s32(x, vreinterpretq_s32_s64(vdupq_laneq_s64::<0>(vreinterpretq_s64_s32(after.0)))))
     }
+    #[inline(always)]
+    unsafe fn total(self) -> Self {
+        Self(vaddq_s32(self.0, vextq_s32::<2>(self.0, self.0)))
+    }
 }
 impl Vector for Neon {
     const PAIRS: usize = 2;
@@ -449,6 +453,879 @@ pub(super) fn read_words<const N: usize>(w: &mut Words, mut frames: &mut [[i32; 
         frames = &mut frames[done + few..];
     }
     Ok(())
+}
+
+/// What the assembly in `hybrid_frames` works from.
+#[repr(C, align(32))]
+struct HybridState {
+    /// `MOVES`, for each class what to add and then what to multiply by.
+    moves: [[[u32; 4]; 2]; 4],
+    /// For each channel and class up to 3 the lowest value and how many there are.
+    classes: [[[u32; 2]; 4]; 2],
+    medians: [[u32; 4]; 2],
+    shifts: [i32; 4],
+    /// From where on a frame may read too far in the correction file.
+    end: u64,
+    /// `words::exp_part`, and the last eight bits of `words::log` by a number's first nine.
+    exp: [u16; 256],
+    log: [u8; 512],
+}
+const HYBRID_TABLES: ([u16; 256], [u8; 512]) = {
+    let mut t = ([0; 256], [0; 512]);
+    let mut i = 0;
+    while i < 256 {
+        t.0[i] = super::words::exp_part(i as u32) as u16;
+        t.1[256 + i] = super::words::LOG2[i];
+        i += 1;
+    }
+    t
+};
+
+/// What only one of the two kinds has: `rest` is with the correction file.
+macro_rules! only {
+    (rest, rest, $code:expr) => { $code };
+    (alone, alone, $code:expr) => { $code };
+    ($a:ident, $b:ident, $code:expr) => { "" };
+}
+/// What the classes are for a channel's next sample, from its medians: eleven instructions, which
+/// are spread among those that come after it. The first channel's use v4 to v7, the second's v16 to
+/// v19.
+macro_rules! class {
+    ("0", $k:tt) => { class!("0", "v0", "v4", "v5", "v6", "v7", "q5", "q7", $k) };
+    ("1", $k:tt) => { class!("1", "v1", "v16", "v17", "v18", "v19", "q17", "q19", $k) };
+    // The encoder's: the medians are in v24 and v25 there, and the second channel's use v0 to v3.
+    ("A", $k:tt) => { class!("0", "v24", "v4", "v5", "v6", "v7", "q5", "q7", $k) };
+    ("B", $k:tt) => { class!("1", "v25", "v0", "v1", "v2", "v3", "q1", "q3", $k) };
+    ($c:tt, $m:tt, $w:tt, $a:tt, $b:tt, $d:tt, $qa:tt, $qd:tt, 0) => { concat!("ushr ", $w, ".4s, ", $m, ".4s, #4\n") };
+    ($c:tt, $m:tt, $w:tt, $a:tt, $b:tt, $d:tt, $qa:tt, $qd:tt, 1) => { concat!("add ", $w, ".4s, ", $w, ".4s, v28.4s\n") };
+    ($c:tt, $m:tt, $w:tt, $a:tt, $b:tt, $d:tt, $qa:tt, $qd:tt, 2) => { concat!("ext ", $a, ".16b, v31.16b, ", $w, ".16b, #12\n") };
+    ($c:tt, $m:tt, $w:tt, $a:tt, $b:tt, $d:tt, $qa:tt, $qd:tt, 3) => { concat!("ext ", $b, ".16b, v31.16b, ", $w, ".16b, #8\n") };
+    ($c:tt, $m:tt, $w:tt, $a:tt, $b:tt, $d:tt, $qa:tt, $qd:tt, 4) => { concat!("ext ", $d, ".16b, v31.16b, ", $w, ".16b, #4\n") };
+    ($c:tt, $m:tt, $w:tt, $a:tt, $b:tt, $d:tt, $qa:tt, $qd:tt, 5) => { concat!("add ", $b, ".4s, ", $b, ".4s, ", $a, ".4s\n") };
+    ($c:tt, $m:tt, $w:tt, $a:tt, $b:tt, $d:tt, $qa:tt, $qd:tt, 6) => { concat!("ins ", $w, ".s[3], ", $w, ".s[2]\n") };
+    ($c:tt, $m:tt, $w:tt, $a:tt, $b:tt, $d:tt, $qa:tt, $qd:tt, 7) => { concat!("add ", $b, ".4s, ", $b, ".4s, ", $d, ".4s\n") };
+    ($c:tt, $m:tt, $w:tt, $a:tt, $b:tt, $d:tt, $qa:tt, $qd:tt, 8) => { concat!("zip1 ", $a, ".4s, ", $b, ".4s, ", $w, ".4s\n") };
+    ($c:tt, $m:tt, $w:tt, $a:tt, $b:tt, $d:tt, $qa:tt, $qd:tt, 9) => { concat!("zip2 ", $d, ".4s, ", $b, ".4s, ", $w, ".4s\n") };
+    ($c:tt, $m:tt, $w:tt, $a:tt, $b:tt, $d:tt, $qa:tt, $qd:tt, 10) => { concat!("stp ", $qa, ", ", $qd, ", [x0, #{classes} + 32*", $c, "]\n") };
+}
+/// Nothing, where a macro takes one of those and there is none to come.
+macro_rules! no_class {
+    ($c:tt, $k:tt) => { "" };
+}
+/// Tops up x5, which has the bits the other way round and inverted: the next one is the highest, and
+/// 0 for a 1. The lowest is set, and how far that has moved up says how many were used, of which there
+/// may be 56. x6 is where they are, in bits. Uses x21 and x22.
+macro_rules! refill {
+    () => {
+        "rbit x21, x5\n clz x21, x21\n add x6, x6, x21\n lsr x21, x6, #3\n and x22, x6, #7\n ldr x5, [x21]\n mvn x5, x5\n rbit x5, x5\n lsl x5, x5, x22\n orr x5, x5, #1\n"
+    };
+}
+/// Tops up x7, the correction file's bits as they are, with the highest one set, from x8 on.
+macro_rules! refill_rest {
+    () => {
+        "clz x21, x7\n add x8, x8, x21\n lsr x21, x8, #3\n and x22, x8, #7\n ldr x7, [x21]\n lsr x7, x7, x22\n orr x7, x7, #0x8000000000000000\n"
+    };
+}
+/// One of w26 values to w22, from `$bits` as they are. Uses x21, x23 and x24.
+macro_rules! coded_value {
+    ($bits:literal) => {
+        concat!(
+            "sub w21, w26, #1\n mov x22, #-1\n orr w21, w21, #1\n mov w23, #2\n clz w21, w21\n eor w21, w21, #31\n",
+            "lsl x22, x22, x21\n lsl w23, w23, w21\n bic x22, x", $bits, ", x22\n lsr x", $bits, ", x", $bits, ", x21\n sub w23, w23, w26\n",
+            "and w24, w", $bits, ", #1\n cmp w22, w23\n add w24, w24, w22, lsl #1\n cset w21, hs\n sub w24, w24, w23\n",
+            "lsr x", $bits, ", x", $bits, ", x21\n csel w22, w24, w22, hs\n",
+        )
+    };
+}
+/// The next bit says in which half of the w26 values from w25 on it is.
+macro_rules! halve {
+    () => {
+        "lsr w21, w26, #1\n adds x5, x5, x5\n sub w26, w26, w21\n add w22, w25, w21\n csel w26, w21, w26, cs\n csel w25, w25, w22, cs\n cmp w26, w27\n"
+    };
+}
+/// One sample of channel `$c`, whose medians are in `$m`, level in `$slow` and that as it counts for
+/// the frame in `$level`. w27 has its limit. Leaves by `$out` with nothing of it used.
+macro_rules! hybrid_word {
+    ($kind:ident, $c:literal, $m:literal, $slow:literal, $level:literal, $out:literal, $class:ident) => {
+        concat!(
+            // The unary code, if there is one (w9 is 0 if not, else -1), and the class: w24. In between is what
+            // the last sample has left to do.
+            "clz x21, x5\n", $class!("0", 0), "and w21, w21, w9\n cmp w21, #15\n b.hi ", $out, "f\n",
+            "sub w22, w21, w9\n lsr w24, w21, #1\n", $class!("0", 1), "lsl x5, x5, x22\n add w24, w24, w10\n and w10, w21, #1\n mvn w9, w9\n",
+            $class!("0", 2), "cmp w24, #3\n sub w9, w9, w10\n b.hi 3", $c, "f\n",
+            // Its lowest value and how many there are.
+            "add x23, x0, x24, lsl #3\n add x21, x0, x24, lsl #5\n ldp w25, w26, [x23, #{classes} + 32*", $c, "]\n 4", $c, ":\n",
+            $class!("0", 3),
+            // The medians move, and with them the classes for the next time, in between.
+            "ldp q2, q3, [x21]\n cbz w27, 5", $c, "f\n add w27, w27, #1\n", $class!("0", 4), $class!("0", 5), "add v2.4s, v2.4s, ", $m, ".4s\n cmp w26, w27\n",
+            $class!("0", 6), "ushl v2.4s, v2.4s, v27.4s\n b.ls 8", $c, "f\n",
+            halve!(), "b.ls 8", $c, "f\n", halve!(), "b.ls 8", $c, "f\n", halve!(), "b.ls 8", $c, "f\n",
+            halve!(), "b.ls 8", $c, "f\n", halve!(), "b.ls 8", $c, "f\n", halve!(), "b.hi 7", $c, "f\n",
+            "8", $c, ":\n mla ", $m, ".4s, v2.4s, v3.4s\n",
+            only!($kind, rest, refill_rest!()),
+            only!($kind, rest, coded_value!("7")),
+            "lsr w26, w26, #1\n add w25, w25, w26\n",
+            only!($kind, rest, "sub w22, w22, w26\n"),
+            // w25: the sample without its sign, which is the next bit, and w22 what is missing.
+            "6", $c, ":\n adds x5, x5, x5\n add w23, w25, w25, lsr #9\n csetm w21, cc\n", $class!("0", 7), "clz w26, w23\n eor w24, w25, w21\n",
+            "sub w", $slow, ", w", $slow, ", w", $level, "\n lsl w23, w23, w26\n str w24, [x1, #4*", $c, "]\n", $class!("0", 8),
+            only!($kind, rest, concat!("eor w22, w22, w21\n sub w22, w22, w21\n str w22, [x2, #4*", $c, "]\n")),
+            // The level goes on by a 256th of the sample's logarithm.
+            "lsr w23, w23, #23\n sub w", $slow, ", w", $slow, ", w26, lsl #8\n ldrb w23, [x4, w23, uxtw]\n", $class!("0", 9),
+            "add w", $slow, ", w", $slow, ", #2, lsl #12\n", $class!("0", 10), "add w", $slow, ", w", $slow, ", w23\n",
+        )
+    };
+}
+/// What is seldom needed for a sample, and goes back to it.
+macro_rules! hybrid_seldom {
+    ($c:literal, $m:literal, $class:ident) => {
+        concat!(
+            // A class above 3.
+            "3", $c, ":\n ldp w25, w26, [x0, #{classes} + 32*", $c, " + 24]\n sub w21, w24, #3\n madd w25, w21, w26, w25\n add x21, x0, #96\n b 4", $c, "b\n",
+            // Exactly as it was, and so with nothing missing. What is left of the last sample's work where this
+            // is gone to is done here too.
+            "5", $c, ":\n", $class!("0", 4), $class!("0", 5), $class!("0", 6), "add v2.4s, v2.4s, ", $m, ".4s\n ushl v2.4s, v2.4s, v27.4s\n mla ", $m, ".4s, v2.4s, v3.4s\n",
+            refill!(), "mvn x5, x5\n rbit x5, x5\n orr x5, x5, #0x8000000000000000\n mov x27, x5\n", coded_value!("27"),
+            // x27 has moved down by as many as were used: these first, then a refill.
+            "clz x21, x27\n add x6, x6, x21\n mov x5, #1\n add w25, w25, w22\n", refill!(), "mov w22, #0\n b 6", $c, "b\n",
+            // Many more steps.
+            "7", $c, ":\n", refill!(), "2:\n", halve!(), "b.hi 2b\n", refill!(), "b 8", $c, "b\n",
+        )
+    };
+}
+/// A frame's refill, as above, its limits, and what the last sample has left to do. The limits go by how
+/// loud each channel is: the louder one gets more of the bits, but not more than there are. The first
+/// one's to w27, the second's to w15.
+macro_rules! hybrid_start {
+    (2) => {
+        concat!(
+            "rbit x25, x5\n add w13, w11, #128\n clz x25, x25\n add w14, w12, #128\n", class!("1", 0), "lsr w13, w13, #8\n add x6, x6, x25\n lsr w14, w14, #8\n",
+            class!("1", 1), "sub w21, w14, w13\n lsr x25, x6, #3\n add w21, w21, w16\n and x26, x6, #7\n asr w21, w21, #1\n ldr x5, [x25]\n",
+            "cmp w21, w17\n", class!("1", 2), "csel w21, w21, w17, lt\n", class!("1", 3), "mvn x5, x5\n cmn w21, w17\n", class!("1", 4),
+            "csneg w21, w21, w17, ge\n rbit x5, x5\n add w22, w13, w21\n sub w24, w14, w21\n lsl x5, x5, x26\n add w22, w22, w20\n",
+            class!("1", 5), "add w24, w24, w20\n and w23, w22, #255\n orr x5, x5, #1\n cmp w22, #0\n ldrh w23, [x3, w23, uxtw #1]\n",
+            "and w25, w24, #255\n", class!("1", 6), "lsr w22, w22, #8\n ldrh w25, [x3, w25, uxtw #1]\n", class!("1", 7),
+            "csel w23, w23, wzr, gt\n cmp w24, #0\n lsr w24, w24, #8\n csel w25, w25, wzr, gt\n lsl x23, x23, x22\n lsl x25, x25, x24\n",
+            class!("1", 8), "lsr x27, x23, #9\n", class!("1", 9), "lsr x15, x25, #9\n", class!("1", 10),
+        )
+    };
+    (1) => {
+        concat!(
+            "rbit x25, x5\n add w13, w11, #128\n clz x25, x25\n", class!("0", 0), "lsr w13, w13, #8\n add x6, x6, x25\n", class!("0", 1),
+            "add w22, w13, w20\n lsr x25, x6, #3\n and x26, x6, #7\n", class!("0", 2), "ldr x5, [x25]\n and w23, w22, #255\n", class!("0", 3), "cmp w22, #0\n",
+            "ldrh w23, [x3, w23, uxtw #1]\n", class!("0", 4), "mvn x5, x5\n lsr w22, w22, #8\n rbit x5, x5\n", class!("0", 5), "csel w23, w23, wzr, gt\n",
+            "lsl x5, x5, x26\n", class!("0", 6), "lsl x23, x23, x22\n orr x5, x5, #1\n", class!("0", 7), class!("0", 8), "lsr x27, x23, #9\n", class!("0", 9), class!("0", 10),
+        )
+    };
+}
+
+/// Reads whole frames of a usual hybrid block for as long as nothing unusual comes: silence, very
+/// long codes and the last bytes are left to `Reader`. With `REST` also what is missing from them, from
+/// the correction file. Returns how many frames it did, and how many samples of the next.
+///
+/// Only with `Rate::usual`.
+pub(super) fn hybrid_frames<const N: usize, const REST: bool>(r: &mut super::hybrid::Reader, frames: &mut [[i32; 2]], missing: &mut [[i32; 2]]) -> (usize, usize) {
+    /// More than a frame's refills go on and read, in bytes.
+    const FAR: usize = 48;
+    if r.w.bytes.len() < r.w.at + FAR || REST && r.more.bytes.len() < r.more.at + FAR || frames.is_empty() {
+        return (0, 0);
+    }
+    assert_eq!(frames.len(), missing.len());
+    let range = frames.as_mut_ptr_range();
+    let ([second, most], mut slow) = r.rate.usual_parts();
+    let bit = |w: &Words, byte: usize| (w.bytes.as_ptr() as u64 + byte as u64) * 8;
+    let mut s = HybridState {
+        moves: MOVES.map(|m| [[m[0].0, m[1].0, m[2].0, 0], [m[0].1, m[1].1, m[2].1, 0]]),
+        classes: r.w.medians.map(|m| {
+            let [a, b, c] = m.map(|m| (m >> 4) + 1);
+            [[0, a], [a, b], [a.wrapping_add(b), c], [a.wrapping_add(b).wrapping_add(c), c]]
+        }),
+        medians: r.w.medians.map(|m| [m[0], m[1], m[2], 0]),
+        shifts: [-7, -6, -5, 0],
+        end: bit(&r.more, r.more.bytes.len().saturating_sub(FAR)),
+        exp: HYBRID_TABLES.0,
+        log: HYBRID_TABLES.1,
+    };
+    // Where the next bit is, and nothing loaded yet.
+    let (mut bits, mut at) = (1u64, bit(&r.w, r.w.at) - r.w.left as u64);
+    let (mut bits2, mut at2) = (1u64 << 63, bit(&r.more, r.more.at) - r.more.left as u64);
+    let (mut out, mut read, mut up, mut samples) = (range.start, r.idle.wrapping_sub(1), r.up, 0u32);
+    let mut limit = 0u32;
+    macro_rules! run {
+        ($kind:ident, $n:tt, $silent:literal, [$($word:expr),*], [$($seldom:expr),*]) => {
+            // SAFETY: a frame is begun only where there is one, and where both files have FAR bytes more. Its
+            // samples take at most 16 and 33 bits each, after which 8 bytes are read, and no index can be more
+            // than its table has.
+            unsafe {
+                asm!(
+                    "ldp q0, q1, [x0, #{medians}]", "ldr q27, [x0, #{shifts}]", "movi v28.4s, #1", "movi v31.4s, #0",
+                    ".p2align 5",
+                    "2:",
+                    "cmp x6, x28", "b.hi 3f",
+                    only!($kind, rest, "ldr x21, [x0, #{end}]\n cmp x8, x21\n b.hi 3f"),
+                    // Zeros may come in runs once all first medians are under 2, which one step can bring about.
+                    $silent,
+                    "cmp w21, #4", "b.lo 3f",
+                    hybrid_start!($n),
+                    $($word,)*
+                    "add x1, x1, #8", only!($kind, rest, "add x2, x2, #8"), "cmp x1, x30", "b.lo 2b",
+                    "3:", "mov w21, #0", "b 9f",
+                    "4:", "mov w21, #1", "b 9f",
+                    $($seldom,)*
+                    "9:", "stp q0, q1, [x0, #{medians}]",
+                    "// {end}",
+                    medians = const std::mem::offset_of!(HybridState, medians), shifts = const std::mem::offset_of!(HybridState, shifts),
+                    classes = const std::mem::offset_of!(HybridState, classes), end = const std::mem::offset_of!(HybridState, end),
+                    in("x0") &mut s, inout("x1") out, inout("x2") missing.as_mut_ptr() => _, in("x3") s.exp.as_ptr(), in("x4") s.log.as_ptr(),
+                    inout("x5") bits, inout("x6") at, inout("x7") bits2, inout("x8") at2, inout("w9") read, inout("w10") up,
+                    inout("w11") slow[0], inout("w12") slow[1], out("w13") _, out("w14") _, out("w15") limit,
+                    in("w16") second + 1, in("w17") most, in("w20") 256 - most,
+                    out("w21") samples, out("x22") _, out("x23") _, out("x24") _, out("x25") _, out("x26") _, out("x27") _,
+                    in("x28") bit(&r.w, r.w.bytes.len() - FAR), in("x30") range.end,
+                    out("v0") _, out("v1") _, out("v2") _, out("v3") _, out("v4") _, out("v5") _, out("v6") _, out("v7") _, out("v16") _, out("v17") _, out("v18") _, out("v19") _,
+                    out("v27") _, out("v28") _, out("v31") _,
+                    options(nostack),
+                )
+            }
+        };
+    }
+    match (N, REST) {
+        (2, false) => run!(alone, 2, "fmov w21, s0\n fmov w22, s1\n orr w21, w21, w22",
+            [hybrid_word!(alone, "0", "v0", "11", "13", "3", no_class), "mov w27, w15", hybrid_word!(alone, "1", "v1", "12", "14", "4", class)],
+            [hybrid_seldom!("0", "v0", no_class), hybrid_seldom!("1", "v1", class)]),
+        (2, true) => run!(rest, 2, "fmov w21, s0\n fmov w22, s1\n orr w21, w21, w22",
+            [hybrid_word!(rest, "0", "v0", "11", "13", "3", no_class), "mov w27, w15", hybrid_word!(rest, "1", "v1", "12", "14", "4", class)],
+            [hybrid_seldom!("0", "v0", no_class), hybrid_seldom!("1", "v1", class)]),
+        (_, false) => run!(alone, 1, "fmov w21, s0", [hybrid_word!(alone, "0", "v0", "11", "13", "3", no_class)], [hybrid_seldom!("0", "v0", no_class)]),
+        (_, true) => run!(rest, 1, "fmov w21, s0", [hybrid_word!(rest, "0", "v0", "11", "13", "3", no_class)], [hybrid_seldom!("0", "v0", no_class)]),
+    }
+    let back = |w: &mut Words, used: u32, at: u64| {
+        let at = at + used as u64 - bit(w, 0);
+        (w.at, w.cache, w.left) = (at as usize / 8, 0, 0);
+        w.refill();
+        w.consume(at as u32 % 8);
+    };
+    back(&mut r.w, bits.trailing_zeros(), at);
+    if REST {
+        back(&mut r.more, bits2.leading_zeros(), at2);
+    }
+    r.w.medians = s.medians.map(|[a, b, c, _]| [a, b, c]);
+    (r.idle, r.up) = ((read == 0) as u32, up);
+    r.rate.set_usual(slow, limit);
+    ((out as usize - range.start as usize) / size_of::<[i32; 2]>(), samples as usize)
+}
+
+/// How many vectors of predictors there can be, and how many frames `frames_with` does in one go: so
+/// many rows are kept, and eight before them.
+const VECTORS: usize = 8;
+const ROWS: usize = 64;
+type Row = [i32; 4 * VECTORS];
+
+/// What the assembly in `frames_with` works from, and where the writing is.
+#[repr(C, align(32))]
+struct CodeState {
+    /// `MOVES`, for each class what to add and then what to multiply by.
+    moves: [[[u32; 4]; 2]; 4],
+    // Pairs can only be loaded from the first 256 bytes: these come first.
+    /// The filter for the noise, and what is to be taken off a frame's outcome for its next error.
+    error: [i32; 2],
+    at_weight: [i32; 2],
+    step: [i32; 2],
+    less: [i32; 2],
+    /// All that the predictors take off it.
+    whole: [i32; 2],
+    slow: [u32; 2],
+    /// The second channel's bitrate and 1, the first one's, and 256 less that.
+    second: i32,
+    bitrate: i32,
+    add: i32,
+    joint: u32,
+    /// For each channel and class up to 3 the lowest value and how many there are.
+    classes: [[[u32; 2]; 4]; 2],
+    medians: [[u32; 4]; 2],
+    shifts: [i32; 4],
+    /// `Put`: the held word and its length, a state as in `words::CODES` times 16, fewer than eight
+    /// bits, and where they go.
+    held: u64,
+    held_len: u64,
+    state: u64,
+    /// 1 if the held word's code is too long for the table, 2 if one of the frame's classes is.
+    long: u64,
+    bits: u64,
+    used: u64,
+    at: *mut u8,
+    /// The same for the correction file.
+    bits2: u64,
+    used2: u64,
+    at2: *mut u8,
+    /// A frame's words that are left for `Put` if `waiting` is set.
+    body: [u64; 2],
+    len: [u64; 2],
+    class: [u64; 2],
+    waiting: u64,
+    crc: u32,
+    /// All the residuals' bits together.
+    all: u32,
+    /// The next frame, their end, where it goes among the rows, and its weight for the filter or null.
+    data: *const [i32; 2],
+    data_end: *const [i32; 2],
+    row: *mut i32,
+    curve: *const i16,
+    /// For each predictor where the sample is that it takes from longer ago, in bytes from `row`: where
+    /// there is none it is the column behind all others, which stays 0.
+    from: [i64; 2 * VECTORS],
+    /// What the last frame counts for the others, doubled, and the one before it.
+    last_by: Row,
+    older_by: Row,
+    /// Which look at the other channel, and the most their weights can be. Only `swap` uses them.
+    other: Row,
+    most: Row,
+    delta: Row,
+    weights: Row,
+    last: Row,
+    /// The frame before the last times `older_by`.
+    older: Row,
+    /// What the predictors make of the frame at hand: what each takes off, that with all that is taken
+    /// off after it, and `delta` with the sign of what it looked at.
+    taken: Row,
+    sums: Row,
+    push: Row,
+    codes: [[u8; 8]; 80],
+    exp: [u16; 256],
+    log: [u8; 512],
+}
+
+/// Which half of the `$n` values from `$low` on the sample is in goes to `$code` as its lowest bit.
+macro_rules! code_step {
+    ($v:literal, $low:literal, $n:literal, $limit:literal, $code:literal) => {
+        concat!(
+            "lsr w25, ", $n, ", #1\n add w26, ", $low, ", w25\n sub ", $n, ", ", $n, ", w25\n cmp ", $v, ", w26\n",
+            "csel ", $low, ", w26, ", $low, ", hs\n csel ", $n, ", ", $n, ", w25, hs\n adc ", $code, ", ", $code, ", ", $code, "\n cmp ", $n, ", ", $limit, "\n",
+        )
+    };
+}
+/// One sample, number `$c` of the frame: `$v` is its size and `$s` its sign, `$low` its class's lowest
+/// value and `$n` how many there are. `$low` becomes what a decoder will have, `$code` its code with
+/// the sign, and `$len` the length of that.
+macro_rules! code_word {
+    ($kind:ident, $c:literal, $v:literal, $s:literal, $low:literal, $n:literal, $limit:literal, $code:literal, $len:literal, $slow:literal, $level:literal) => {
+        concat!(
+            "mov ", $code, ", #1\n cbz ", $limit, ", 5", $c, "f\n add ", $limit, ", ", $limit, ", #1\n cmp ", $n, ", ", $limit, "\n b.ls 8", $c, "f\n",
+            code_step!($v, $low, $n, $limit, $code), "b.ls 8", $c, "f\n", code_step!($v, $low, $n, $limit, $code), "b.ls 8", $c, "f\n",
+            code_step!($v, $low, $n, $limit, $code), "b.ls 8", $c, "f\n", code_step!($v, $low, $n, $limit, $code), "b.ls 8", $c, "f\n",
+            "7", $c, ":\n", code_step!($v, $low, $n, $limit, $code), "b.hi 7", $c, "b\n",
+            "8", $c, ":\n",
+            only!($kind, rest, concat!(
+                // Which of those left it is, to the correction file. Those from w26 on take a bit more.
+                "sub w25, ", $n, ", #1\n orr w25, w25, #1\n mov w26, #2\n clz w25, w25\n eor w25, w25, #31\n lsl w26, w26, w25\n sub w27, ", $v, ", ", $low, "\n",
+                "sub w26, w26, ", $n, "\n add w28, w27, w26\n and w30, w28, #1\n lsr w28, w28, #1\n lsl w30, w30, w25\n cmp w27, w26\n orr w28, w28, w30\n",
+                "csel w27, w28, w27, hs\n cinc w25, w25, hs\n",
+                "ldp x26, x28, [x0, #{bits2}]\n ldr x30, [x0, #{at2}]\n lsl x27, x27, x28\n add w28, w28, w25\n orr x26, x26, x27\n and w27, w28, #56\n",
+                "str x26, [x30]\n add x30, x30, x28, lsr #3\n lsr x26, x26, x27\n and w28, w28, #7\n str x30, [x0, #{at2}]\n stp x26, x28, [x0, #{bits2}]\n",
+            )),
+            // From the middle of what is left. The code has a 1 above it, and gets the sign.
+            "add ", $low, ", ", $low, ", ", $n, ", lsr #1\n add ", $code, ", ", $code, ", ", $code, "\n add w26, ", $low, ", ", $low, ", lsr #9\n sub ", $code, ", ", $code, ", ", $s, ", sxtw\n",
+            "clz w27, w26\n clz ", $len, ", ", $code, "\n rbit ", $code, ", ", $code, "\n lsl w26, w26, w27\n lsr ", $code, ", ", $code, ", ", $len, "\n",
+            "6", $c, ":\n",
+            // The level goes on by a 256th of the sample's logarithm.
+            "lsr w26, w26, #23\n sub ", $slow, ", ", $slow, ", ", $level, "\n add x26, x26, x0\n sub ", $slow, ", ", $slow, ", w27, lsl #8\n ldrb w26, [x26, #{log}]\n",
+            "eor ", $len, ", ", $len, ", #63\n add ", $slow, ", ", $slow, ", #2, lsl #12\n lsr ", $code, ", ", $code, ", #1\n add ", $slow, ", ", $slow, ", w26\n",
+        )
+    };
+}
+/// A sample that has to be exact: as a word it is made to look like the others.
+macro_rules! code_exactly {
+    ($c:literal, $v:literal, $s:literal, $low:literal, $n:literal, $code:literal, $len:literal) => {
+        concat!(
+            "5", $c, ":\n sub w25, ", $n, ", #1\n orr w25, w25, #1\n mov w26, #2\n clz w25, w25\n eor w25, w25, #31\n lsl w26, w26, w25\n sub w27, ", $v, ", ", $low, "\n",
+            "sub w26, w26, ", $n, "\n add w28, w27, w26\n and w30, w28, #1\n lsr w28, w28, #1\n lsl w30, w30, w25\n cmp w27, w26\n orr w28, w28, w30\n",
+            "csel w27, w28, w27, hs\n cinc w25, w25, hs\n and w28, ", $s, ", #1\n lsl x28, x28, x25\n orr x27, x27, x28\n lsl ", $code, ", x27, #1\n",
+            "mov w28, #62\n sub ", $len, ", x28, x25\n mov ", $low, ", ", $v, "\n",
+            "add w26, ", $low, ", ", $low, ", lsr #9\n clz w27, w26\n lsl w26, w26, w27\n b 6", $c, "b\n",
+        )
+    };
+}
+
+/// `$step` for each vector of a group: its number, and by their numbers the registers with its weights
+/// and its last samples, and three to work in. A step is done for all of them before the next one, so
+/// that none waits for its own.
+macro_rules! each {
+    ($step:ident, $kind:tt, 1) => { $step!($kind, "0", "8", "16", "0", "1", "2") };
+    ($step:ident, $kind:tt, 3) => { concat!($step!($kind, "0", "8", "16", "0", "1", "2"), $step!($kind, "1", "9", "17", "3", "4", "5"), $step!($kind, "2", "10", "18", "6", "7", "29")) };
+    ($step:ident, $kind:tt, 5) => { concat!($step!($kind, "3", "11", "19", "0", "1", "2"), $step!($kind, "4", "12", "20", "3", "4", "5")) };
+    ($step:ident, $kind:tt, 6) => { concat!($step!($kind, "3", "11", "19", "0", "1", "2"), $step!($kind, "4", "12", "20", "3", "4", "5"), $step!($kind, "5", "13", "21", "6", "7", "29")) };
+    ($step:ident, $kind:tt, 8) => { concat!($step!($kind, "6", "14", "22", "0", "1", "2"), $step!($kind, "7", "15", "23", "3", "4", "5")) };
+}
+/// `$group` for as many groups as `$n` vectors are.
+macro_rules! groups {
+    ($group:ident, $kind:tt, 1) => { $group!($kind, 1) };
+    ($group:ident, $kind:tt, 3) => { $group!($kind, 3) };
+    ($group:ident, $kind:tt, 5) => { concat!($group!($kind, 3), $group!($kind, 5)) };
+    ($group:ident, $kind:tt, 8) => { concat!($group!($kind, 3), $group!($kind, 6), $group!($kind, 8)) };
+}
+macro_rules! group_load {
+    ($kind:tt, $g:tt) => { each!(vector_load, $kind, $g) };
+}
+macro_rules! group_store {
+    ($kind:tt, $g:tt) => { each!(vector_store, $kind, $g) };
+}
+/// What the predictors take off a frame.
+macro_rules! group_expect {
+    ($kind:tt, $g:tt) => {
+        concat!(
+            each!(expect_from, $kind, $g), each!(expect_near, $kind, $g), each!(expect_older, $kind, $g), each!(expect_add, $kind, $g), each!(expect_half, $kind, $g), each!(expect_seen, $kind, $g),
+            each!(expect_parts, $kind, $g), each!(expect_low, $kind, $g), each!(expect_high, $kind, $g), each!(expect_taken, $kind, $g), each!(expect_whole, $kind, $g),
+            each!(expect_signs, $kind, $g), each!(expect_sign, $kind, $g), each!(expect_push, $kind, $g), each!(expect_store, $kind, $g),
+        )
+    };
+}
+/// What they learn from it. v30 has what a decoder will have after all of them, in every pair.
+macro_rules! group_learn {
+    ($kind:tt, $g:tt) => {
+        concat!(
+            each!(learn_older, $kind, $g), each!(learn_times, $kind, $g), each!(learn_sums, $kind, $g), each!(learn_given, $kind, $g), each!(learn_store, $kind, $g), each!(learn_without, $kind, $g),
+            each!(learn_signs, $kind, $g), each!(learn_push, $kind, $g), each!(learn_sign, $kind, $g), each!(learn_moved, $kind, $g), each!(learn_limits, $kind, $g),
+        )
+    };
+}
+macro_rules! vector_load {
+    ($k:tt, $g:tt, $w:tt, $l:tt, $a:tt, $b:tt, $c:tt) => { concat!("ldr q", $w, ", [x0, #{weights} + 16*", $g, "]\n ldr q", $l, ", [x0, #{last} + 16*", $g, "]\n") };
+}
+macro_rules! vector_store {
+    ($k:tt, $g:tt, $w:tt, $l:tt, $a:tt, $b:tt, $c:tt) => { concat!("str q", $w, ", [x0, #{weights} + 16*", $g, "]\n str q", $l, ", [x0, #{last} + 16*", $g, "]\n") };
+}
+macro_rules! expect_from {
+    ($k:tt, $g:tt, $w:tt, $l:tt, $a:tt, $b:tt, $c:tt) => { concat!("ldr x21, [x0, #{from} + 16*", $g, "]\n ldr x22, [x0, #{from} + 16*", $g, " + 8]\n add x22, x20, x22\n ldr d", $a, ", [x20, x21]\n ld1 {{v", $a, ".d}}[1], [x22]\n") };
+}
+macro_rules! expect_near {
+    (keep, $g:tt, $w:tt, $l:tt, $a:tt, $b:tt, $c:tt) => { concat!("ldr q", $b, ", [x0, #{last_by} + 16*", $g, "]\n mul v", $b, ".4s, v", $b, ".4s, v", $l, ".4s\n") };
+    (swap, $g:tt, $w:tt, $l:tt, $a:tt, $b:tt, $c:tt) => { concat!("rev64 v", $c, ".4s, v", $l, ".4s\n ldr q", $b, ", [x0, #{other} + 16*", $g, "]\n bsl v", $b, ".16b, v", $c, ".16b, v", $l, ".16b\n ldr q", $c, ", [x0, #{last_by} + 16*", $g, "]\n mul v", $b, ".4s, v", $b, ".4s, v", $c, ".4s\n") };
+}
+macro_rules! expect_older {
+    ($k:tt, $g:tt, $w:tt, $l:tt, $a:tt, $b:tt, $c:tt) => { concat!("ldr q", $c, ", [x0, #{older} + 16*", $g, "]\n") };
+}
+macro_rules! expect_add {
+    ($k:tt, $g:tt, $w:tt, $l:tt, $a:tt, $b:tt, $c:tt) => { concat!("add v", $b, ".4s, v", $b, ".4s, v", $c, ".4s\n") };
+}
+macro_rules! expect_half {
+    ($k:tt, $g:tt, $w:tt, $l:tt, $a:tt, $b:tt, $c:tt) => { concat!("sshr v", $b, ".4s, v", $b, ".4s, #1\n") };
+}
+macro_rules! expect_seen {
+    ($k:tt, $g:tt, $w:tt, $l:tt, $a:tt, $b:tt, $c:tt) => { concat!("orr v", $a, ".16b, v", $a, ".16b, v", $b, ".16b\n") };
+}
+macro_rules! expect_parts {
+    ($k:tt, $g:tt, $w:tt, $l:tt, $a:tt, $b:tt, $c:tt) => { concat!("and v", $c, ".16b, v", $a, ".16b, v27.16b\n sshr v", $b, ".4s, v", $a, ".4s, #10\n") };
+}
+macro_rules! expect_low {
+    ($k:tt, $g:tt, $w:tt, $l:tt, $a:tt, $b:tt, $c:tt) => { concat!("mul v", $c, ".4s, v", $c, ".4s, v", $w, ".4s\n") };
+}
+macro_rules! expect_high {
+    ($k:tt, $g:tt, $w:tt, $l:tt, $a:tt, $b:tt, $c:tt) => { concat!("mul v", $b, ".4s, v", $b, ".4s, v", $w, ".4s\n") };
+}
+macro_rules! expect_taken {
+    ($k:tt, $g:tt, $w:tt, $l:tt, $a:tt, $b:tt, $c:tt) => { concat!("srsra v", $b, ".4s, v", $c, ".4s, #10\n") };
+}
+macro_rules! expect_whole {
+    ($k:tt, $g:tt, $w:tt, $l:tt, $a:tt, $b:tt, $c:tt) => { concat!("add v30.4s, v30.4s, v", $b, ".4s\n str q", $b, ", [x0, #{taken} + 16*", $g, "]\n") };
+}
+macro_rules! expect_signs {
+    ($k:tt, $g:tt, $w:tt, $l:tt, $a:tt, $b:tt, $c:tt) => { concat!("cmlt v", $b, ".4s, v", $a, ".4s, #0\n cmgt v", $c, ".4s, v", $a, ".4s, #0\n") };
+}
+macro_rules! expect_sign {
+    ($k:tt, $g:tt, $w:tt, $l:tt, $a:tt, $b:tt, $c:tt) => { concat!("ldr q", $a, ", [x0, #{delta} + 16*", $g, "]\n sub v", $b, ".4s, v", $b, ".4s, v", $c, ".4s\n") };
+}
+macro_rules! expect_push {
+    ($k:tt, $g:tt, $w:tt, $l:tt, $a:tt, $b:tt, $c:tt) => { concat!("mul v", $b, ".4s, v", $b, ".4s, v", $a, ".4s\n") };
+}
+macro_rules! expect_store {
+    ($k:tt, $g:tt, $w:tt, $l:tt, $a:tt, $b:tt, $c:tt) => { concat!("str q", $b, ", [x0, #{push} + 16*", $g, "]\n") };
+}
+macro_rules! learn_older {
+    ($k:tt, $g:tt, $w:tt, $l:tt, $a:tt, $b:tt, $c:tt) => { concat!("ldr q", $a, ", [x0, #{older_by} + 16*", $g, "]\n") };
+}
+macro_rules! learn_times {
+    ($k:tt, $g:tt, $w:tt, $l:tt, $a:tt, $b:tt, $c:tt) => { concat!("mul v", $a, ".4s, v", $a, ".4s, v", $l, ".4s\n") };
+}
+macro_rules! learn_sums {
+    ($k:tt, $g:tt, $w:tt, $l:tt, $a:tt, $b:tt, $c:tt) => { concat!("ldr q", $l, ", [x0, #{sums} + 16*", $g, "]\n str q", $a, ", [x0, #{older} + 16*", $g, "]\n") };
+}
+macro_rules! learn_given {
+    ($k:tt, $g:tt, $w:tt, $l:tt, $a:tt, $b:tt, $c:tt) => { concat!("ldr q", $b, ", [x0, #{taken} + 16*", $g, "]\n add v", $l, ".4s, v", $l, ".4s, v30.4s\n") };
+}
+macro_rules! learn_store {
+    ($k:tt, $g:tt, $w:tt, $l:tt, $a:tt, $b:tt, $c:tt) => { concat!("str q", $l, ", [x20, #16*", $g, "]\n") };
+}
+macro_rules! learn_without {
+    ($k:tt, $g:tt, $w:tt, $l:tt, $a:tt, $b:tt, $c:tt) => { concat!("sub v", $b, ".4s, v", $l, ".4s, v", $b, ".4s\n") };
+}
+macro_rules! learn_signs {
+    ($k:tt, $g:tt, $w:tt, $l:tt, $a:tt, $b:tt, $c:tt) => { concat!("cmlt v", $a, ".4s, v", $b, ".4s, #0\n cmgt v", $b, ".4s, v", $b, ".4s, #0\n") };
+}
+macro_rules! learn_push {
+    ($k:tt, $g:tt, $w:tt, $l:tt, $a:tt, $b:tt, $c:tt) => { concat!("ldr q", $c, ", [x0, #{push} + 16*", $g, "]\n") };
+}
+macro_rules! learn_sign {
+    ($k:tt, $g:tt, $w:tt, $l:tt, $a:tt, $b:tt, $c:tt) => { concat!("sub v", $a, ".4s, v", $a, ".4s, v", $b, ".4s\n") };
+}
+macro_rules! learn_moved {
+    ($k:tt, $g:tt, $w:tt, $l:tt, $a:tt, $b:tt, $c:tt) => { concat!("mla v", $w, ".4s, v", $c, ".4s, v", $a, ".4s\n") };
+}
+macro_rules! learn_limits {
+    (keep, $g:tt, $w:tt, $l:tt, $a:tt, $b:tt, $c:tt) => { "" };
+    (swap, $g:tt, $w:tt, $l:tt, $a:tt, $b:tt, $c:tt) => { concat!("ldr q", $b, ", [x0, #{most} + 16*", $g, "]\n smin v", $w, ".4s, v", $w, ".4s, v", $b, ".4s\n neg v", $b, ".4s, v", $b, ".4s\n smax v", $w, ".4s, v", $w, ".4s, v", $b, ".4s\n") };
+}
+/// What the filter for the noise adds to a frame, w1 and w2, by its last errors and its weights, as
+/// `Shape::moved` has it: ten pieces, to go between vectors' work. w11 and w12 become what is to be
+/// taken off the outcome.
+macro_rules! filter {
+    (0) => { "ldp w1, w2, [x23]\n smaddl x16, w14, w11, x9\n" };
+    (1) => { "smaddl x17, w15, w12, x9\n asr w14, w14, #31\n" };
+    (2) => { "asr w15, w15, #31\n asr x16, x16, #10\n" };
+    (3) => { "asr x17, x17, #10\n neg w16, w16\n" };
+    (4) => { "neg w17, w17\n cmp w16, w11\n csel w21, w16, wzr, eq\n cmp w21, #0\n asr w11, w21, #31\n csinc w21, w11, wzr, eq\n" };
+    (5) => { "cmp w17, w12\n csel w22, w17, wzr, eq\n cmp w22, #0\n asr w12, w22, #31\n orr w21, w21, w11\n csinc w22, w12, wzr, eq\n" };
+    (6) => { "and w21, w21, w14\n orr w22, w22, w12\n" };
+    (7) => { "sub w16, w16, w21\n and w22, w22, w15\n" };
+    (8) => { "bic w21, w16, w14\n sub w17, w17, w22\n add w11, w1, w21\n" };
+    (9) => { "bic w22, w17, w15\n add w1, w1, w16\n add w12, w2, w22\n add w2, w2, w17\n" };
+    (none) => { "" };
+}
+/// Each pair and all after it added up, from the last vector on: `$next` has that for the one after
+/// this. The other work in between is `filter`'s.
+macro_rules! sums {
+    ($g:literal, $x:literal, [$($next:literal)?], $a:tt $b:tt $c:tt $d:tt $e:tt) => {
+        concat!(
+            "ldr q", $x, ", [x0, #{taken} + 16*", $g, "]\n", filter!($a), "ext v2.16b, v", $x, ".16b, v31.16b, #8\n", filter!($b), "add v", $x, ".4s, v", $x, ".4s, v2.4s\n", filter!($c),
+            $("dup v2.2d, v", $next, ".d[0]\n",)? filter!($d), $("add v", $x, ".4s, v", $x, ".4s, v2.4s // and v", $next, "\n",)? filter!($e),
+            "str q", $x, ", [x0, #{sums} + 16*", $g, "]\n",
+        )
+    };
+}
+macro_rules! all_sums {
+    (1) => { concat!(sums!("0", "0", [], 0 1 2 3 4), filter!(5), filter!(6), filter!(7), filter!(8), filter!(9)) };
+    (3) => { concat!(sums!("2", "0", [], 0 1 2 3 none), sums!("1", "1", ["0"], 4 none 5 none 6), sums!("0", "0", ["1"], none 7 none 8 9)) };
+    (5) => { concat!(sums!("4", "0", [], none none none none none), sums!("3", "1", ["0"], none none none none none), sums!("2", "0", ["1"], 0 1 2 3 none), sums!("1", "1", ["0"], 4 none 5 none 6), sums!("0", "0", ["1"], none 7 none 8 9)) };
+    (8) => {
+        concat!(
+            sums!("7", "0", [], none none none none none), sums!("6", "1", ["0"], none none none none none), sums!("5", "0", ["1"], none none none none none), sums!("4", "1", ["0"], none none none none none),
+            sums!("3", "0", ["1"], none none none none none), sums!("2", "1", ["0"], 0 1 2 3 none), sums!("1", "0", ["1"], 4 none 5 none 6), sums!("0", "1", ["0"], none 7 none 8 9),
+        )
+    };
+}
+
+/// Encodes frames of two channels until `data_end`, up to one that is left to `encode_part`, as silence
+/// is, or up to and with one whose words are `waiting`.
+///
+/// # Safety
+/// The state's pointers must be good for the frames there are, `row` with eight rows before it, and
+/// `at` and `at2` for 16 bytes a frame.
+unsafe fn frames_with<const G: usize, const REST: bool, const SWAP: bool>(s: &mut CodeState) {
+    macro_rules! run {
+        ($n:tt, $kind:ident, $swap:ident) => {
+            asm!(
+                "// {bits2} {at2} {other} {most}",
+                "ldp q24, q25, [x0, #{medians}]\n ldr q26, [x0, #{shifts}]\n movi v27.4s, #3, msl #8\n movi v28.4s, #1\n movi v31.4s, #0",
+                groups!(group_load, $swap, $n),
+                ".p2align 5",
+                "20:\n fmov w21, s24\n fmov w22, s25\n orr w21, w21, w22\n cmp w21, #4\n b.lo 28f",
+                "ldr x20, [x0, #{row}]\n movi v30.4s, #0",
+                groups!(group_expect, $swap, $n),
+                // The filter, meanwhile the sums.
+                "ldp w11, w12, [x0, #{error}]\n dup v0.2d, v30.d[1]\n ldr x13, [x0, #{curve}]\n ldr x23, [x0, #{data}]\n mov x9, #512\n add v30.4s, v30.4s, v0.4s\n cbz x13, 23f",
+                "ldrsh w14, [x13], #2\n str x13, [x0, #{curve}]\n mov w15, w14\n b 24f",
+                "23:\n ldp w14, w15, [x0, #{at_weight}]\n ldp w16, w17, [x0, #{step}]\n add w14, w14, w16\n add w15, w15, w17\n stp w14, w15, [x0, #{at_weight}]\n asr w14, w14, #16\n asr w15, w15, #16",
+                "24:\n fmov x24, d30",
+                all_sums!($n),
+                "ldr w21, [x0, #{joint}]\n stp w11, w12, [x0, #{less}]\n str x24, [x0, #{whole}]\n cbz w21, 25f\n sub w1, w1, w2\n add w2, w2, w1, asr #1\n 25:",
+                "sub w1, w1, w24\n lsr x24, x24, #32\n sub w2, w2, w24",
+                // Sizes and signs. The classes, from the next ones' lowest values.
+                "asr w3, w1, #31\n asr w4, w2, #31\n ldp x20, x21, [x0, #{classes}]\n ldp x7, x8, [x0, #{classes} + 16]",
+                "eor w5, w1, w3\n eor w6, w2, w4\n add x9, x8, x8, lsr #32\n cmp w5, w21\n cset w11, hs\n cmp w5, w7\n cinc w11, w11, hs\n cmp w5, w8\n cinc w11, w11, hs\n cmp w5, w9\n cinc w11, w11, hs",
+                "ldp x20, x21, [x0, #{classes} + 32]\n ldp x7, x8, [x0, #{classes} + 48]\n ldr w22, [x0, #{all}]\n orr w22, w22, w5\n orr w22, w22, w6\n str w22, [x0, #{all}]",
+                "add x9, x8, x8, lsr #32\n cmp w6, w21\n cset w12, hs\n cmp w6, w7\n cinc w12, w12, hs\n cmp w6, w8\n cinc w12, w12, hs\n cmp w6, w9\n cinc w12, w12, hs",
+                "orr w22, w11, w12\n tbnz w22, #2, 30f",
+                "31:\n add x23, x0, x11, lsl #3\n add x24, x0, x12, lsl #3\n ldp w20, w21, [x23, #{classes}]\n ldp w22, w23, [x24, #{classes} + 32]",
+                // The limits, as in `hybrid_start`, to w1 and w2.
+                "ldp w13, w14, [x0, #{slow}]\n ldp w10, w17, [x0, #{second}]\n ldr w30, [x0, #{add}]\n add x9, x0, #{exp}\n add w15, w13, #128\n add w16, w14, #128\n lsr w15, w15, #8\n lsr w16, w16, #8",
+                "sub w24, w16, w15\n add w24, w24, w10\n asr w24, w24, #1\n cmp w24, w17\n csel w24, w24, w17, lt\n cmn w24, w17\n csneg w24, w24, w17, ge",
+                "add x7, x0, x11, lsl #5\n add w25, w15, w24\n add x8, x0, x12, lsl #5\n sub w26, w16, w24\n ldp q2, q3, [x7]\n add w25, w25, w30\n add w26, w26, w30",
+                "and w27, w25, #255\n cmp w25, #0\n ldrh w27, [x9, w27, uxtw #1]\n and w28, w26, #255\n lsr w25, w25, #8\n ldrh w28, [x9, w28, uxtw #1]\n csel w27, w27, wzr, gt",
+                "add v2.4s, v2.4s, v24.4s\n cmp w26, #0\n lsr w26, w26, #8\n csel w28, w28, wzr, gt\n lsl x27, x27, x25\n ldp q0, q1, [x8]\n lsl x28, x28, x26\n lsr x1, x27, #9\n lsr x2, x28, #9",
+                "ushl v2.4s, v2.4s, v26.4s\n add v0.4s, v0.4s, v25.4s",
+                code_word!($kind, "0", "w5", "w3", "w20", "w21", "w1", "x7", "x8", "w13", "w15"),
+                "mla v24.4s, v2.4s, v3.4s\n ushl v0.4s, v0.4s, v26.4s",
+                code_word!($kind, "1", "w6", "w4", "w22", "w23", "w2", "x9", "x10", "w14", "w16"),
+                class!("A", 0), "mla v25.4s, v0.4s, v1.4s\n eor w1, w20, w3\n eor w2, w22, w4\n stp w13, w14, [x0, #{slow}]\n mov w21, w1", class!("A", 1),
+                "bfi x21, x2, #32, #32\n ldr x20, [x0, #{row}]\n ldp w23, w24, [x0, #{whole}]", class!("A", 2), "dup v30.2d, x21", class!("B", 0),
+                // The frame as a decoder will have it, its error, and the checksum.
+                "ldr w22, [x0, #{joint}]\n add w1, w1, w23\n add w2, w2, w24", class!("A", 3), "ldp w25, w26, [x0, #{less}]\n cbz w22, 26f\n sub w2, w2, w1, asr #1\n add w1, w1, w2\n 26:",
+                class!("A", 4), "ldr w22, [x0, #{crc}]\n sub w25, w1, w25\n sub w26, w2, w26", class!("B", 1), "add w22, w22, w22, lsl #3\n add w1, w1, w1, lsl #1\n stp w25, w26, [x0, #{error}]", class!("A", 5),
+                "add w22, w22, w2\n add w22, w22, w1", class!("B", 2), "str w22, [x0, #{crc}]\n ldr x13, [x0, #{long}]", class!("A", 6), "ldp x14, x15, [x0, #{held}]", class!("B", 3),
+                "ldr x16, [x0, #{state}]", class!("A", 7), "cbnz x13, 32f",
+                // The held word and the first of these, each after its class's code; the second is held.
+                "add x13, x12, x11, lsl #2\n stp x9, x10, [x0, #{held}]", class!("B", 4), "add x13, x13, x16\n add x13, x0, x13, lsl #3", class!("A", 8),
+                "ldrb w25, [x13, #{codes} + 2]\n ldrb w21, [x13, #{codes} + 3]", class!("B", 5), "ldrb w22, [x13, #{codes}]\n ldrb w23, [x13, #{codes} + 1]", class!("A", 9),
+                "lsl x14, x14, x25\n ldrb w24, [x13, #{codes} + 4]\n lsl x7, x7, x21", class!("B", 6), "orr x14, x14, x22\n orr x7, x7, x23\n add w15, w15, w25\n add w8, w8, w21", class!("A", 10),
+                "ldp x25, x21, [x0, #{bits}]\n add w9, w15, w8", class!("B", 7), "str x24, [x0, #{state}]\n cmp w9, #56\n ldr x22, [x0, #{at}]\n b.hi 4f",
+                "lsl x7, x7, x15\n orr x14, x14, x7\n 3:\n lsl x14, x14, x21\n add w21, w21, w9\n orr x25, x25, x14", class!("B", 8), "and w23, w21, #56\n str x25, [x22]\n add x22, x22, x21, lsr #3",
+                "lsr x25, x25, x23\n and w21, w21, #7", class!("B", 9), "str x22, [x0, #{at}]\n stp x25, x21, [x0, #{bits}]", class!("B", 10),
+                "36:",
+                groups!(group_learn, $swap, $n),
+                "ldr x23, [x0, #{data}]\n ldr x24, [x0, #{data_end}]\n add x20, x20, #{stride}\n add x23, x23, #8\n ldr x25, [x0, #{waiting}]\n str x20, [x0, #{row}]\n str x23, [x0, #{data}]\n cbnz x25, 28f\n cmp x23, x24\n b.lo 20b\n b 28f",
+                // Too long for one go: the first by itself.
+                "4:\n lsl x14, x14, x21\n add w21, w21, w15\n orr x25, x25, x14\n and w23, w21, #56\n str x25, [x22]\n add x22, x22, x21, lsr #3\n lsr x25, x25, x23\n and w21, w21, #7\n mov x14, x7\n mov w9, w8\n b 3b",
+                code_exactly!("0", "w5", "w3", "w20", "w21", "x7", "x8"),
+                code_exactly!("1", "w6", "w4", "w22", "w23", "x9", "x10"),
+                // A class above 3 takes the place of 3: its lowest value is written there. The next frame's
+                // are made anew anyway.
+                "30:\n stp x11, x12, [x0, #{class}]\n tbz w11, #2, 33f",
+                "ldp w20, w21, [x0, #{classes} + 16]\n ldr w23, [x0, #{classes} + 24]\n sub w22, w5, w20\n udiv w22, w22, w21\n add w24, w22, #2\n sub w22, w22, #1\n madd w23, w22, w21, w23\n str x24, [x0, #{class}]\n str w23, [x0, #{classes} + 24]\n mov w11, #3",
+                "33:\n tbz w12, #2, 34f",
+                "ldp w20, w21, [x0, #{classes} + 48]\n ldr w23, [x0, #{classes} + 56]\n sub w22, w6, w20\n udiv w22, w22, w21\n add w24, w22, #2\n sub w22, w22, #1\n madd w23, w22, w21, w23\n str x24, [x0, #{class} + 8]\n str w23, [x0, #{classes} + 56]\n mov w12, #3",
+                "34:\n mov w22, #2\n str x22, [x0, #{long}]\n b 31b",
+                // The words are left for `Put`. The classes are there already where one is above 3.
+                "32:\n cmp x13, #2\n b.eq 35f\n stp x11, x12, [x0, #{class}]\n 35:\n stp x7, x9, [x0, #{body}]\n stp x8, x10, [x0, #{len}]\n mov x13, #1\n str x13, [x0, #{waiting}]",
+                class!("A", 8), class!("A", 9), class!("A", 10), class!("B", 4), class!("B", 5), class!("B", 6), class!("B", 7), class!("B", 8), class!("B", 9), class!("B", 10), "b 36b",
+                "28:\n stp q24, q25, [x0, #{medians}]",
+                groups!(group_store, $swap, $n),
+                classes = const std::mem::offset_of!(CodeState, classes), medians = const std::mem::offset_of!(CodeState, medians), shifts = const std::mem::offset_of!(CodeState, shifts),
+                slow = const std::mem::offset_of!(CodeState, slow), second = const std::mem::offset_of!(CodeState, second), add = const std::mem::offset_of!(CodeState, add), joint = const std::mem::offset_of!(CodeState, joint),
+                held = const std::mem::offset_of!(CodeState, held), state = const std::mem::offset_of!(CodeState, state), bits = const std::mem::offset_of!(CodeState, bits),
+                at = const std::mem::offset_of!(CodeState, at), bits2 = const std::mem::offset_of!(CodeState, bits2), at2 = const std::mem::offset_of!(CodeState, at2),
+                body = const std::mem::offset_of!(CodeState, body), len = const std::mem::offset_of!(CodeState, len), class = const std::mem::offset_of!(CodeState, class), waiting = const std::mem::offset_of!(CodeState, waiting),
+                error = const std::mem::offset_of!(CodeState, error), at_weight = const std::mem::offset_of!(CodeState, at_weight), step = const std::mem::offset_of!(CodeState, step), less = const std::mem::offset_of!(CodeState, less),
+                whole = const std::mem::offset_of!(CodeState, whole), crc = const std::mem::offset_of!(CodeState, crc), all = const std::mem::offset_of!(CodeState, all),
+                data = const std::mem::offset_of!(CodeState, data), data_end = const std::mem::offset_of!(CodeState, data_end), row = const std::mem::offset_of!(CodeState, row), curve = const std::mem::offset_of!(CodeState, curve),
+                from = const std::mem::offset_of!(CodeState, from), last_by = const std::mem::offset_of!(CodeState, last_by), older_by = const std::mem::offset_of!(CodeState, older_by),
+                other = const std::mem::offset_of!(CodeState, other), most = const std::mem::offset_of!(CodeState, most), delta = const std::mem::offset_of!(CodeState, delta),
+                weights = const std::mem::offset_of!(CodeState, weights), last = const std::mem::offset_of!(CodeState, last), older = const std::mem::offset_of!(CodeState, older),
+                taken = const std::mem::offset_of!(CodeState, taken), sums = const std::mem::offset_of!(CodeState, sums), push = const std::mem::offset_of!(CodeState, push),
+                codes = const std::mem::offset_of!(CodeState, codes), long = const std::mem::offset_of!(CodeState, long), exp = const std::mem::offset_of!(CodeState, exp),
+                log = const std::mem::offset_of!(CodeState, log), stride = const 16 * $n + 16,
+                in("x0") &mut *s, out("x1") _, out("x2") _, out("x3") _, out("x4") _, out("x5") _, out("x6") _, out("x7") _, out("x8") _, out("x9") _,
+                out("x10") _, out("x11") _, out("x12") _, out("x13") _, out("x14") _, out("x15") _, out("x16") _, out("x17") _,
+                out("x20") _, out("x21") _, out("x22") _, out("x23") _, out("x24") _, out("x25") _, out("x26") _, out("x27") _, out("x28") _, out("x30") _,
+                out("v0") _, out("v1") _, out("v2") _, out("v3") _, out("v4") _, out("v5") _, out("v6") _, out("v7") _, out("v8") _, out("v9") _, out("v10") _, out("v11") _,
+                out("v12") _, out("v13") _, out("v14") _, out("v15") _, out("v16") _, out("v17") _, out("v18") _, out("v19") _, out("v20") _, out("v21") _, out("v22") _, out("v23") _,
+                out("v24") _, out("v25") _, out("v26") _, out("v27") _, out("v28") _, out("v29") _, out("v30") _, out("v31") _,
+                options(nostack),
+            )
+        };
+    }
+    macro_rules! each_kind {
+        ($n:tt) => {
+            match (REST, SWAP) {
+                (false, false) => run!($n, alone, keep),
+                (false, true) => run!($n, alone, swap),
+                (true, false) => run!($n, rest, keep),
+                (true, true) => run!($n, rest, swap),
+            }
+        };
+    }
+    // SAFETY: the tables are read within their bounds: classes are up to 3, and there are 80 codes for
+    // states up to 4. A word is at most 7 and 32 bits, so two of them and what waits move `at` on by 10
+    // bytes, and 8 are stored. Delays go back eight rows at most.
+    match G {
+        1 => each_kind!(1),
+        3 => each_kind!(3),
+        5 => each_kind!(5),
+        8 => each_kind!(8),
+        _ => unreachable!("see `each_number`"),
+    }
+}
+impl CodeState {
+    fn new([second, bitrate]: [i32; 2], joint: bool) -> Self {
+        let (none, row) = (std::ptr::null_mut(), [0; 4 * VECTORS]);
+        Self {
+            moves: MOVES.map(|m| [[m[0].0, m[1].0, m[2].0, 0], [m[0].1, m[1].1, m[2].1, 0]]),
+            classes: [[[0; 2]; 4]; 2],
+            medians: [[0; 4]; 2],
+            shifts: [-7, -6, -5, 0],
+            slow: [0; 2],
+            second: second + 1, bitrate, add: 256 - bitrate, joint: joint as u32,
+            held: 0, held_len: 0, state: 0, long: 0, bits: 0, used: 0, at: none, bits2: 0, used2: 0, at2: none,
+            body: [0; 2], len: [0; 2], class: [0; 2], waiting: 0,
+            error: [0; 2], at_weight: [0; 2], step: [0; 2], less: [0; 2], whole: [0; 2], crc: 0, all: 0,
+            data: std::ptr::null(), data_end: std::ptr::null(), row: std::ptr::null_mut(), curve: std::ptr::null(),
+            from: [0; 2 * VECTORS],
+            last_by: row, older_by: row, other: row, most: row, delta: row, weights: row, last: row, older: row, taken: row, sums: row, push: row,
+            codes: super::words::CODES,
+            exp: HYBRID_TABLES.0,
+            log: HYBRID_TABLES.1,
+        }
+    }
+    /// The predictors, and into `rows` what they look back at.
+    fn passes<const G: usize>(&mut self, passes: &[Pass], rows: &mut [i32]) {
+        // The last column of all stays 0.
+        let stride = 4 * G + 4;
+        for (k, from) in self.from[..2 * G].iter_mut().enumerate() {
+            *from = 16 * G as i64;
+            for lane in 2 * k..2 * k + 2 {
+                (self.last_by[lane], self.older_by[lane], self.other[lane]) = (0, 0, 0);
+                (self.weights[lane], self.delta[lane], self.last[lane], self.older[lane]) = (0, 0, 0, 0);
+            }
+        }
+        rows[..8 * stride].fill(0);
+        for (k, p) in passes.iter().enumerate() {
+            let term = p.term();
+            if (2..=8).contains(&term) {
+                self.from[k] = 8 * k as i64 - 4 * (term as usize * stride) as i64;
+            }
+            for (c, lane) in [2 * k, 2 * k + 1].into_iter().enumerate() {
+                // Half of these times the last frame and the one before it.
+                (self.last_by[lane], self.older_by[lane]) = match term {
+                    17 => (4, -2),
+                    18 => (3, -1),
+                    2..=8 => (0, 0),
+                    // 1, and -3 from the other channel.
+                    _ => (2, 0),
+                };
+                (self.other[lane], self.most[lane]) = if term < 0 { (-1, 1024) } else { (0, i32::MAX) };
+                (self.weights[lane], self.delta[lane]) = (p.weights()[c], p.delta());
+                let reach = super::wave::reach(term);
+                for back in 1..=reach {
+                    rows[(8 - back) * stride + lane] = p.sample(c, 0, back);
+                }
+                self.last[lane] = rows[7 * stride + lane];
+                self.older[lane] = rows[6 * stride + lane].wrapping_mul(self.older_by[lane]);
+            }
+        }
+    }
+    /// The other way round, after some frames, the last of which are at the beginning of `rows`.
+    fn give_passes<const G: usize>(&self, passes: &mut [Pass], rows: &[i32], frames: usize) {
+        for (k, p) in passes.iter_mut().enumerate() {
+            for c in 0..2 {
+                p.set_weight(c, self.weights[2 * k + c]);
+                for back in 1..=super::wave::reach(p.term()) {
+                    p.set_sample(c, frames, back, rows[(8 - back) * (4 * G + 4) + 2 * k + c]);
+                }
+            }
+            p.rotate(frames);
+        }
+    }
+    /// Goes on with the coding from where `s` is. False where that is nothing for here.
+    fn take(&mut self, s: &mut super::hybrid::Sender) -> bool {
+        if s.zeros != 0 || s.coder.medians[0][0] | s.coder.medians[1][0] < 4 {
+            return false;
+        }
+        for (c, &m) in s.coder.medians.iter().enumerate() {
+            let [a, b, d] = m.map(|m| (m >> 4) + 1);
+            self.medians[c] = [m[0], m[1], m[2], 0];
+            self.classes[c] = [[0, a], [a, b], [a.wrapping_add(b), d], [a.wrapping_add(b).wrapping_add(d), d]];
+        }
+        self.slow = s.coder.rate.usual_parts().1;
+        self.take_put(s);
+        (self.bits2, self.used2, self.at2) = (s.rest.bits, s.rest.used as u64, s.rest.bytes[s.rest.at..].as_mut_ptr());
+        true
+    }
+    fn take_put(&mut self, s: &mut super::hybrid::Sender) {
+        (self.held, self.held_len) = (s.put.body as u64, s.put.len as u64);
+        self.state = if s.put.unary == 0 { 0 } else { 16 + 8 * s.put.ones as u64 };
+        self.long = (s.put.ones > 6) as u64;
+        (self.bits, self.used, self.at) = (s.put.bits, s.put.used as u64, s.bytes[s.put.at..].as_mut_ptr());
+    }
+    fn give_put(&self, s: &mut super::hybrid::Sender) {
+        (s.put.body, s.put.len) = (self.held as u32, self.held_len as u32);
+        s.put.unary = (self.state != 0) as u32;
+        s.put.ones = (self.state as u32 / 8).saturating_sub(2);
+        (s.put.bits, s.put.used, s.put.at) = (self.bits, self.used as u32, self.at as usize - s.bytes.as_ptr() as usize);
+    }
+    /// The words of the last frame.
+    #[inline(never)]
+    fn write(&mut self, s: &mut super::hybrid::Sender) {
+        self.waiting = 0;
+        self.give_put(s);
+        for c in 0..2 {
+            s.put.push(self.class[c] as u32, self.body[c] as u32, self.len[c] as u32, &mut s.out, &mut s.bytes);
+        }
+        self.take_put(s);
+    }
+    /// The bytes so far to `s`, which has its memory for them again.
+    fn save(&mut self, s: &mut super::hybrid::Sender) {
+        s.put.at = self.at as usize - s.bytes.as_ptr() as usize;
+        s.rest.at = self.at2 as usize - s.rest.bytes.as_ptr() as usize;
+        s.save();
+        (self.at, self.at2) = (s.bytes.as_mut_ptr(), s.rest.bytes.as_mut_ptr());
+    }
+    /// The other way round than `take`, after `save`.
+    fn give(&self, s: &mut super::hybrid::Sender) {
+        s.coder.medians = self.medians.map(|[a, b, c, _]| [a, b, c]);
+        s.coder.rate.set_usual(self.slow, 0);
+        self.give_put(s);
+        (s.rest.bits, s.rest.used) = (self.bits2, self.used2 as u32);
+    }
+}
+
+/// `encode_any` for two channels, with `frames_with` where it can be.
+pub(super) fn encode_two<const G: usize, const REST: bool>(task: super::hybrid::Task) -> super::hybrid::Encoded {
+    if task.passes.iter().any(|p| p.term() < 0) {
+        encode_with::<G, REST, true>(task)
+    } else {
+        encode_with::<G, REST, false>(task)
+    }
+}
+fn encode_with<const G: usize, const REST: bool, const SWAP: bool>(task: super::hybrid::Task) -> super::hybrid::Encoded {
+    use super::hybrid::{encode_part, Done, Encoded, Sender, Task};
+    /// How many frames `encode_part` does when it has to: more while that goes on.
+    const SLOW: [usize; 2] = [32, 1024];
+    let Task { passes, coder, shape, weights, data, joint, exact } = task;
+    assert!(passes.len() <= 2 * G && G <= VECTORS && weights.is_none_or(|w| w.len() >= data.len()));
+    let mut sender = Sender::new(coder.clone(), exact);
+    let mut done = Done::default();
+    let mut code = CodeState::new(sender.coder.rate.usual_parts().0, joint);
+    let stride = 4 * G + 4;
+    let mut rows = [0i32; (4 * VECTORS + 4) * (ROWS + 8)];
+    let (mut at, mut slow) = (0, SLOW[0]);
+    while at < data.len() {
+        if !code.take(&mut sender) {
+            let end = data.len().min(at + slow);
+            slow = SLOW[1].min(2 * slow);
+            // SAFETY: every 64-bit ARM processor has NEON.
+            unsafe { encode_part::<Neon, 2, G>(passes, &mut sender, shape, weights.map(|w| &w[at..end]), &data[at..end], joint, &mut done) };
+            at = end;
+            continue;
+        }
+        slow = SLOW[0];
+        // As far as it goes in one stretch.
+        let start = at;
+        code.passes::<G>(passes, &mut rows);
+        (code.error, code.at_weight, code.step) = (shape.error, shape.at, shape.delta);
+        (code.crc, code.all) = (done.crc, done.most);
+        loop {
+            let end = data.len().min(at + ROWS);
+            let range = data[at..end].as_ptr_range();
+            (code.data, code.data_end) = (range.start, range.end);
+            code.curve = weights.map_or(std::ptr::null(), |w| w[at..end].as_ptr());
+            code.row = rows[8 * stride..].as_mut_ptr();
+            loop {
+                // SAFETY: there are as many rows as frames, eight before them, and the bytes of two parts of
+                // `hybrid::PART` frames.
+                unsafe { frames_with::<G, REST, SWAP>(&mut code) };
+                if code.waiting == 0 {
+                    break;
+                }
+                code.write(&mut sender);
+                if code.data == code.data_end {
+                    break;
+                }
+            }
+            let went = (code.data as usize - range.start as usize) / size_of::<[i32; 2]>();
+            at += went;
+            // The last eight rows to the front.
+            rows.copy_within(went * stride..(went + 8) * stride, 0);
+            code.save(&mut sender);
+            if at < end || at == data.len() {
+                break;
+            }
+        }
+        code.give_passes::<G>(passes, &rows, at - start);
+        code.give(&mut sender);
+        (shape.error, shape.at) = (code.error, code.at_weight);
+        done = Done { crc: code.crc, most: code.all };
+    }
+    sender.end();
+    *coder = sender.coder;
+    Encoded { words: sender.out.finish(), crc: done.crc, most: done.most }
 }
 
 /// `Entropy::write` for two channels, whose classes and medians are worked out together.

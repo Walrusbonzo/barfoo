@@ -75,6 +75,20 @@ impl Rate {
     fn usual(&self, n: usize) -> bool {
         self.by_level && self.balanced == (n == 2) && self.delta == [0; 2]
     }
+    /// For assembly, which only does the usual kind: the bitrates, the second channel's first, and the
+    /// levels.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    pub fn usual_parts(&self) -> ([i32; 2], [u32; 2]) {
+        ([self.at[1], self.at[0]].map(|at| (at >> 16) as i32), self.channels.map(|c| c.slow))
+    }
+    /// The levels again, and the second channel's limit in case its sample is still to come.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    pub fn set_usual(&mut self, slow: [u32; 2], limit: u32) {
+        for (c, slow) in self.channels.iter_mut().zip(slow) {
+            c.slow = slow;
+        }
+        self.channels[1].limit = limit;
+    }
     /// The next frame's limits. With `USUAL` it is known to be so.
     #[inline(always)]
     pub fn frame<const N: usize, const USUAL: bool>(&mut self) {
@@ -152,13 +166,25 @@ impl Shape {
     }
     /// Takes the noise's filter off `exact` samples, whose lossy ones are in `frames`.
     fn undo<const N: usize, const NEW: bool>(&mut self, frames: &[Frame], exact: &mut [Frame]) {
+        #[cfg(target_arch = "x86_64")]
+        if N == 2 && NEW && super::x86::avx2() {
+            // SAFETY: the processor has AVX2.
+            return unsafe { super::x86::unshape(self, frames, exact) };
+        }
         let mut s = self.clone();
         for (v, x) in frames.iter().zip(exact) {
-            for c in 0..N {
-                let weight = s.weight(c);
-                let (moved, whole) = Self::moved(weight, s.error[c], NEW);
-                s.error[c] = (if whole { moved } else { 0 }).wrapping_sub(x[c].wrapping_sub(v[c]));
-                x[c] = x[c].wrapping_sub(moved);
+            // Written out for each channel, as in `Reader::next`.
+            macro_rules! channel {
+                ($c:literal) => {
+                    let weight = s.weight($c);
+                    let (moved, whole) = Self::moved(weight, s.error[$c], NEW);
+                    s.error[$c] = (if whole { moved } else { 0 }).wrapping_sub(x[$c].wrapping_sub(v[$c]));
+                    x[$c] = x[$c].wrapping_sub(moved);
+                };
+            }
+            channel!(0);
+            if N == 2 {
+                channel!(1);
             }
         }
         *self = s;
@@ -166,7 +192,7 @@ impl Shape {
     /// Adds that to a sample of channel `c`. Its error is then complete with what a decoder will have
     /// added to it. `weight`: where it isn't a straight line.
     #[inline(always)]
-    fn add(&mut self, c: usize, weight: Option<i32>, v: i32) -> i32 {
+    pub fn add(&mut self, c: usize, weight: Option<i32>, v: i32) -> i32 {
         let weight = weight.unwrap_or_else(|| self.weight(c));
         let (moved, whole) = Self::moved(weight, self.error[c], true);
         let x = v.wrapping_add(moved);
@@ -177,9 +203,9 @@ impl Shape {
     #[inline(always)]
     pub fn moved(weight: i32, error: i32, new: bool) -> (i32, bool) {
         let x = apply(weight, error).wrapping_neg();
-        let whole = new & (weight < 0) & (x != 0);
+        let whole = new & (weight < 0);
         // Then always a little less, so that it dies away.
-        (x - (x >> 31 | 1) * (whole & (x == error)) as i32, whole)
+        (x - if whole & (x == error) { x.signum() } else { 0 }, whole)
     }
 }
 
@@ -197,7 +223,7 @@ impl Words<'_> {
         if super::x86::avx2() {
             #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
             unsafe fn compiled<const N: usize, const REST: bool>(w: &mut Words, rate: &mut Rate, rest: &mut Words, frames: &mut [Frame], missing: &mut [Frame]) -> Result<()> {
-                w.read_hybrid_kind::<N, REST>(rate, rest, frames, missing)
+                w.read_hybrid_kind::<N, REST, true>(rate, rest, frames, missing)
             }
             // SAFETY: the processor has what it is compiled for.
             return unsafe {
@@ -207,27 +233,61 @@ impl Words<'_> {
                 }
             };
         }
+        #[cfg(target_arch = "aarch64")]
+        if super::arm::neon() {
+            return match rest {
+                Some(rest) => self.read_hybrid_kind::<N, true, true>(rate, rest, frames, missing),
+                None => self.read_hybrid_kind::<N, false, true>(rate, &mut Self::none(), frames, missing),
+            };
+        }
         match rest {
-            Some(rest) => self.read_hybrid_kind::<N, true>(rate, rest, frames, missing),
-            None => self.read_hybrid_kind::<N, false>(rate, &mut Self::none(), frames, missing),
+            Some(rest) => self.read_hybrid_kind::<N, true, false>(rate, rest, frames, missing),
+            None => self.read_hybrid_kind::<N, false, false>(rate, &mut Self::none(), frames, missing),
         }
     }
     #[inline(always)]
-    fn read_hybrid_kind<const N: usize, const REST: bool>(&mut self, rate: &mut Rate, rest: &mut Words, frames: &mut [Frame], missing: &mut [Frame]) -> Result<()> {
+    fn read_hybrid_kind<const N: usize, const REST: bool, const FAST: bool>(&mut self, rate: &mut Rate, rest: &mut Words, frames: &mut [Frame], missing: &mut [Frame]) -> Result<()> {
         if rate.usual(N) {
-            self.read_hybrid_any::<N, REST, true>(rate, rest, frames, missing)
+            self.read_hybrid_any::<N, REST, true, FAST>(rate, rest, frames, missing)
         } else {
-            self.read_hybrid_any::<N, REST, false>(rate, rest, frames, missing)
+            self.read_hybrid_any::<N, REST, false, false>(rate, rest, frames, missing)
         }
     }
     #[inline(always)]
-    fn read_hybrid_any<const N: usize, const REST: bool, const USUAL: bool>(&mut self, rate: &mut Rate, rest: &mut Words, frames: &mut [Frame], missing: &mut [Frame]) -> Result<()> {
+    fn read_hybrid_any<const N: usize, const REST: bool, const USUAL: bool, const FAST: bool>(&mut self, rate: &mut Rate, rest: &mut Words, frames: &mut [Frame], missing: &mut [Frame]) -> Result<()> {
         // Everything in local variables, which the compiler can keep in registers.
         let (idle, up) = match self.held {
             None => (0, 0),
             Some(b) => (1 - b, b),
         };
         let mut r = Reader { w: Words { bytes: self.bytes, ..*self }, more: Words { bytes: rest.bytes, ..*rest }, rate: rate.clone(), idle, up };
+        let (mut frames, mut missing) = (frames, missing);
+        // How many samples of the next frame are there already.
+        let mut have = 0;
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        while USUAL && FAST && !frames.is_empty() {
+            #[cfg(target_arch = "x86_64")]
+            // SAFETY: `FAST` is only for processors that have what it needs.
+            let (done, samples) = unsafe { super::x86::hybrid_frames::<N, REST>(&mut r, frames, missing) };
+            #[cfg(target_arch = "aarch64")]
+            let (done, samples) = super::arm::hybrid_frames::<N, REST>(&mut r, frames, missing);
+            (frames, missing) = (&mut frames[done..], &mut missing[done..]);
+            // Whatever stopped it, and a few frames more so as not to come back for each.
+            let few = frames.len().min(8);
+            let (now, later) = frames.split_at_mut(few);
+            let (now_missing, later_missing) = missing.split_at_mut(few);
+            have = samples;
+            for (frame, missing) in now.iter_mut().zip(now_missing) {
+                if std::mem::take(&mut have) == 0 {
+                    (frame[0], missing[0]) = r.next::<0, N, REST, USUAL>()?;
+                }
+                if N == 2 {
+                    (frame[1], missing[1]) = r.next::<1, N, REST, USUAL>()?;
+                }
+            }
+            (frames, missing) = (later, later_missing);
+        }
+        let _ = have;
         for (frame, missing) in frames.iter_mut().zip(missing) {
             (frame[0], missing[0]) = r.next::<0, N, REST, USUAL>()?;
             if N == 2 {
@@ -261,13 +321,14 @@ impl Words<'_> {
 }
 
 /// Where the reading of a hybrid block is.
-struct Reader<'a, 'b> {
-    w: Words<'a>,
-    more: Words<'b>,
-    rate: Rate,
+pub(super) struct Reader<'a, 'b> {
+    pub w: Words<'a>,
+    /// The correction file's.
+    pub more: Words<'b>,
+    pub rate: Rate,
     /// As in `Words::read_any`: the next sample is of class 0, or its class is one higher.
-    idle: u32,
-    up: u32,
+    pub idle: u32,
+    pub up: u32,
 }
 impl Reader<'_, '_> {
     /// The next sample, of channel `C`, and what is missing from it. The channels each have code of
@@ -363,6 +424,10 @@ pub(super) fn unpack<const N: usize>(
     for start in (0..frames).step_by(BATCH) {
         let len = BATCH.min(frames - start);
         let (batch, exact) = (&mut buffer[..len], &mut missing[..len]);
+        if let Some(Rest { words: None, .. }) = rest {
+            // Nothing is missing, and nothing says so below.
+            exact.fill([0; 2]);
+        }
         words.read_hybrid::<N>(rate, rest.as_mut().and_then(|r| r.words.as_mut()), batch, exact)?;
         let add = |batch: &[[i32; 2]], exact: &mut [[i32; 2]]| {
             for (x, v) in exact.iter_mut().zip(batch) {
@@ -376,7 +441,9 @@ pub(super) fn unpack<const N: usize>(
             }
         } else {
             Pass::chain::<false>(passes, batch, N, None);
-            add(batch, exact);
+            if rest.is_some() {
+                add(batch, exact);
+            }
         }
         batch.iter_mut().for_each(joint);
         if let Some(rest) = &mut rest {
@@ -528,9 +595,9 @@ fn value(code: u32, max: u32) -> (u32, u32) {
 }
 
 #[derive(Clone, Default)]
-struct Coder {
-    medians: [[u32; 3]; 2],
-    rate: Rate,
+pub(super) struct Coder {
+    pub medians: [[u32; 3]; 2],
+    pub rate: Rate,
 }
 impl Coder {
     #[inline(always)]
@@ -584,8 +651,11 @@ pub(super) trait Lanes: Copy {
     unsafe fn or(self, o: Self) -> Self;
     /// Half of it where the mask is set.
     unsafe fn halve(self, mask: Self) -> Self;
-    /// The two channels exchanged where the mask is set.
-    unsafe fn swap(self, mask: Self) -> Self;
+    /// The two channels exchanged where the mask was set that `swapper` was given.
+    unsafe fn swap(self, swapper: Self) -> Self;
+    unsafe fn swapper(self) -> Self {
+        self
+    }
     /// `predict::apply` with a weight under 2^20.
     unsafe fn apply(self, weight: Self) -> Self;
     /// `self` with the sign of `a * b`, or 0 where either is 0.
@@ -593,6 +663,8 @@ pub(super) trait Lanes: Copy {
     unsafe fn clamp(self, most: Self) -> Self;
     /// Each pair and all after it added up, `after` being that for the vector after this one.
     unsafe fn sums(self, after: Self) -> Self;
+    /// All pairs added up, as the first one.
+    unsafe fn total(self) -> Self;
 }
 
 /// One pair, for any processor.
@@ -669,32 +741,40 @@ impl Lanes for Pair {
     unsafe fn sums(self, after: Self) -> Self {
         self.add(after)
     }
+    #[inline(always)]
+    unsafe fn total(self) -> Self {
+        self
+    }
 }
 
 /// The predictors of a block being encoded, side by side in `G` vectors. They only look at earlier
 /// frames, so what all of them expect of a frame is known at once, and one after another is only
 /// what they learn from it. With one channel the other lane of each pair stays 0.
-struct Bank<V, const G: usize> {
-    weights: [V; G],
-    delta: [V; G],
+pub(super) struct Bank<V, const G: usize> {
+    pub delta: [V; G],
     /// The most a weight can be, up or down.
-    most: [V; G],
-    /// Which predictors take the last frame once, and twice (both: three times).
-    once: [V; G],
-    twice: [V; G],
-    /// Which take it from the other channel, which take off the frame before it, and which halve the
-    /// outcome.
-    other: [V; G],
-    older: [V; G],
-    half: [V; G],
+    pub most: [V; G],
+    /// Which predictors begin with the last frame, and which of them take it from the other channel:
+    /// see `Lanes::swapper`.
+    pub near: [V; G],
+    pub other: [V; G],
+    /// Which add what it has risen by since the one before, and which only half of that.
+    pub slope: [V; G],
+    pub half: [V; G],
     /// Those that take a frame longer ago instead, and how long.
-    delays: [([V; G], usize); 7],
-    count: usize,
+    pub delays: [([V; G], usize); 7],
+    pub count: usize,
     /// The last eight frames, as each predictor was given them.
-    rows: [[V; G]; 8],
+    pub rows: [[V; G]; 8],
+}
+/// What of it one frame needs from the one before: apart, so that it stays in registers.
+pub(super) struct Moving<V, const G: usize> {
+    pub weights: [V; G],
+    pub last: [V; G],
+    pub older: [V; G],
 }
 /// What the predictors make of a frame.
-struct Expected<V, const G: usize> {
+pub(super) struct Expected<V, const G: usize> {
     seen: [V; G],
     /// What each takes off, and that with all that is taken off after it.
     taken: [V; G],
@@ -707,11 +787,11 @@ type Row = [i32; 2 * MOST_PASSES];
 impl<V: Lanes, const G: usize> Bank<V, G> {
     /// For up to `G * V::PAIRS` predictors.
     #[inline(always)]
-    unsafe fn new(passes: &[Pass], n: usize) -> Self {
+    pub(super) unsafe fn new(passes: &[Pass], n: usize) -> (Self, Moving<V, G>) {
         assert!(passes.len() <= G * V::PAIRS && G * V::PAIRS <= MOST_PASSES);
         let none: Row = [0; 2 * MOST_PASSES];
         let (mut weights, mut delta, mut most) = (none, none, [i32::MAX; 2 * MOST_PASSES]);
-        let (mut once, mut twice, mut other, mut older, mut half) = (none, none, none, none, none);
+        let (mut near, mut other, mut slope, mut half) = (none, none, none, none);
         let mut delays = [(none, 0); 7];
         let mut count = 0;
         let mut rows = [none; 8];
@@ -725,11 +805,13 @@ impl<V: Lanes, const G: usize> Bank<V, G> {
                         count = count.max(which + 1);
                         (delays[which].0[lane], delays[which].1) = (-1, term as usize);
                     }
-                    17 => (twice[lane], older[lane]) = (-1, -1),
-                    18 => (once[lane], twice[lane], older[lane], half[lane]) = (-1, -1, -1, -1),
-                    1 => once[lane] = -1,
+                    // Twice the last frame less the one before, and half of three times it less that: the
+                    // same for samples of up to 29 bits, and here they have 24 at most.
+                    17 => (near[lane], slope[lane]) = (-1, -1),
+                    18 => (near[lane], slope[lane], half[lane]) = (-1, -1, -1),
+                    1 => near[lane] = -1,
                     // -3: the only one of its kind that hybrid files are made with.
-                    _ => (once[lane], other[lane], most[lane]) = (-1, -1, 1024),
+                    _ => (near[lane], other[lane], most[lane]) = (-1, -1, 1024),
                 }
                 for back in 1..=super::wave::reach(term) {
                     rows[8 - back][lane] = p.sample(c, 0, back);
@@ -737,20 +819,21 @@ impl<V: Lanes, const G: usize> Bank<V, G> {
             }
         }
         let row = |r: &Row| -> [V; G] { std::array::from_fn(|g| V::load(r.as_ptr().add(2 * V::PAIRS * g))) };
-        Self {
-            weights: row(&weights), delta: row(&delta), most: row(&most), once: row(&once), twice: row(&twice), other: row(&other),
-            older: row(&older), half: row(&half), delays: delays.map(|(d, back)| (row(&d), back)), count, rows: rows.map(|r| row(&r)),
-        }
+        let bank = Self {
+            delta: row(&delta), most: row(&most), near: row(&near), other: row(&other).map(|m| m.swapper()), slope: row(&slope), half: row(&half),
+            delays: delays.map(|(d, back)| (row(&d), back)), count, rows: rows.map(|r| row(&r)),
+        };
+        (bank, Moving { weights: row(&weights), last: row(&rows[7]), older: row(&rows[6]) })
     }
     /// The predictors as they are after `frames`.
     #[inline(always)]
-    unsafe fn store(&self, passes: &mut [Pass], n: usize, frames: usize) {
+    pub(super) unsafe fn store(&self, moving: &Moving<V, G>, passes: &mut [Pass], n: usize, frames: usize) {
         let row = |v: &[V; G]| {
             let mut r: Row = [0; 2 * MOST_PASSES];
             v.iter().enumerate().for_each(|(g, v)| v.store(r.as_mut_ptr().add(2 * V::PAIRS * g)));
             r
         };
-        let (weights, rows) = (row(&self.weights), self.rows.each_ref().map(row));
+        let (weights, rows) = (row(&moving.weights), self.rows.each_ref().map(row));
         for (k, p) in passes.iter_mut().enumerate() {
             for (c, lane) in (2 * k..2 * k + n).enumerate() {
                 p.set_weight(c, weights[lane]);
@@ -760,63 +843,65 @@ impl<V: Lanes, const G: usize> Bank<V, G> {
             }
         }
     }
-    /// What the predictors expect of frame `i`, and that of them all together.
+    /// What the predictors expect of frame `i`, and that of them all together, as the first pair.
     #[inline(always)]
-    unsafe fn expect(&self, i: usize) -> (Expected<V, G>, (i32, i32)) {
+    pub(super) unsafe fn expect(&self, m: &Moving<V, G>, i: usize) -> (Expected<V, G>, V) {
         let none = V::pairs(0, 0);
         let mut e = Expected { seen: [none; G], taken: [none; G], sums: [none; G] };
-        let (last, older) = (&self.rows[(i + 7) & 7], &self.rows[(i + 6) & 7]);
-        for g in 0..G {
-            let last = last[g].swap(self.other[g]);
-            let twice = last.and(self.twice[g]);
-            e.seen[g] = last.and(self.once[g]).add(twice).add(twice).sub(older[g].and(self.older[g])).halve(self.half[g]);
-        }
+        // First what has long been known: the frame before is what this one may have to wait for.
         for (which, back) in &self.delays[..self.count] {
             let row = &self.rows[(i + 8 - back) & 7];
             for g in 0..G {
                 e.seen[g] = e.seen[g].or(row[g].and(which[g]));
             }
         }
+        let mut whole = none;
+        for g in 0..G {
+            let rise = m.last[g].sub(m.older[g]).and(self.slope[g]).halve(self.half[g]);
+            e.seen[g] = m.last[g].swap(self.other[g]).and(self.near[g]).add(rise).or(e.seen[g]);
+            e.taken[g] = e.seen[g].apply(m.weights[g]);
+            whole = if g == 0 { e.taken[g] } else { whole.add(e.taken[g]) };
+        }
         let mut after = none;
         for g in (0..G).rev() {
-            e.taken[g] = e.seen[g].apply(self.weights[g]);
             after = e.taken[g].sums(after);
             e.sums[g] = after;
         }
-        (e, after.first())
+        (e, whole.total())
     }
     /// Once it is known what a decoder will have for frame `i`: `left` is that after all of the
-    /// predictors.
+    /// predictors, in every pair.
     #[inline(always)]
-    unsafe fn learn(&mut self, i: usize, left: (i32, i32), e: &Expected<V, G>) {
-        let left = V::pairs(left.0, left.1);
+    pub(super) unsafe fn learn(&mut self, m: &mut Moving<V, G>, i: usize, left: V, e: &Expected<V, G>) {
         let row = &mut self.rows[i & 7];
         for g in 0..G {
             let given = left.add(e.sums[g]);
             let x = given.sub(e.taken[g]);
-            self.weights[g] = self.weights[g].add(self.delta[g].signed(x, e.seen[g])).clamp(self.most[g]);
+            m.weights[g] = m.weights[g].add(self.delta[g].signed(x, e.seen[g])).clamp(self.most[g]);
+            m.older[g] = m.last[g];
+            m.last[g] = given;
             row[g] = given;
         }
     }
 }
 
 /// What encoding a block gives.
-struct Encoded {
-    words: Vec<u8>,
+pub(super) struct Encoded {
+    pub words: Vec<u8>,
     /// The checksum, as a decoder will have it.
-    crc: u32,
+    pub crc: u32,
     /// All the residuals' bits together.
-    most: u32,
+    pub most: u32,
 }
 /// What `encode` works from.
-struct Task<'a> {
-    passes: &'a mut [Pass],
-    coder: &'a mut Coder,
-    shape: &'a mut Shape,
-    weights: Option<&'a [i16]>,
-    data: &'a [Frame],
-    joint: bool,
-    exact: Option<&'a mut Writer>,
+pub(super) struct Task<'a> {
+    pub passes: &'a mut [Pass],
+    pub coder: &'a mut Coder,
+    pub shape: &'a mut Shape,
+    pub weights: Option<&'a [i16]>,
+    pub data: &'a [Frame],
+    pub joint: bool,
+    pub exact: Option<&'a mut Writer>,
 }
 
 /// `$run`, for the numbers of predictors that WavPack's modes have.
@@ -839,7 +924,11 @@ fn encode<const N: usize>(task: Task) -> Encoded {
         use super::x86::Avx2;
         #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
         unsafe fn compiled<V: Lanes, const N: usize, const G: usize>(task: Task) -> Encoded {
-            encode_any::<V, N, G>(task)
+            match (N, task.exact.is_some()) {
+                (2, false) => super::x86::encode_two::<G, false>(task),
+                (2, true) => super::x86::encode_two::<G, true>(task),
+                _ => encode_any::<V, N, G>(task),
+            }
         }
         // SAFETY: the processor has what it is compiled for.
         return unsafe { each_number!(compiled, N, Avx2, task) };
@@ -847,19 +936,52 @@ fn encode<const N: usize>(task: Task) -> Encoded {
     #[cfg(target_arch = "aarch64")]
     if super::arm::neon() {
         use super::arm::Neon;
+        unsafe fn compiled<V: Lanes, const N: usize, const G: usize>(task: Task) -> Encoded {
+            match (N, task.exact.is_some()) {
+                (2, false) => super::arm::encode_two::<G, false>(task),
+                (2, true) => super::arm::encode_two::<G, true>(task),
+                _ => encode_any::<V, N, G>(task),
+            }
+        }
         // SAFETY: every 64-bit ARM processor has NEON.
-        return unsafe { each_number!(encode_any, N, Neon, task) };
+        return unsafe { each_number!(compiled, N, Neon, task) };
     }
     // SAFETY: `Pair` needs nothing of the processor.
     unsafe { each_number!(encode_any, N, Pair, task) }
 }
 #[inline(always)]
 unsafe fn encode_any<V: Lanes, const N: usize, const G: usize>(task: Task) -> Encoded {
-    let Task { passes, coder, shape, weights, data, joint, exact } = task;
-    let mut bank = Bank::<V, G>::new(passes, N);
+    let mut sender = Sender::new(task.coder.clone(), task.exact);
+    let mut done = Done::default();
+    encode_part::<V, N, G>(task.passes, &mut sender, task.shape, task.weights, task.data, task.joint, &mut done);
+    sender.end();
+    *task.coder = sender.coder;
+    Encoded { words: sender.out.finish(), crc: done.crc, most: done.most }
+}
+/// What `Encoded` has, on the way.
+pub(super) struct Done {
+    pub crc: u32,
+    pub most: u32,
+}
+impl Default for Done {
+    fn default() -> Self {
+        Self { crc: u32::MAX, most: 0 }
+    }
+}
+/// Encodes some of a block's frames, after which everything is as it was before the next one.
+#[inline(always)]
+pub(super) unsafe fn encode_part<V: Lanes, const N: usize, const G: usize>(
+    passes: &mut [Pass],
+    sender: &mut Sender,
+    shape: &mut Shape,
+    weights: Option<&[i16]>,
+    data: &[Frame],
+    joint: bool,
+    done: &mut Done,
+) {
+    let (mut bank, mut moving) = Bank::<V, G>::new(passes, N);
     let mut s = shape.clone();
-    let mut sender = Sender { coder: coder.clone(), out: Writer::default(), put: Put::default(), zeros: 0, bytes: [0; ROOM], rest: Codes { bits: 0, used: 0, at: 0, bytes: [0; PART * 2 * 4 + 16] }, exact };
-    let (mut crc, mut most) = (u32::MAX, 0);
+    let (mut crc, mut most) = (done.crc, done.most);
     let mut i = 0;
     for part in data.chunks(PART) {
         for frame in part {
@@ -874,7 +996,8 @@ unsafe fn encode_any<V: Lanes, const N: usize, const G: usize>(task: Task) -> En
                 one = one.wrapping_sub(two);
                 two = two.wrapping_add(one >> 1);
             }
-            let (expected, whole) = bank.expect(i);
+            let (expected, whole) = bank.expect(&moving, i);
+            let whole = whole.first();
             one = one.wrapping_sub(whole.0);
             two = two.wrapping_sub(whole.1);
             most |= (one ^ (one >> 31)) as u32 | (two ^ (two >> 31)) as u32;
@@ -883,7 +1006,7 @@ unsafe fn encode_any<V: Lanes, const N: usize, const G: usize>(task: Task) -> En
                 two = sender.send::<1, N>(two);
             }
             // The predictors only know what a decoder will.
-            bank.learn(i, (one, two), &expected);
+            bank.learn(&mut moving, i, V::pairs(one, two), &expected);
             one = one.wrapping_add(whole.0);
             two = two.wrapping_add(whole.1);
             if joint {
@@ -898,47 +1021,37 @@ unsafe fn encode_any<V: Lanes, const N: usize, const G: usize>(task: Task) -> En
             }
             i += 1;
         }
-        sender.put.save(&mut sender.out, &sender.bytes);
-        if let Some(exact) = &mut sender.exact {
-            sender.rest.save(exact);
-        }
+        sender.save();
     }
-    sender.put.end(&mut sender.out, &sender.bytes);
-    if sender.zeros != 0 {
-        sender.out.run(sender.zeros);
-    }
-    if let Some(exact) = sender.exact {
-        exact.put(sender.rest.bits as u32, sender.rest.used);
-    }
-    bank.store(passes, N, data.len());
+    bank.store(&moving, passes, N, data.len());
     passes.iter_mut().for_each(|p| p.rotate(data.len()));
-    (*shape, *coder) = (s, sender.coder);
-    Encoded { words: sender.out.finish(), crc, most }
+    *shape = s;
+    *done = Done { crc, most };
 }
 
 /// Frames that are written before their bytes are taken away, and the bytes they can take: 7 a
 /// sample, and 8 are written at a time.
-const PART: usize = 128;
+pub(super) const PART: usize = 128;
 const ROOM: usize = PART * 2 * 7 + 8;
 
 /// Where the writing of a hybrid block is.
-struct Sender<'a> {
-    coder: Coder,
-    out: Writer,
-    put: Put,
-    zeros: u32,
-    bytes: [u8; ROOM],
-    rest: Codes,
+pub(super) struct Sender<'a> {
+    pub coder: Coder,
+    pub out: Writer,
+    pub put: Put,
+    pub zeros: u32,
+    pub bytes: [u8; ROOM],
+    pub rest: Codes,
     exact: Option<&'a mut Writer>,
 }
 /// Codes for the correction file on their way there: fewer than eight bits, and the bytes before
 /// them.
-struct Codes {
-    bits: u64,
-    used: u32,
-    at: usize,
+pub(super) struct Codes {
+    pub bits: u64,
+    pub used: u32,
+    pub at: usize,
     /// For up to 32 bits a sample, and 8 bytes are written at a time.
-    bytes: [u8; PART * 2 * 4 + 16],
+    pub bytes: [u8; PART * 2 * 4 + 16],
 }
 impl Codes {
     #[inline(always)]
@@ -957,11 +1070,32 @@ impl Codes {
         self.at = 0;
     }
 }
-impl Sender<'_> {
+impl<'a> Sender<'a> {
+    pub fn new(coder: Coder, exact: Option<&'a mut Writer>) -> Self {
+        let rest = Codes { bits: 0, used: 0, at: 0, bytes: [0; PART * 2 * 4 + 16] };
+        Self { coder, out: Writer::default(), put: Put::default(), zeros: 0, bytes: [0; ROOM], rest, exact }
+    }
+    /// Takes the bytes away, after every `PART` frames.
+    pub fn save(&mut self) {
+        self.put.save(&mut self.out, &self.bytes);
+        if let Some(exact) = &mut self.exact {
+            self.rest.save(exact);
+        }
+    }
+    /// After the last frame.
+    pub fn end(&mut self) {
+        self.put.end(&mut self.out, &self.bytes);
+        if self.zeros != 0 {
+            self.out.run(self.zeros);
+        }
+        if let Some(exact) = &mut self.exact {
+            exact.put(self.rest.bits as u32, self.rest.used);
+        }
+    }
     /// Writes a sample of channel `C`, and what is missing from it to the correction file. Gives
     /// what a decoder will have.
     #[inline(always)]
-    fn send<const C: usize, const N: usize>(&mut self, x: i32) -> i32 {
+    pub(super) fn send<const C: usize, const N: usize>(&mut self, x: i32) -> i32 {
         let Self { coder, out, put, zeros, bytes, rest, exact } = self;
         if coder.medians[0][0] < 2 && coder.medians[1][0] < 2 && put.unary == 0 {
             if x == 0 {
@@ -1285,44 +1419,65 @@ mod tests {
         }
     }
 
-    /// The reader's quick version for the usual files does as the one for all.
+    /// The reader's quick versions for the usual files do as the one for all: from silence to the
+    /// loudest, from few bits to so many that all is exact, now and then with far larger samples.
     #[test]
     fn usual_files_as_all_others() {
+        fn check<const N: usize>(round: u32, next: &mut impl FnMut() -> u32) {
+            let size = 1 + round / 2 % 28;
+            let frames: Vec<Frame> = (0..900)
+                .map(|i| {
+                    let mut one = || {
+                        let size = if next() % 97 == 0 { (size + 6).min(28) } else { size };
+                        if i % 200 > 170 { 0 } else { (next() >> (31 - size)) as i32 - (1 << size >> 1) }
+                    };
+                    let first = one();
+                    [first, if N == 2 { one() } else { 0 }]
+                })
+                .collect();
+            let bits = if round % 7 == 0 { 16384 } else { 300 + next() % 1500 };
+            let mut coder = Coder { medians: [[0; 3]; 2], rate: Rate::new(N, bits, true, false) };
+            let begun = coder.rate.clone();
+            let mut exact = Writer::default();
+            let task = Task {
+                passes: &mut [], coder: &mut coder, shape: &mut Shape::default(), weights: None, data: &frames, joint: false, exact: Some(&mut exact),
+            };
+            let done = encode::<N>(task);
+            let [words, rest] = [done.words, exact.finish()].map(|mut w| {
+                w.extend([0xff; crate::wavpack::words::SLACK]);
+                w
+            });
+            let read = |usual: bool, with_rest: bool| {
+                let (mut got, mut missing) = (vec![[0; 2]; 900], vec![[0; 2]; 900]);
+                let mut w = Words::new(N, &[0; 12][..6 * N], &words).unwrap();
+                let mut r = Words::new(0, &[], &rest).unwrap();
+                let mut rate = begun.clone();
+                assert!(rate.usual(N));
+                // In parts, as it is used.
+                for (got, missing) in got.chunks_mut(400).zip(missing.chunks_mut(400)) {
+                    if usual {
+                        w.read_hybrid::<N>(&mut rate, with_rest.then_some(&mut r), got, missing).unwrap();
+                    } else if with_rest {
+                        w.read_hybrid_any::<N, true, false, false>(&mut rate, &mut r, got, missing).unwrap();
+                    } else {
+                        w.read_hybrid_any::<N, false, false, false>(&mut rate, &mut r, got, missing).unwrap();
+                    }
+                }
+                (got, missing, w.medians, w.held)
+            };
+            let (got, missing, ..) = read(true, true);
+            assert!(read(true, true) == read(false, true), "round {round}, {N} channels");
+            assert!(got.iter().zip(&missing).zip(&frames).all(|((a, b), c)| [a[0] + b[0], a[1] + b[1]] == *c), "round {round}, {N} channels");
+            let (a, b) = (read(true, false), read(false, false));
+            assert!((a.0, a.2, a.3) == (b.0, b.2, b.3), "round {round}, {N} channels, without the rest");
+        }
         let mut x = 9u32;
         let mut next = || {
             x = x.wrapping_mul(1664525).wrapping_add(1013904223);
             x >> 1
         };
-        for round in 0..200 {
-            let size = 1 + round % 28;
-            let frames: Vec<Frame> = (0..900).map(|i| [(); 2].map(|_| if i % 200 > 170 { 0 } else { (next() >> (31 - size)) as i32 - (1 << size >> 1) })).collect();
-            let bits = 300 + next() % 1500;
-            let mut coder = Coder { medians: [[0; 3]; 2], rate: Rate::new(2, bits, true, false) };
-            let begun = coder.rate.clone();
-            let mut exact = Writer::default();
-            let done = encode::<2>(Task {
-                passes: &mut [], coder: &mut coder, shape: &mut Shape::default(), weights: None, data: &frames, joint: false, exact: Some(&mut exact),
-            });
-            let [words, rest] = [done.words, exact.finish()].map(|mut w| {
-                w.extend([0xff; crate::wavpack::words::SLACK]);
-                w
-            });
-            let read = |usual: bool| {
-                let (mut got, mut missing) = (vec![[0; 2]; 900], vec![[0; 2]; 900]);
-                let mut w = Words::new(2, &[0; 12], &words).unwrap();
-                let mut r = Words::new(0, &[], &rest).unwrap();
-                let mut rate = begun.clone();
-                assert!(rate.usual(2));
-                if usual {
-                    w.read_hybrid::<2>(&mut rate, Some(&mut r), &mut got, &mut missing).unwrap();
-                } else {
-                    w.read_hybrid_any::<2, true, false>(&mut rate, &mut r, &mut got, &mut missing).unwrap();
-                }
-                (got, missing)
-            };
-            let (got, missing) = read(true);
-            assert!((&got, &missing) == { let b = read(false); (&b.0.clone(), &b.1.clone()) }, "round {round}");
-            assert!(got.iter().zip(&missing).zip(&frames).all(|((a, b), c)| [a[0] + b[0], a[1] + b[1]] == *c), "round {round}");
+        for round in 0..400 {
+            if round % 2 == 0 { check::<2>(round, &mut next) } else { check::<1>(round, &mut next) }
         }
     }
 }

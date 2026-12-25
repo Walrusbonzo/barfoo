@@ -80,19 +80,19 @@ Made-up music. FLAC and WavPack include the MD5. Zen 4 is a 7800X3D, A76 runs at
 
 Official `wavpack` with its assembly, Zen 4, 16-bit: encode 664 / 553 / 437 / 339 / 13, decode 1101 / 843 / 601 / 475.
 
-**Hybrid WavPack** (stereo, fast / normal / high / very high; 320 kbps at 16/44.1, 900 at 24/96; decoding without MD5; no assembly of its own)
+**Hybrid WavPack** (stereo, fast / normal / high / very high; 320 kbps at 16/44.1, 900 at 24/96; decoding without MD5)
 
 | 16/44.1 | Decode .wv | Decode with .wvc | Encode .wv | Encode both |
 |---|---|---|---|---|
-| Zen 4 | 774 / 718 / 629 / 596 → 957 / 873 / 750 / 711 | 535 / 506 / 456 / 438 → 705 / 653 / 578 / 551 | 342 / 281 / 215 / 167 → 580 / 521 / 471 / 425 | 248 / 214 / 163 / 135 → 466 / 428 / 384 / 352 |
-| A76 | 400 / 362 / 256 / 211 → 439 / 393 / 271 / 222 | 286 / 266 / 203 / 174 → 332 / 306 / 226 / 190 | 157 / 128 / 91 / 74 → 259 / 222 / 185 / 141 | 125 / 106 / 82 / 68 → 198 / 175 / 147 / 118 |
-| A55 | 114 / 98 / 78 / 64 → 137 / 113 / 88 / 70 | 86 / 76 / 64 / 54 → 102 / 89 / 72 / 60 | 38 / 30 / 22 / 17 → 74 / 57 / 44 / 31 | 32 / 26 / 20 / 16 → 56 / 46 / 36 / 27 |
+| Zen 4 | 774 / 718 / 629 / 596 → 1396 / 1222 / 1012 / 936 | 535 / 506 / 456 / 438 → 991 / 901 / 774 / 728 | 342 / 281 / 215 / 167 → 754 / 681 / 598 / 512 | 248 / 214 / 163 / 135 → 584 / 538 / 472 / 415 |
+| A76 | 400 / 362 / 256 / 211 → 646 / 552 / 338 / 265 | 286 / 266 / 203 / 174 → 445 / 398 / 272 / 223 | 157 / 128 / 91 / 74 → 327 / 282 / 225 / 181 | 125 / 106 / 82 / 68 → 241 / 215 / 175 / 147 |
+| A55 | 114 / 98 / 78 / 64 → 211 / 160 / 114 / 85 | 86 / 76 / 64 / 54 → 138 / 114 / 88 / 70 | 38 / 30 / 22 / 17 → 88 / 73 / 53 / 41 | 32 / 26 / 20 / 16 → 64 / 56 / 42 / 34 |
 
 | 24/96 | Decode .wv | Decode with .wvc | Encode .wv | Encode both |
 |---|---|---|---|---|
-| Zen 4 | 337 / 315 / 281 / 266 → 412 / 380 / 324 / 308 | 238 / 228 / 206 / 197 → 304 / 288 / 254 / 244 | 200 / 160 / 118 / 89 → 268 / 241 / 219 / 197 | 163 / 136 / 103 / 80 → 231 / 211 / 194 / 176 |
-| A76 | 174 / 159 / 113 / 94 → 187 / 169 / 119 / 98 | 123 / 116 / 90 / 78 → 136 / 127 / 97 / 83 | 100 / 76 / 55 / 43 → 128 / 108 / 89 / 67 | 77 / 62 / 48 / 38 → 97 / 85 / 74 / 58 |
-| A55 | 51 / 43 / 35 / 29 → 58 / 49 / 38 / 31 | 38 / 34 / 29 / 24 → 43 / 38 / 31 / 26 | 28 / 19 / 13 / 10 → 39 / 29 / 22 / 15 | 24 / 17 / 12 / 9 → 31 / 24 / 19 / 13 |
+| Zen 4 | 337 / 315 / 281 / 266 → 604 / 538 / 446 / 412 | 238 / 228 / 206 / 197 → 434 / 400 / 343 / 324 | 200 / 160 / 118 / 89 → 366 / 326 / 284 / 241 | 163 / 136 / 103 / 80 → 302 / 278 / 250 / 215 |
+| A76 | 174 / 159 / 113 / 94 → 278 / 241 / 150 / 118 | 123 / 116 / 90 / 78 → 180 / 165 / 117 / 97 | 100 / 76 / 55 / 43 → 170 / 144 / 113 / 89 | 77 / 62 / 48 / 38 → 119 / 106 / 89 / 74 |
+| A55 | 51 / 43 / 35 / 29 → 91 / 70 / 51 / 38 | 38 / 34 / 29 / 24 → 58 / 49 / 39 / 31 | 28 / 19 / 13 / 10 → 48 / 39 / 27 / 21 | 24 / 17 / 12 / 9 → 37 / 31 / 23 / 18 |
 
 **DSD in WavPack** (DSD64 stereo; official on Zen 4: decode 117 fast and 30 high, encode 215 and 31, without MD5)
 
@@ -177,9 +177,9 @@ Official `wavpack` with its assembly, Zen 4, 16-bit: encode 664 / 553 / 437 / 33
 | MD5 | FLAC's | Woven into the encoder's prediction loop | FLAC's assembly |
 | Checksums and memory | Eight values at a time; blocks' memory kept | Same | Same |
 | Extra mode | Likeliest presets trained eight at once | AVX2 | NEON on large cores |
-| Hybrid, words | State in registers, code for each channel, no branch on a bit | Compiled for AVX2 and BMI2 | Portable |
-| Hybrid, encoding | All predictors' work for a frame at once (`Bank` in [hybrid.rs](src/wavpack/hybrid.rs)) | Intrinsics, AVX2 | Intrinsics, NEON |
-| Hybrid, noise shaping | One division a frame, exact only near a rounding edge ([shaping.rs](src/wavpack/shaping.rs)) | Compiled for AVX2 | Portable |
+| Hybrid, reading words | State in registers, code for each channel, no branch on a bit | Assembly: one refill a frame, classes from vectors | Assembly, the vectors' work spread over the next sample |
+| Hybrid, encoding | All predictors' work for a frame at once (`Bank` in [hybrid.rs](src/wavpack/hybrid.rs)) | Whole frames in assembly, AVX2 (`frames_with`); mono in intrinsics | The same, NEON |
+| Hybrid, noise shaping | One division a frame, exact only near a rounding edge ([shaping.rs](src/wavpack/shaping.rs)) | Compiled for AVX2; taken off in vectors | Portable |
 | DSD fast, decoding | Pooled memory | Eight blocks, a lane each | Two blocks by turns, assembly |
 | DSD fast, encoding | One multiplication for a table's start and share | Two blocks by turns, assembly | The same, on small cores |
 | DSD high, decoding | Portable vector loop | Eight blocks, assembly, AVX2 or AVX-512 | Eight blocks, assembly |
@@ -191,6 +191,9 @@ Official `wavpack` with its assembly, Zen 4, 16-bit: encode 664 / 553 / 437 / 33
   `-b<kbps>`, with or without `-c`, again but for the total length. Each word waits for the one before, as its limit follows the level; decoding uses the lossless predictors.
 - Two values stored one by one and then loaded as a pair cost the hybrid loops up to half their time, and the compiler makes such loads by itself:
   hence `Level`, results passed by value, and `Lanes::pairs`. Look for it first when a change there makes them slow.
+- The hybrid assembly does whole frames: with only parts of one in it the compiler moves all vectors through memory around them. It leaves silence, very long
+  codes and the last bytes to the Rust loops; words of classes above 3 go to `Put` one frame at a time.
+- Rare paths of the hybrid assembly (exact samples, classes above 3, many steps) hardly come up in music at usual bitrates: test with 1024 kbps and more, too.
 - Where the .wvc is damaged or lacks a block, that block is lossy and noted as damage. A .wvc of another file is ignored.
 - The official decoder silences lossy blocks that are louder than their header says, which happens where music stops; barfoo plays them.
 - A .wv and its .wvc move, copy and are deleted together (`wavpack::existing_correction`). One with a .wvc never goes to a renderer as it is.
@@ -199,7 +202,7 @@ Official `wavpack` with its assembly, Zen 4, 16-bit: encode 664 / 553 / 437 / 33
 - A DSD track is listed as 8-bit at 352,800 Hz or more (`Track::is_dsd_wavpack`). The converter keeps DSD as DSD when the target is
   WavPack and bits, rate, channels and gain are left as they are ([src/dsdsrc.rs](src/dsdsrc.rs)); qualities above Normal take the high mode.
 - Tests: `vectors_do_as_the_loops_do`, `same_words`, `reference_presets`, `reference_hybrid`, `damaged_corrections`, `vectors_encode_as_pairs_do`, `nothing_lost_is_as_lossless`,
-  `weights_as_the_exact_ones`, `reference_dsd`, `dsd_together_as_one_by_one`,
+  `usual_files_as_all_others`, `weights_as_the_exact_ones`, `reference_dsd`, `dsd_together_as_one_by_one`,
   `dsd_encoders_agree`. Run ARM's on a large and a small core.
 - The order of ARM's DSD instructions comes from a search by a program: changing a line by hand easily costs 10%.
 - No gain, don't add: AVX-512 for `wave::fan` or the PCM decoder, MD5 woven in on ARM; for hybrid files a fixed number of halvings, vectors for noise moved
