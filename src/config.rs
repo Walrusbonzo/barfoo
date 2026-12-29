@@ -76,6 +76,9 @@ pub struct Settings {
     pub library: Vec<String>,
     /// ALSA device. Empty: the HDMI output whose ELD advertises the most capability.
     pub device: String,
+    /// CD-ROM drive: the keys a copy-protected DVD-Audio disc keeps come from the disc itself,
+    /// read through a drive while its image plays. Empty: /dev/cdrom, /dev/sr0 and /dev/dvd are tried.
+    pub cdrom: String,
     /// DLNA renderer name or model: the one last chosen as the output in the window. Empty: the first found.
     pub dlna_renderer: String,
     /// The renderers found by searching the network, each offered as an output.
@@ -106,6 +109,7 @@ impl Settings {
                 "library" if !v.is_empty() => s.library.push(v),
                 "device" => s.device = v,
                 "dlna_renderer" => s.dlna_renderer = v,
+                "cdrom" => s.cdrom = v,
                 "atmos" if crate::atmos::known(&v) => s.atmos = v,
                 "threaded" => s.one_thread = is_off(&v),
                 "dsd_rate" => s.dsd_rate = v.parse().ok().filter(|r| crate::convert::RATES.contains(r)).unwrap_or(0),
@@ -144,6 +148,9 @@ impl Settings {
         }
         if !self.dlna_renderer.is_empty() {
             t += &format!("dlna_renderer = {}\n", self.dlna_renderer);
+        }
+        if !self.cdrom.is_empty() {
+            t += &format!("cdrom = {}\n", self.cdrom);
         }
         if !self.atmos.is_empty() {
             t += &format!("atmos = {}\n", self.atmos);
@@ -290,6 +297,12 @@ pub fn device() -> String {
     crate::output::auto_device().unwrap_or_else(|| "default".to_string())
 }
 
+/// The CD-ROM drive the keys of a copy-protected DVD-Audio disc are read from (`cdrom`,
+/// BARFOO_CDROM). Empty, the default: the first of /dev/cdrom, /dev/sr0 and /dev/dvd that opens.
+pub fn cdrom() -> String {
+    overridden("BARFOO_CDROM").unwrap_or_else(|| settings().cdrom).trim().to_string()
+}
+
 /// DLNA renderer to use (`dlna_renderer`, BARFOO_RENDERER): matched against its name and model.
 /// Empty, the default, takes the first renderer found.
 pub fn dlna_renderer() -> String {
@@ -374,7 +387,7 @@ mod tests {
 
     #[test]
     fn settings_round_trip() {
-        let s = Settings { library: vec!["~/Music".into(), "/mnt/a b #2".into()], device: "hw:0,3".into(), dlna_renderer: "My Amp".into(), dlna_devices: vec![crate::dlna::Device { id: "uuid:1-2".into(), name: "My Amp = big | loud (X1)".into() }], dlna_names: vec![("uuid:1-2".into(), "Den | é = 1".into())], smb_logins: vec![("//nas/music".into(), "me".into(), "p | w = 2".into())], nfs_exports: vec!["//nas/srv/music".into()], atmos: "7.1.4".into(), one_thread: true, dsd_rate: 192000 };
+        let s = Settings { library: vec!["~/Music".into(), "/mnt/a b #2".into()], device: "hw:0,3".into(), dlna_renderer: "My Amp".into(), dlna_devices: vec![crate::dlna::Device { id: "uuid:1-2".into(), name: "My Amp = big | loud (X1)".into() }], dlna_names: vec![("uuid:1-2".into(), "Den | é = 1".into())], smb_logins: vec![("//nas/music".into(), "me".into(), "p | w = 2".into())], nfs_exports: vec!["//nas/srv/music".into()], atmos: "7.1.4".into(), one_thread: true, dsd_rate: 192000, cdrom: "".into() };
         assert_eq!(Settings::from_text(&s.to_text()), s);
         let odd = Settings { dlna_devices: vec![crate::dlna::Device { id: "a".into(), name: "b\ndevice = c".into() }], ..Default::default() };
         assert_eq!(Settings::from_text(&odd.to_text()).device, "");

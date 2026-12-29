@@ -30,10 +30,11 @@ durations.
 | Disc | What barfoo reads |
 |---|---|
 | **SACD** | Stereo and multichannel areas, plain DSD and DST-compressed. DST is decoded by barfoo's own decoder, ported from the reference implementation. |
-| **DVD-Audio** | MLP and LPCM titles from `AUDIO_TS`, including alternate mixes. |
+| **DVD-Audio** | MLP and LPCM titles from `AUDIO_TS`, including alternate mixes. A copy-protected disc's ISO plays too, with the original disc in a CD-ROM drive beside the machine for its keys. |
 | **Blu-ray** | ISO images and `BDMV` folders. barfoo finds the playlists that hold the music, uses chapters as songs, and handles each audio stream (TrueHD, DTS-HD MA, LPCM and more). |
 
-barfoo itself reads only unencrypted discs. For Blu-rays with AACS copy protection, libbluray uses
+barfoo itself reads unencrypted discs, except DVD-Audio ones with copy protection, whose keys
+come from the disc in a CD-ROM drive. For Blu-rays with AACS copy protection, libbluray uses
 [libaacs](https://www.videolan.org/developers/libaacs.html) if it is installed (on Windows, `libaacs.dll`
 beside `barfoo.exe`). barfoo doesn't include libaacs or any keys: libaacs needs a `KEYDB.cfg` of
 your own, and whether using it is legal depends on where you live. When a disc can't be read,

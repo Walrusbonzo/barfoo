@@ -335,6 +335,17 @@ pub fn open(ui: &Rc<Ui>, log: bool) {
     root.append(&device);
     root.append(&custom);
 
+    // A CD-ROM drive for copy-protected DVD-Audio discs.
+    root.append(&heading("CD-ROM drive"));
+    root.append(&note("A copy-protected DVD-Audio disc keeps its keys in a part only a CD-ROM drive can read. When the disc itself sits in the drive, its image can play from an ISO file. Empty: the first of /dev/cdrom, /dev/sr0 and /dev/dvd that opens. Linux only; a change is used from the next disc."));
+    if let Some(n) = override_note("BARFOO_CDROM") {
+        root.append(&n);
+    }
+    let cdrom = gtk::Entry::builder().placeholder_text("/dev/sr1, for instance").build();
+    cdrom.set_text(&current.cdrom);
+    cdrom.set_sensitive(!cfg!(windows));
+    root.append(&cdrom);
+
     // Dolby Atmos.
     root.append(&heading("Dolby Atmos"));
     root.append(&note("What Atmos in TrueHD is rendered for, by barfoo's own renderer: on every output, and when converting. Off plays the ordinary 5.1 or 7.1 channels of the same stream, bit for bit. HDMI passthrough leaves Atmos to the receiver either way. A change is used from the next track."));
@@ -452,7 +463,7 @@ pub fn open(ui: &Rc<Ui>, log: bool) {
             };
             let layout = (atmos.selected() as usize).checked_sub(1).map_or(String::new(), |i| crate::atmos::LAYOUTS[i].0.to_string());
             let rate = (dsd_rate.selected() as usize).checked_sub(1).map_or(0, |i| RATES[i]);
-            let s = Settings { library: folders.folders.borrow().clone(), device: dev, atmos: layout, one_thread: !threaded.is_active(), dsd_rate: rate, ..config::settings() };
+            let s = Settings { library: folders.folders.borrow().clone(), device: dev, cdrom: cdrom.text().trim().to_string(), atmos: layout, one_thread: !threaded.is_active(), dsd_rate: rate, ..config::settings() };
             match config::save(&s) {
                 Ok(()) => {
                     iso.save(&ui);

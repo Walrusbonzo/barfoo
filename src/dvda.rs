@@ -98,6 +98,9 @@ pub struct Title {
     pub rate: u32,
     pub bits: u8,
     pub assignment: u8,
+    /// Copy protection of the disc, found out at the MKB file: none, CPPM or CPRM. Keys come from
+    /// the disc itself, read through a CD-ROM drive while its image plays.
+    cps: crate::cpxm::Cpxm,
     /// AOB files of the title set as (absolute start sector, sector count).
     extents: Vec<(u64, u32)>,
 }
@@ -241,8 +244,17 @@ pub fn audio_ts_ifo(path: &str) -> Result<Vec<u8>> {
 }
 
 /// All titles that have audio in AOB files.
-pub fn open_disc(path: &str) -> Result<Vec<Title>> {
+pub(crate) fn open_disc(path: &str) -> Result<Vec<Title>> {
     let (mut f, files) = audio_ts(path)?;
+    // A copy-protected disc keeps its MKB file in the image, but its keys can only be got
+    // from the disc itself, read through a CD-ROM drive while its image plays.
+    let cps = match files.iter().find(|e| e.0 == "DVDAUDIO.MKB" || e.0 == "DVDAUDIO.BUP") {
+        None => crate::cpxm::Cpxm::none(),
+        Some(e) => {
+            let d = read_at(&mut f, e.1 as u64, (e.2 as usize).div_ceil(SECTOR).clamp(1, 256))?;
+            crate::cpxm::open(&d[..(e.2 as usize).min(d.len())], crate::config::cdrom())?
+        },
+    };
     let mut titles = Vec::new();
     for ts in 1..=99u32 {
         let Some(ifo) = files.iter().find(|e| e.0 == format!("ATS_{ts:02}_0.IFO")) else { break };
@@ -289,12 +301,13 @@ pub fn open_disc(path: &str) -> Result<Vec<Title>> {
                 continue;
             }
             let mut title =
-                Title { titleset: ts, title: n as u32 + 1, tracks, mlp: false, rate: 0, bits: 0, assignment: 0, extents: extents.clone() };
+                Title { titleset: ts, title: n as u32 + 1, tracks, mlp: false, rate: 0, bits: 0, assignment: 0, cps: cps.clone(), extents: extents.clone() };
             // Stream parameters come from the first audio packet of the title.
             let first = title.tracks[0].first_sector;
             for rel in first..first.saturating_add(64).min(title.total_sectors()) {
                 let Some(lsn) = title.locate(rel) else { break };
-                let s = read_at(&mut f, lsn, 1)?;
+                let mut s = read_at(&mut f, lsn, 1)?;
+                cps.decrypt(s.as_mut());
                 let Some(p) = parse_pack(&s) else { continue };
                 let info: Option<[u8; 4]> = if p.mlp {
                     p.data
@@ -474,7 +487,8 @@ impl Reader {
             let from = usize::try_from(lsn.checked_sub(first)?).ok()?.checked_mul(SECTOR)?;
             ahead.get(from..from.checked_add(SECTOR)?).map(<[u8]>::to_vec)
         };
-        if let Some(s) = held(&self.ahead, self.ahead_lsn) {
+        if let Some(mut s) = held(&self.ahead, self.ahead_lsn) {
+            self.title.cps.decrypt(s.as_mut());
             return Ok(Some(s));
         }
         self.ahead.clear();
@@ -484,8 +498,15 @@ impl Reader {
         // read before it still counts: only a sector that wasn't got is read alone, and fails.
         let _ = (&mut self.file).take(AHEAD_SECTORS * SECTOR as u64).read_to_end(&mut self.ahead);
         match held(&self.ahead, lsn) {
-            Some(s) => Ok(Some(s)),
-            None => Ok(Some(read_at(&mut self.file, lsn, 1)?)),
+            Some(mut s) => {
+                self.title.cps.decrypt(s.as_mut());
+                Ok(Some(s))
+            }
+            None => {
+                let mut s = read_at(&mut self.file, lsn, 1)?;
+                self.title.cps.decrypt(s.as_mut());
+                Ok(Some(s))
+            }
         }
     }
 
