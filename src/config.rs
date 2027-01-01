@@ -15,6 +15,7 @@ pub const BUFFER_MS: u32 = 500;
 /// Send AC3, E-AC3 (incl. Atmos), DTS, DTS-HD and TrueHD (incl. Atmos) to the amp as an
 /// untouched bitstream whenever the HDMI sink advertises the format; otherwise decode to PCM.
 /// false = always decode.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub const PASSTHROUGH: bool = true;
 
 /// TCP port barfoo serves tracks to the renderer on (must be reachable from the renderer).
@@ -36,10 +37,10 @@ pub const DSD_PCM_RATE: u32 = 176400;
 pub const DSD_GAIN_DB: f64 = 0.0;
 
 /// ALSA device for the System output: PipeWire's ALSA plugin, which hands the stream to
-/// PipeWire to convert for whatever the desktop's sink is. On Windows, its default
-/// device through its mixer (the device name "default" is the same one, used exclusively). On
+/// PipeWire to convert for whatever the desktop's sink is. On Windows and macOS, the default
+/// device through the system's mixer (the device name "default" is the same one, used exclusively). On
 /// Android, AAudio's shared stream.
-pub const PIPEWIRE_DEVICE: &str = if cfg!(windows) { "system" } else { "pipewire" };
+pub const PIPEWIRE_DEVICE: &str = if cfg!(any(windows, target_os = "macos")) { "system" } else { "pipewire" };
 
 /// Port of the remote-control API used by the companion app (advertised over mDNS).
 pub const REMOTE_PORT: u16 = 8974;
@@ -51,12 +52,12 @@ pub const AUDIO_EXTS: &[&str] = &[
     "mka", "tak", "wma", "mpc", "iso", "cue",
 ];
 
-/// A base folder: the XDG variable if set, else Windows' own, else `rest` in the home directory.
+/// A base folder: the XDG variable if set, else Windows' own, else `rest` in the home directory, or what macOS has for both.
 fn base_dir(xdg: &str, windows: &str, rest: &str) -> PathBuf {
     std::env::var_os(xdg)
         .or_else(|| std::env::var_os(windows).filter(|_| cfg!(windows)))
         .map(PathBuf::from)
-        .unwrap_or_else(|| home().join(rest))
+        .unwrap_or_else(|| home().join(if cfg!(target_os = "macos") { "Library/Application Support" } else { rest }))
 }
 
 fn config_home() -> PathBuf {

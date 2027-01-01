@@ -141,7 +141,7 @@ impl Gain {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Out {
     /// Exclusive, bit-perfect device with bitstream passthrough: the ALSA HDMI device, or
-    /// WASAPI exclusive mode on Windows.
+    /// WASAPI exclusive mode on Windows, or a device taken over on macOS (without passthrough).
     Hdmi,
     /// The system's sound server (PipeWire; shared mode on Windows; Android's mixer), which
     /// converts rate, channels and format for the sink.
@@ -166,9 +166,10 @@ impl Out {
 
     pub fn label(self) -> &'static str {
         match self {
-            Out::Hdmi if cfg!(windows) => "Exclusive (bit-perfect)",
+            Out::Hdmi if cfg!(any(windows, target_os = "macos")) => "Exclusive (bit-perfect)",
             Out::Hdmi => "HDMI (bit-perfect)",
             Out::PipeWire if cfg!(windows) => "System (Windows)",
+            Out::PipeWire if cfg!(target_os = "macos") => "System (macOS)",
             Out::PipeWire if cfg!(target_os = "android") => "System (Android)",
             Out::PipeWire => "System (PipeWire)",
             Out::Dlna => "DLNA amp",
@@ -1135,7 +1136,7 @@ impl Engine {
     /// from what was heard last. Not when that was only just done, but always where the output `moved` by itself.
     fn reopen(&mut self, moved: bool) -> bool {
         let lately = !moved && self.reopened.is_some_and(|t| t.elapsed() < Duration::from_secs(10));
-        let Some(fmt) = self.out.take().filter(|_| cfg!(windows) && !lately).map(|o| o.fmt.clone()) else { return false };
+        let Some(fmt) = self.out.take().filter(|_| cfg!(any(windows, target_os = "macos")) && !lately).map(|o| o.fmt.clone()) else { return false };
         if !moved {
             self.reopened = Some(Instant::now());
         }
@@ -1431,9 +1432,10 @@ impl Engine {
                     r => format!("DLNA {r}"),
                 },
                 Out::PipeWire if cfg!(windows) => "Windows (system output)".to_string(),
+                Out::PipeWire if cfg!(target_os = "macos") => "macOS (system output)".to_string(),
                 Out::PipeWire if cfg!(target_os = "android") => "Android (system output)".to_string(),
                 Out::PipeWire => "PipeWire (system output)".to_string(),
-                Out::Hdmi if cfg!(windows) => format!("{} (exclusive)", self.device),
+                Out::Hdmi if cfg!(any(windows, target_os = "macos")) => format!("{} (exclusive)", self.device),
                 Out::Hdmi if cfg!(target_os = "android") => self.device.clone(),
                 Out::Hdmi => format!("HDMI {}", self.device),
                 Out::Phone => "the phone running the barfoo app".to_string(),

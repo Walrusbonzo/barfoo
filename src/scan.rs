@@ -233,7 +233,7 @@ fn not_listed(at: &Path, e: &std::io::Error) {
 /// that makes no difference.
 fn same_file(p: &Path) -> PathBuf {
     let s = p.to_string_lossy();
-    if cfg!(windows) || crate::vfs::has_scheme(&s, "smb://") { s.to_lowercase().into() } else { p.into() }
+    if cfg!(any(windows, target_os = "macos")) || crate::vfs::has_scheme(&s, "smb://") { s.to_lowercase().into() } else { p.into() }
 }
 
 /// `paths` with the files that playlist files (.m3u) name in their place, and the disc a tag

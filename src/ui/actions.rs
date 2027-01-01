@@ -347,11 +347,23 @@ fn explorer(option: &str, path: &str) {
     }
 }
 
+/// Have macOS open a folder in Finder.
+#[cfg(target_os = "macos")]
+fn finder(args: &[&std::ffi::OsStr]) {
+    match std::process::Command::new("/usr/bin/open").args(args).spawn() {
+        // Waited for, or it stays as a zombie.
+        Ok(mut c) => drop(std::thread::Builder::new().spawn(move || c.wait())),
+        Err(e) => eprintln!("barfoo: can't start Finder: {e}"),
+    }
+}
+
 /// Open a folder in the file manager.
 pub fn show_folder(dir: &Path) {
     #[cfg(windows)]
     explorer("", &dir.to_string_lossy());
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    finder(&[dir.as_os_str()]);
+    #[cfg(not(any(windows, target_os = "macos")))]
     let _ = gio::AppInfo::launch_default_for_uri(&gio::File::for_path(dir).uri(), gio::AppLaunchContext::NONE);
 }
 
@@ -362,8 +374,15 @@ pub fn open_folder(ui: &Rc<Ui>) {
     explorer("/select,", &t.path);
 }
 
+/// Show the file in Finder, selected.
+#[cfg(target_os = "macos")]
+pub fn open_folder(ui: &Rc<Ui>) {
+    let Some(t) = selected(ui).into_iter().next() else { return };
+    finder(&["-R".as_ref(), t.path.as_ref()]);
+}
+
 /// Show the file in the file manager, selected (freedesktop FileManager1), or open its folder.
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn open_folder(ui: &Rc<Ui>) {
     let Some(t) = selected(ui).into_iter().next() else { return };
     let file = gio::File::for_path(&t.path);

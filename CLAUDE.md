@@ -793,6 +793,17 @@ format. This is the baseline: a change that makes any of it slower needs a reaso
 - `setup-deps.ps1` also builds a full `ffmpeg` program for the tests, into `barfoo-tests\` in the vcpkg folder; `-NoTests` leaves it out. Only `build.ps1 test` looks there, so it is never packaged.
 - A symbolic icon GTK doesn't bundle needs an SVG in `windows/icons`.
 
+## macOS
+
+- [src/output_mac.rs](src/output_mac.rs) stands in for [src/output.rs](src/output.rs): change their interface together. `Out::PipeWire` is shared. `Out::Hdmi` takes the device over and sets its rate and format;
+  samples pass Core Audio as floats, exact up to 24 bits. No passthrough.
+- `mac/setup-deps.sh` once, then `mac/build.sh` (`test` runs the tests). `BARFOO_ARCH=arm64` or `x86_64` builds for the other processor. `mac/package.sh` joins both apps to one installer.
+  [mac.yml](.github/workflows/mac.yml) does all this on GitHub.
+- `nothing_is_changed_on_the_way` needs the loopback device BlackHole (`BARFOO_LOOPBACK`, `--ignored`). Busy virtual Macs skip blocks: it tells these from changed samples.
+- GTK draws with Cairo (`GSK_RENDERER`): with OpenGL the window was black on virtual Macs.
+- The app is signed ad hoc only, so macOS asks before it runs for the first time.
+- Not tried: real devices, more than two channels, Blu-rays and DVDs.
+
 ## Android app ([android](android))
 
 **Phone output** (`Out::Phone`): the engine publishes each track (`Server::publish_phone`) and names it in `/api/state`; the app's

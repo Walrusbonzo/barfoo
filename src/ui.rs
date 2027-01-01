@@ -2142,6 +2142,11 @@ fn build(app: &gtk::Application, only: bool) -> Rc<Ui> {
         let ui = ui.clone();
         a.connect_activate(move |_, _| f(&ui));
         app.add_action(&a);
+        // macOS has the Command key for these.
+        #[cfg(target_os = "macos")]
+        let accel: Vec<String> = accel.iter().map(|a| a.replace("<Ctrl>", "<Meta>")).collect();
+        #[cfg(target_os = "macos")]
+        let accel: &[&str] = &accel.iter().map(String::as_str).collect::<Vec<_>>();
         app.set_accels_for_action(&format!("app.{name}"), accel);
     };
     action("add-files", &["<Ctrl>o"], Box::new(|ui| ui.pick(false)));
@@ -2394,7 +2399,7 @@ fn build(app: &gtk::Application, only: bool) -> Rc<Ui> {
 }
 
 const APP_ID: &str = "org.barfoo.Player";
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 const ICON: &str = include_str!("../assets/barfoo.svg");
 
 /// barfoo.exe itself has no console (`console`), but a copy of it marked as a command-line program gets
@@ -2412,7 +2417,7 @@ fn leave_console() {
 /// Put the icon and a launcher entry where the desktop looks for them. On Wayland a window's
 /// icon comes from the launcher entry matching its application id, so this is what makes the
 /// walrus show up in the task bar and window list.
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 fn install_desktop_entry() {
     let data = crate::config::data_dir();
     let Some(share) = data.parent() else { return };
@@ -2435,9 +2440,29 @@ fn install_desktop_entry() {
     }
 }
 
+/// Where GTK finds its settings and barfoo's icons, when barfoo runs from its app.
+#[cfg(target_os = "macos")]
+fn within_bundle() {
+    let share = std::env::current_exe().and_then(|e| e.canonicalize()).ok().and_then(|e| Some(e.parent()?.parent()?.join("Resources/share")));
+    let Some(share) = share.filter(|s| s.is_dir()) else { return };
+    // SAFETY: no other thread of barfoo's runs yet.
+    unsafe {
+        std::env::set_var("XDG_DATA_DIRS", &share);
+        std::env::set_var("GSETTINGS_SCHEMA_DIR", share.join("glib-2.0/schemas"));
+    }
+}
+
 /// Start the window with these files and folders added ("Open with"). When barfoo is running already,
 /// they go to that one, and its window comes forward.
 pub fn run(files: &[PathBuf]) {
+    #[cfg(target_os = "macos")]
+    within_bundle();
+    // Drawn with OpenGL, GTK's choice here, the window stayed black on Macs without a graphics card of their own (virtual ones).
+    #[cfg(target_os = "macos")]
+    if std::env::var_os("GSK_RENDERER").is_none() {
+        // SAFETY: no other thread of barfoo's runs yet.
+        unsafe { std::env::set_var("GSK_RENDERER", "cairo") };
+    }
     #[cfg(windows)]
     leave_console();
     #[cfg(windows)]
@@ -2456,10 +2481,13 @@ pub fn run(files: &[PathBuf]) {
     };
     #[cfg(windows)]
     let only = first.is_some();
+    // macOS starts an app only once, and hands over files by itself.
+    #[cfg(target_os = "macos")]
+    let (only, flags) = (true, gio::ApplicationFlags::NON_UNIQUE);
     // Elsewhere GTK sees to it that there is one.
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     let (only, flags) = (true, gio::ApplicationFlags::empty());
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     install_desktop_entry();
     let app = gtk::Application::builder().application_id(APP_ID).flags(flags | gio::ApplicationFlags::HANDLES_OPEN).build();
     // Launching barfoo again activates the running copy: bring its window forward rather than

@@ -74,6 +74,7 @@ mod httpd;
 mod applink;
 #[cfg_attr(windows, path = "output_windows.rs")]
 #[cfg_attr(target_os = "android", path = "output_android.rs")]
+#[cfg_attr(target_os = "macos", path = "output_mac.rs")]
 // The tests of the engine have a device of their own.
 #[cfg_attr(test, allow(dead_code))]
 mod output;
@@ -121,7 +122,7 @@ fn usage() {
          barfoo decode <paths...>    decode fully and print the PCM format and MD5\n\
          barfoo probe <file>         show stream info and tags\n\
          barfoo isoformats           find the formats of every disc image in the playlists\n\
-         barfoo devices              list the outputs (HDMI; on Windows, all of them)\n\
+         barfoo devices              list the outputs (HDMI; on Windows and macOS, all of them)\n\
          barfoo renderer             find the DLNA renderer and show its state\n\
          barfoo profile              play your music's formats on the DLNA renderer to learn what it supports\n\
          \x20                           (profile auto: without asking what you hear; again: from scratch;\n\

@@ -519,6 +519,7 @@ fn a_failed_seek_on_a_dvd_plays_on() {
 
 /// Packets read are freed.
 #[test]
+#[cfg_attr(target_os = "macos", ignore = "has no way to ask for the memory in use")]
 fn packets_do_not_pile_up() {
     // SAFETY: the counters of this process.
     #[cfg(windows)]

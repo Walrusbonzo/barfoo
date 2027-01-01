@@ -1045,7 +1045,7 @@ fn encode_dsd(dsd: &mut crate::dsdsrc::Dsd, s: &Settings, labels: Labels, tmp: &
 /// What a path is called in the set of those taken: where two that differ only in their letters' case are one file
 /// they have one name here.
 fn as_taken(path: &Path) -> PathBuf {
-    if cfg!(windows) { path.to_string_lossy().to_lowercase().into() } else { path.to_owned() }
+    if cfg!(any(windows, target_os = "macos")) { path.to_string_lossy().to_lowercase().into() } else { path.to_owned() }
 }
 
 /// What tells a file from all others, whatever it is called.

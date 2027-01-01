@@ -291,9 +291,11 @@ pub fn open(ui: &Rc<Ui>, log: bool) {
     let root = padded(8);
     let scroll = gtk::ScrolledWindow::builder().child(&root).hscrollbar_policy(gtk::PolicyType::Never).build();
     tabs.append_page(&scroll, Some(&gtk::Label::new(Some("Outputs"))));
-    root.append(&heading(if cfg!(windows) { "Exclusive output device" } else { "HDMI output device" }));
+    root.append(&heading(if cfg!(any(windows, target_os = "macos")) { "Exclusive output device" } else { "HDMI output device" }));
     root.append(&note(if cfg!(windows) {
         "The device barfoo takes over, bypassing the Windows mixer, when the output is Exclusive. A change is used the next time barfoo starts."
+    } else if cfg!(target_os = "macos") {
+        "The device barfoo takes over, bypassing the macOS mixer, when the output is Exclusive. A change is used the next time barfoo starts."
     } else {
         "The ALSA device barfoo plays to when the output is HDMI. A change is used the next time barfoo starts."
     }));
@@ -307,11 +309,13 @@ pub fn open(ui: &Rc<Ui>, log: bool) {
             (false, _) => format!("{}: nothing connected", p.device),
         });
     }
-    labels.push(if cfg!(windows) { "Other device…" } else { "Other ALSA device…" }.to_string());
+    labels.push(if cfg!(any(windows, target_os = "macos")) { "Other device…" } else { "Other ALSA device…" }.to_string());
     let other_index = labels.len() as u32 - 1;
     let device = drop_down(&labels);
     let custom = gtk::Entry::builder().placeholder_text(if cfg!(windows) {
         "Device name as Windows shows it, or default"
+    } else if cfg!(target_os = "macos") {
+        "Device name as macOS shows it, or default"
     } else {
         "ALSA device, for example hw:0,3 or hdmi:CARD=PCH,DEV=1"
     }).build();
