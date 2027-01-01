@@ -11,7 +11,6 @@ crc32fast = "1"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 rusqlite = "0.40"
 gtk4 = { version = "0.11", features = ["v4_12"], optional = true }
-walkdir = "2"
 anyhow = "1"
 libc = "0.2"
 md-5 = "0.10"
@@ -54,6 +53,8 @@ windows = { version = "0.101", features = [
 # Other programs' view of the tags that barfoo writes.
 lofty = "0.26.0"
 ogg_pager = "0.8"
+# Another listing of folders to compare with.
+walkdir = "2"
 
 [features]
 # Build with --no-default-features for a daemon-only binary that does not need GTK.

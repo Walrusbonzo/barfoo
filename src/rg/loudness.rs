@@ -53,17 +53,21 @@ pub struct Loudness {
     weights: Vec<f64>,
     groups: Vec<Group>,
     peak: u32,
+    #[cfg(target_arch = "x86_64")]
     wide: bool,
 }
 
 impl Loudness {
     pub fn new(rate: u32, weights: Vec<f64>) -> Self {
-        #[cfg(target_arch = "x86_64")]
-        let wide = is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma");
-        #[cfg(not(target_arch = "x86_64"))]
-        let wide = false;
         let groups = vec![Group::default(); weights.len().div_ceil(LANES)];
-        Loudness { weighting: Weighting::new(rate as f64), weights, groups, peak: 0, wide }
+        Loudness {
+            weighting: Weighting::new(rate as f64),
+            weights,
+            groups,
+            peak: 0,
+            #[cfg(target_arch = "x86_64")]
+            wide: is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma"),
+        }
     }
 
     /// Whole frames.
@@ -215,7 +219,12 @@ mod tests {
             let weights: Vec<f64> = (0..ch).map(|c| if c == 3 { 0.0 } else { 1.0 + c as f64 / 8.0 }).collect();
             let run = |wide: bool, cuts: &[usize]| {
                 let mut l = Loudness::new(8000, weights.clone());
-                l.wide &= wide;
+                #[cfg(target_arch = "x86_64")]
+                {
+                    l.wide &= wide;
+                }
+                #[cfg(not(target_arch = "x86_64"))]
+                let _ = wide;
                 let (mut at, mut sums) = (0, Vec::new());
                 for n in cuts.iter().cycle() {
                     let end = (at + n * ch).min(data.len());
