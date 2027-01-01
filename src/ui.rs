@@ -1115,7 +1115,7 @@ impl Ui {
         let add = gio::Menu::new();
         add.append(Some("Add file(s)…"), Some("app.add-files"));
         add.append(Some("Add folder(s)…"), Some("app.add-folder"));
-        add.append(Some("Open playlist file (.m3u, .xml)…"), Some("app.open-m3u"));
+        add.append(Some("Open playlist file (.m3u, .fpl, .xml)…"), Some("app.open-m3u"));
         add.append(Some("Clear playlist"), Some("app.clear"));
         add.append(Some("Clear playlist on close"), Some("app.clear-on-close"));
         if let Some(a) = self.action("clear-on-close") {
@@ -1388,9 +1388,10 @@ impl Ui {
     /// this one shows only playlist files.
     fn pick_m3u(self: &Rc<Self>) {
         let filter = gtk::FileFilter::new();
-        filter.set_name(Some("Playlist files (.m3u, .m3u8, .xml)"));
+        filter.set_name(Some("Playlist files (.m3u, .m3u8, .fpl, .xml)"));
         filter.add_suffix("m3u");
         filter.add_suffix("m3u8");
+        filter.add_suffix("fpl");
         filter.add_suffix("xml");
         let filters = gio::ListStore::new::<gtk::FileFilter>();
         filters.append(&filter);

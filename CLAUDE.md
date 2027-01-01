@@ -417,11 +417,15 @@ format. This is the baseline: a change that makes any of it slower needs a reaso
 - Pictures in a track's file go along (`pictures_of`), but not from disc images, nor to phones. WavPack holds one of each kind, FLAC none above 16 MB.
 - `titlefmt::sanitize` puts `_` before names that are devices on Windows.
 
-## Library ([src/scan.rs](src/scan.rs), [src/sort.rs](src/sort.rs), [src/m3u.rs](src/m3u.rs))
+## Library ([src/scan.rs](src/scan.rs), [src/sort.rs](src/sort.rs), [src/m3u.rs](src/m3u.rs), [src/fpl.rs](src/fpl.rs))
 
 - A file that can't be read when adding is named in the problem log, except cue sheets and macOS's `._` files (`stray`).
 - Folders are listed on several threads, but come out in the order of their names. Searches go through `track::Query`, made once for all tracks.
 - A line of a playlist that begins with `#` is a file only where that is there.
+- foobar2000's `.fpl` is undocumented: fpl.rs says what is known. It names tracks by a number in their file, which `fpl::choose` turns into barfoo's `subtrack`. An SACD's count the stereo area first, then the multichannel one, also where only
+  one area is in the playlist. For other discs the numbers aren't known: length and format decide, and what stays unclear is left out and reported. Chapters and cue sheets inside a file aren't read: the file is added whole.
+- `scan::wanted` gives files with the tracks picked in them, `scan::expand` only the files.
+- `BARFOO_FPL=<file> cargo test real_playlist -- --ignored --nocapture` compares a real one with what is added.
 
 ## FLAC ([src/flac](src/flac/mod.rs))
 

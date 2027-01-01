@@ -117,6 +117,8 @@ barfoo is developed and tested against a Sony TA-AN1000 integrated amplifier.
 ## Library and tagging
 
 - Opens `.m3u` and `.m3u8` playlist files: the files they name are added in their order.
+- Opens foobar2000's `.fpl` playlists in the same way, with the single tracks they name on SACD images and in cue sheets. Tracks
+  on other discs are found by their length and format. Barfoo doesn't write this format.
 - Opens the tag `.xml` beside a disc image too: drop it in, and the disc is added with its tags.
 - Playlists stored in SQLite. **Reload info from file(s)** reads changed files again in the background.
 - **Refresh playlist** reads every file of a playlist again and removes entries whose files are gone. Those on a drive

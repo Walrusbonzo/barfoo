@@ -12,6 +12,8 @@ pub struct List {
     pub missing: Vec<String>,
     /// Internet addresses, which barfoo doesn't play.
     pub streams: usize,
+    /// What only foobar2000 finds: in archives, on CDs and the like.
+    pub others: usize,
 }
 
 impl List {
@@ -25,10 +27,27 @@ impl List {
         if self.streams > 0 {
             parts.push(format!("{} internet stream(s) left out: barfoo plays files only", self.streams));
         }
+        if self.others > 0 {
+            parts.push(format!("{} track(s) left out that aren't files of their own, as in archives or on CDs", self.others));
+        }
         if parts.is_empty() && self.found.is_empty() {
             parts.push("the playlist file names no music".into());
         }
         (!parts.is_empty()).then(|| parts.join("; "))
+    }
+
+    /// Look for the files with these names, and note them as found or missing. Says for each whether it is there.
+    pub fn locate(&mut self, dir: &str, names: Vec<String>) -> Vec<bool> {
+        let found = locate_all(dir, &names);
+        let there = found.iter().map(Option::is_some).collect();
+        for (name, found) in names.into_iter().zip(found) {
+            match found {
+                Some(p) => self.found.push(p),
+                None if name.starts_with('#') => {}
+                None => self.missing.push(name),
+            }
+        }
+        there
     }
 }
 
@@ -114,13 +133,17 @@ fn locate(dir: &str, name: &str) -> Option<PathBuf> {
     at(name).or_else(|| (!cfg!(windows) && name.contains('\\')).then(|| at(&name.replace('\\', "/"))).flatten())
 }
 
+/// The folder a playlist file is in, with the separator at its end.
+pub fn folder(path: &str) -> &str {
+    match path.rfind(|c| c == '/' || (cfg!(windows) && c == '\\')) {
+        Some(i) => &path[..=i],
+        None => "",
+    }
+}
+
 /// Read a playlist file.
 pub fn read(path: &str) -> anyhow::Result<List> {
     let raw = crate::vfs::read_small(path)?;
-    let dir = match path.rfind(|c| c == '/' || (cfg!(windows) && c == '\\')) {
-        Some(i) => &path[..=i],
-        None => "",
-    };
     let mut list = List::default();
     let mut names = Vec::new();
     for line in text(&raw).split(['\r', '\n']) {
@@ -141,13 +164,7 @@ pub fn read(path: &str) -> anyhow::Result<List> {
         };
         names.push(name);
     }
-    for (name, found) in names.iter().zip(locate_all(dir, &names)) {
-        match found {
-            Some(p) => list.found.push(p),
-            None if name.starts_with('#') => {}
-            None => list.missing.push(name.clone()),
-        }
-    }
+    list.locate(folder(path), names);
     Ok(list)
 }
 

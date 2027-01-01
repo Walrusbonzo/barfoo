@@ -120,7 +120,7 @@ for f in [main] + glob.glob(libs + "/*"):
         oldest = max(oldest, tuple(map(int, v)))
 version = re.search(r'^version = "(.*)"', open(top + "/Cargo.toml").read(), re.M).group(1)
 plist = open(top + "/mac/Info.plist").read()
-for a, b in (("@VERSION@", version), ("@MINIMUM@", "%d.%d" % oldest), ("@EXTENSIONS@", "".join(f"<string>{e}</string>" for e in audio + ["m3u", "m3u8"]))):
+for a, b in (("@VERSION@", version), ("@MINIMUM@", "%d.%d" % oldest), ("@EXTENSIONS@", "".join(f"<string>{e}</string>" for e in audio + ["m3u", "m3u8", "fpl"]))):
     plist = plist.replace(a, b)
 open(contents + "/Info.plist", "w").write(plist)
 

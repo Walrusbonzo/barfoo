@@ -145,6 +145,7 @@ Section "barfoo (required)" SecMain
   !insertmacro TYPE ".mpc"
   !insertmacro TYPE ".m3u"
   !insertmacro TYPE ".m3u8"
+  !insertmacro TYPE ".fpl"
   System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, p 0, p 0)'
 
   CreateDirectory "$SMPROGRAMS\barfoo"

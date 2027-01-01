@@ -46,6 +46,7 @@ mod filecache;
 mod fit;
 mod flac;
 mod flacsrc;
+mod fpl;
 mod isoformat;
 mod m3u;
 mod readers;
@@ -627,7 +628,7 @@ fn profile_command(args: &[String]) {
 
 /// The tracks in files and folders, for the commands. It says which files can't be read, and why.
 fn tracks(paths: &[PathBuf]) -> Vec<track::Track> {
-    scan::expand(paths).iter().filter_map(|f| decode::probe(f).inspect_err(|e| eprintln!("{f}: {e:#}")).ok()).flatten().collect()
+    scan::wanted(paths).iter().filter_map(|w| w.probe().inspect_err(|e| eprintln!("{}: {e:#}", w.path)).ok()).flatten().collect()
 }
 
 fn play(paths: Vec<PathBuf>) {
