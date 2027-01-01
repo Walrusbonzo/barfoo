@@ -246,6 +246,23 @@ Two outputs play on the PC itself:
   formats, decoded to 32 bits, are cut to 24 when that is all the device takes.
 - **System (Windows)** goes through the Windows mixer, along with other programs' sound.
 
+### macOS
+
+For macOS 11 or later, on Apple silicon and Intel. It needs Rust, Xcode's command line tools and Python 3:
+
+```bash
+mac/setup-deps.sh   # once: GTK and others from conda-forge, and builds FFmpeg and libbluray, in /opt/barfoo-deps (BARFOO_DEPS)
+mac/build.sh        # dist/mac/barfoo.app, with everything it needs inside; "mac/build.sh test" runs the tests
+mac/package.sh <Apple silicon's barfoo.app> <Intel's barfoo.app>   # one .dmg for both
+```
+
+`BARFOO_ARCH=arm64` or `x86_64`, for both `setup-deps.sh` and `build.sh`, builds for the other kind of Mac. Without a Mac,
+GitHub builds the `.dmg`: **Actions > Mac > Run workflow**. The app isn't signed by a registered developer, so macOS asks
+before it opens for the first time.
+
+The outputs are **Exclusive (bit-perfect)**, which takes over the device and sets it to the music's own sample rate, exact up to
+24 bits and without bitstreams, and **System (macOS)**, through its mixer.
+
 ## Configuration
 
 Right-click a playlist and open **Settings…**:
@@ -257,7 +274,7 @@ Right-click a playlist and open **Settings…**:
   formats…** finds out what it plays. **Dolby Atmos** is chosen here too.
 - **Decode Problem Log** shows the damaged frames found during playback.
 
-Settings are kept in `~/.config/barfoo/config` (`%APPDATA%\barfoo\config` on Windows). For scripts and the headless daemon, the
+Settings are kept in `~/.config/barfoo/config` (`%APPDATA%\barfoo\config` on Windows, `~/Library/Application Support/barfoo/config` on macOS). For scripts and the headless daemon, the
 environment variables `BARFOO_LIBRARY` (folders separated by `:`, or `;` on Windows), `BARFOO_DEVICE`,
 `BARFOO_RENDERER` (the device's own name, not one given with **Rename…**) and `BARFOO_ATMOS` (a layout,
 such as `headphones` or `5.1.4`) override them. `BARFOO_OUTPUT` sets the daemon's output.
@@ -267,7 +284,7 @@ include passthrough on or off, the DLNA and remote-control ports, the maximum DL
 native DSD over DLNA and the DSD-to-PCM rate.
 
 Playlists and logs are stored in `$XDG_DATA_HOME/barfoo` (normally `~/.local/share/barfoo`,
-or `%LOCALAPPDATA%\barfoo` on Windows).
+`%LOCALAPPDATA%\barfoo` on Windows, or `~/Library/Application Support/barfoo` on macOS).
 
 ## Credits
 

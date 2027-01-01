@@ -79,7 +79,36 @@ fn foreign(s: &[u8], charset: u8) -> Option<String> {
     String::from_utf8(out).ok().filter(|_| !failed)
 }
 
-#[cfg(not(any(windows, all(target_os = "linux", target_env = "gnu"))))]
+/// (Not by iconv: another library of that name may be linked, whose functions are called otherwise.)
+#[cfg(target_os = "macos")]
+fn foreign(s: &[u8], charset: u8) -> Option<String> {
+    use std::ffi::c_void;
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        fn CFStringCreateWithBytes(with: *const c_void, from: *const u8, len: isize, set: u32, marked: u8) -> *const c_void;
+        fn CFStringGetCString(s: *const c_void, to: *mut u8, room: isize, set: u32) -> u8;
+        fn CFRelease(what: *const c_void);
+    }
+    const UTF8: u32 = 0x0800_0100;
+    // Windows' code pages 932, 949, 936 and 950.
+    let set = [0x420, 0x422, 0x421, 0x423][usize::from(charset).checked_sub(3).filter(|i| *i < 4)?];
+    // No character takes more than three bytes for each it has here, and a zero ends them.
+    let mut out = vec![0u8; 3 * s.len() + 1];
+    // SAFETY: both lengths are those of the slices, and the string is ours to release.
+    let done = unsafe {
+        let text = CFStringCreateWithBytes(std::ptr::null(), s.as_ptr(), s.len() as isize, set, 0);
+        if text.is_null() {
+            return None;
+        }
+        let done = CFStringGetCString(text, out.as_mut_ptr(), out.len() as isize, UTF8);
+        CFRelease(text);
+        done
+    };
+    out.truncate(out.iter().position(|b| *b == 0)?);
+    String::from_utf8(out).ok().filter(|_| done != 0)
+}
+
+#[cfg(not(any(windows, target_os = "macos", all(target_os = "linux", target_env = "gnu"))))]
 fn foreign(_: &[u8], _: u8) -> Option<String> {
     None
 }
@@ -1048,7 +1077,7 @@ mod tests {
         assert_eq!(text(b"..Caf\xe9 \0x", 2, 2), "Caf\u{e9}");
         assert_eq!(text("..Caf\u{e9}\0".as_bytes(), 2, 3), "Caf\u{e9}");
         assert_eq!((text(b"..", 0, 1), text(b"..", 2, 1), text(b"..x", 2, 0)), (String::new(), String::new(), "x".into()));
-        if cfg!(any(windows, all(target_os = "linux", target_env = "gnu"))) {
+        if cfg!(any(windows, target_os = "macos", all(target_os = "linux", target_env = "gnu"))) {
             for (set, stored, is) in [(3, &b"..\x83W\x83\x83\x83Y\0"[..], "\u{30b8}\u{30e3}\u{30ba}"), (4, b"..\xb0\xa1\0", "\u{ac00}"), (5, b"..\xd6\xd0\0", "\u{4e2d}"), (6, b"..\xa4\xa4\0", "\u{4e2d}")] {
                 assert_eq!(text(stored, 2, set), is);
             }

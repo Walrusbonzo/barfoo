@@ -94,6 +94,15 @@ pub fn host_name() -> String {
     if cfg!(windows) {
         return std::env::var("COMPUTERNAME").unwrap_or_else(|_| "barfoo".into());
     }
+    #[cfg(target_os = "macos")]
+    {
+        let mut name = [0u8; 256];
+        // SAFETY: there is room for as many bytes, and the last one stays 0.
+        if unsafe { libc::gethostname(name.as_mut_ptr().cast(), name.len() - 1) } == 0 {
+            let name = String::from_utf8_lossy(&name[..name.iter().position(|b| *b == 0).unwrap_or(0)]).into_owned();
+            return name.strip_suffix(".local").unwrap_or(&name).to_string();
+        }
+    }
     std::fs::read_to_string("/proc/sys/kernel/hostname").map(|s| s.trim().to_string()).unwrap_or_else(|_| "barfoo".into())
 }
 

@@ -6,7 +6,7 @@
 #![cfg_attr(not(feature = "gui"), allow(dead_code))]
 
 use crate::track::{leading_number, Track};
-#[cfg(any(test, windows))]
+#[cfg(any(test, windows, target_os = "macos"))]
 use std::cmp::Ordering;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -25,7 +25,7 @@ pub enum Key {
 }
 
 /// Compare text the way people expect: ignoring case, numbers by value ("2" before "10").
-#[cfg(any(test, windows))]
+#[cfg(any(test, windows, target_os = "macos"))]
 pub fn natural(a: &str, b: &str) -> Ordering {
     let (mut a, mut b) = (a.chars().peekable(), b.chars().peekable());
     loop {

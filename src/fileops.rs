@@ -73,8 +73,8 @@ pub fn plan(items: &[(Track, titlefmt::Fields)], op: Op, folder: Option<&Path>, 
     let mut taken = std::collections::HashSet::new();
     for s in steps.iter_mut() {
         if let Ok(d) = &s.dst {
-            // On Windows capitals make no difference.
-            if !taken.insert(if cfg!(windows) { d.to_string_lossy().to_lowercase().into() } else { d.clone() }) {
+            // On Windows and macOS capitals make no difference.
+            if !taken.insert(if cfg!(any(windows, target_os = "macos")) { d.to_string_lossy().to_lowercase().into() } else { d.clone() }) {
                 s.dst = Err(format!("another selected file is also going to {}", d.display()));
             }
         }
@@ -236,9 +236,18 @@ pub fn plan_names(items: &[(Track, titlefmt::Fields)], pattern: &str, disc_patte
         .collect()
 }
 
-/// Windows finds a file by any spelling of its name, so a new one can seem to be there already.
+/// Windows and macOS find a file by any spelling of its name, so a new one can seem to be there already.
 fn same_but_case(a: &Path, b: &Path) -> bool {
-    cfg!(windows) && a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
+    // A disk of macOS' may tell capitals apart all the same: then the other one is another file.
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let number = |p: &Path| std::fs::symlink_metadata(p).ok().map(|m| (m.dev(), m.ino()));
+        if number(b).is_some_and(|n| number(a) != Some(n)) {
+            return false;
+        }
+    }
+    cfg!(any(windows, target_os = "macos")) && a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
 }
 
 /// Rename a file within its folder, and with it the XML that holds its tags. Never copies.
@@ -458,7 +467,7 @@ mod tests {
             (t, titlefmt::Fields::from([("title".to_string(), title.to_string())]))
         };
         assert!(plan(&[item("other.wv", "track")], Op::Rename, None, "%title%")[0].dst.is_err());
-        if cfg!(windows) {
+        if cfg!(any(windows, target_os = "macos")) {
             assert!(plan(&[item("other.wv", "TRACK")], Op::Rename, None, "%title%")[0].dst.is_err());
             assert!(plan(&[item("track.wv", "Track")], Op::Copy, None, "%title%")[0].dst.is_err());
             assert!(plan(&[item("track.wv", "New"), item("other.wv", "NEW")], Op::Rename, None, "%title%")[1].dst.is_err());
@@ -469,7 +478,7 @@ mod tests {
         names.sort();
         assert_eq!(names, ["Track.wv", "Track.wvc", "other.wv"]);
         // A link whose name differs from the file's only in capitals doesn't take the file's place.
-        #[cfg(unix)]
+        #[cfg(all(unix, not(target_os = "macos")))]
         {
             std::os::unix::fs::symlink(root.join("other.wv"), root.join("Other.wv")).unwrap();
             assert!(plan(&[item("Other.wv", "other")], Op::Rename, None, "%title%")[0].dst.is_err());
