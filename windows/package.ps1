@@ -1,4 +1,4 @@
-# Packs barfoo into dist\barfoo-windows-x64.7z, with everything it needs to run on a PC
+# Packs barfoo into dist\barfoo-<version>-windows-x64.7z, with everything it needs to run on a PC
 # without developer tools. Run windows\build.ps1 first. -Apk adds the Android app. Stops if a
 # file holds the path of somebody's own folder.
 
@@ -67,7 +67,9 @@ $found = foreach ($f in Get-ChildItem -Recurse -File $look) {
 }
 if ($found) { throw "Personal paths found, nothing packed:`n$(($found | Sort-Object -Unique) -join "`n")" }
 
-$archive = "$repo\dist\barfoo-windows-x64.7z"
+$version = [regex]::Match([IO.File]::ReadAllText("$repo\Cargo.toml"), '(?m)^version = "([^"]+)"').Groups[1].Value
+if (-not $version) { throw 'No version in Cargo.toml.' }
+$archive = "$repo\dist\barfoo-$version-windows-x64.7z"
 if (Test-Path $archive) { Remove-Item $archive }
 & $7z a -t7z -mx=9 $archive $out | Out-Null
 if ($LASTEXITCODE -ne 0) { throw '7-Zip failed.' }

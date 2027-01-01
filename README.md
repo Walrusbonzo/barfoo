@@ -232,7 +232,7 @@ with `VCPKG_ROOT` set. In PowerShell:
 ```powershell
 windows\setup-deps.ps1   # once, and slow: builds FFmpeg, libbluray and GTK into barfoo\ in the vcpkg folder, and an ffmpeg for the tests (-NoTests: without)
 windows\build.ps1        # target\release\barfoo.exe, with everything it needs beside it
-windows\package.ps1      # packs it all into dist\barfoo-windows-x64.7z (-Apk adds the Android app)
+windows\package.ps1      # packs it all into dist\barfoo-<version>-windows-x64.7z (-Apk adds the Android app)
 ```
 
 `windows\build-native.ps1` builds for your own processor instead, into `target\native\release`. That program
