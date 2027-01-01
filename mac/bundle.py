@@ -38,6 +38,12 @@ shutil.copy(program, main)
 
 # The libraries, by the names they are asked for, each beside the others.
 waiting, copied = [(os.path.abspath(program), main)], {}
+# gdk-pixbuf reads BMP covers with a module, which it finds by a list (`within_bundle` in ui.rs names it).
+bmp = "libpixbufloader-bmp.so"
+copied[bmp] = f"{env}/lib/gdk-pixbuf-2.0/2.10.0/loaders/{bmp}"
+shutil.copy(copied[bmp], f"{libs}/{bmp}")
+os.chmod(f"{libs}/{bmp}", 0o755)
+waiting.append((copied[bmp], f"{libs}/{bmp}"))
 while waiting:
     original, copy = waiting.pop()
     for name in needs(original):
@@ -54,6 +60,16 @@ while waiting:
     # No way back to where it was built.
     for path in re.findall(r"cmd LC_RPATH\n.*\n\s*path (.*) \(offset", run("otool", "-l", copy)):
         run("install_name_tool", "-delete_rpath", path, copy)
+
+# As gdk-pixbuf-query-loaders writes it, which may not run here. The path begins at Contents.
+open(share + "/loaders.cache", "w").write(f"""\
+"Frameworks/{bmp}"
+"bmp" 5 "gdk-pixbuf" "BMP" "LGPL"
+"image/bmp" "image/x-bmp" "image/x-MS-bmp" ""
+"bmp" ""
+"BM" "" 100
+
+""")
 
 # What GTK reads, and the icons it doesn't have.
 os.makedirs(share + "/glib-2.0")

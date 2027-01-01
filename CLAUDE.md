@@ -796,7 +796,10 @@ format. This is the baseline: a change that makes any of it slower needs a reaso
 ## macOS
 
 - [src/output_mac.rs](src/output_mac.rs) stands in for [src/output.rs](src/output.rs): change their interface together. `Out::PipeWire` is shared. `Out::Hdmi` takes the device over and sets its rate and format;
-  samples pass Core Audio as floats, exact up to 24 bits. No passthrough.
+  samples pass Core Audio as floats, exact up to 24 bits. No passthrough. A device gets its old format back when it is let go of, but not between two tracks (`followed`). It may have several streams, each with
+  formats of its own (`plan`).
+- A second barfoo gives its files to the first, as on Windows ([src/ui/handover.rs](src/ui/handover.rs)): macOS sees to that only for what Finder opens.
+- gdk-pixbuf reads BMP with a module, which `mac/bundle.py` packs with a list of its own (`loaders.cache`).
 - `mac/setup-deps.sh` once, then `mac/build.sh` (`test` runs the tests). `BARFOO_ARCH=arm64` or `x86_64` builds for the other processor. `mac/package.sh` joins both apps to one installer.
   [mac.yml](.github/workflows/mac.yml) does all this on GitHub.
 - `nothing_is_changed_on_the_way` needs the loopback device BlackHole (`BARFOO_LOOPBACK`, `--ignored`). Busy virtual Macs skip blocks: it tells these from changed samples.

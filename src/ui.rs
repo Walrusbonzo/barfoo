@@ -21,7 +21,7 @@ mod actions;
 mod artview;
 mod changes;
 mod channels;
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 mod handover;
 mod search;
 mod dialogs;
@@ -2440,7 +2440,7 @@ fn install_desktop_entry() {
     }
 }
 
-/// Where GTK finds its settings and barfoo's icons, when barfoo runs from its app.
+/// Where GTK finds its settings, barfoo's icons and what reads BMP pictures, when barfoo runs from its app.
 #[cfg(target_os = "macos")]
 fn within_bundle() {
     let share = std::env::current_exe().and_then(|e| e.canonicalize()).ok().and_then(|e| Some(e.parent()?.parent()?.join("Resources/share")));
@@ -2449,6 +2449,7 @@ fn within_bundle() {
     unsafe {
         std::env::set_var("XDG_DATA_DIRS", &share);
         std::env::set_var("GSETTINGS_SCHEMA_DIR", share.join("glib-2.0/schemas"));
+        std::env::set_var("GDK_PIXBUF_MODULE_FILE", share.join("loaders.cache"));
     }
 }
 
@@ -2465,11 +2466,11 @@ pub fn run(files: &[PathBuf]) {
     }
     #[cfg(windows)]
     leave_console();
+    // The program just started may come to the front: pass that on to the one running.
     #[cfg(windows)]
+    let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(windows::Win32::UI::WindowsAndMessaging::ASFW_ANY) };
+    #[cfg(any(windows, target_os = "macos"))]
     let (first, flags) = {
-        use windows::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, ASFW_ANY};
-        // The program just started may come to the front: pass that on to the one running.
-        let _ = unsafe { AllowSetForegroundWindow(ASFW_ANY) };
         match handover::begin(&crate::config::data_dir(), files, Duration::from_secs(30)) {
             Ok(Some(first)) => (Some(first), gio::ApplicationFlags::NON_UNIQUE),
             Ok(None) => return,
@@ -2479,11 +2480,8 @@ pub fn run(files: &[PathBuf]) {
             }
         }
     };
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     let only = first.is_some();
-    // macOS starts an app only once, and hands over files by itself.
-    #[cfg(target_os = "macos")]
-    let (only, flags) = (true, gio::ApplicationFlags::NON_UNIQUE);
     // Elsewhere GTK sees to it that there is one.
     #[cfg(not(any(windows, target_os = "macos")))]
     let (only, flags) = (true, gio::ApplicationFlags::empty());
@@ -2517,8 +2515,8 @@ pub fn run(files: &[PathBuf]) {
     app.connect_open(move |app, files, _| {
         show(app).add_paths(files.iter().filter_map(|f| f.path()).collect());
     });
-    // Windows: with the files of the others that are being opened just now.
-    #[cfg(windows)]
+    // Windows and macOS: with the files of the others that are being opened just now.
+    #[cfg(any(windows, target_os = "macos"))]
     let files: &[PathBuf] = {
         let mut arriving = handover::Arriving::new(files);
         let shown = shown.clone();

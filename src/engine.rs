@@ -1272,6 +1272,11 @@ impl Engine {
                     self.out.as_mut().unwrap().flush();
                 }
             } else {
+                // macOS' devices get their old format back once barfoo is done with them, not between tracks.
+                #[cfg(all(target_os = "macos", not(test)))]
+                if let Some(o) = self.out.as_mut() {
+                    o.followed();
+                }
                 self.close(discard);
                 match DeviceOut::open(&self.device, &want, self.buffer_ms) {
                     Ok(o) => self.out = Some(o),

@@ -11,6 +11,7 @@ use crate::decode::PcmFormat;
 use anyhow::{anyhow, bail, Result};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 type Id = u32;
@@ -175,12 +176,17 @@ fn name(dev: Id) -> Option<String> {
     (done != 0 && end > 0).then(|| String::from_utf8_lossy(&text[..end]).into_owned())
 }
 
-/// The channels a device plays, in all its streams.
-fn channels_of(dev: Id) -> usize {
+/// The channels of each of a device's streams.
+fn widths(dev: Id) -> Vec<usize> {
     // An AudioBufferList, as 32-bit words: the number of buffers, a gap, then four words for each, its channels first.
     let words: Vec<u32> = list(dev, b"slay", OUTPUT);
     let n = words.first().map_or(0, |n| *n as usize);
-    (0..n).filter_map(|i| words.get(2 + i * 4)).sum::<u32>() as usize
+    (0..n).filter_map(|i| words.get(2 + i * 4)).map(|n| *n as usize).collect()
+}
+
+/// The channels a device plays, in all its streams.
+fn channels_of(dev: Id) -> usize {
+    widths(dev).iter().sum()
 }
 
 fn outputs() -> Vec<Id> {
@@ -217,8 +223,23 @@ fn speaker(label: u32, rear: bool) -> i32 {
     }
 }
 
-/// The speaker at each of a device's channels.
-fn speakers_of(dev: Id, channels: usize) -> Vec<i32> {
+/// The two channels that stereo is to come from, as chosen in Audio MIDI Setup, counted from 1.
+fn pair_of(dev: Id) -> Vec<u32> {
+    list(dev, b"dch2", OUTPUT)
+}
+
+/// The speakers of so many channels when only `pair` is in use. Where that names none of them: the usual ones.
+fn stereo(pair: &[u32], channels: usize) -> Vec<i32> {
+    match *pair {
+        [l, r] if l != r && [l, r].iter().all(|c| (1..=channels).contains(&(*c as usize))) => {
+            (1..=channels as u32).map(|c| if c == l { 0 } else if c == r { 1 } else { -1 }).collect()
+        }
+        _ => usual(channels),
+    }
+}
+
+/// The speaker at each of a device's channels, for a source of `source` channels.
+fn speakers_of(dev: Id, channels: usize, source: usize) -> Vec<i32> {
     // An AudioChannelLayout: a tag, a mask, a number, and five words for each channel, its label first.
     let words: Vec<u32> = list(dev, b"srnd", OUTPUT);
     let ids: Vec<i32> = match words[..] {
@@ -233,7 +254,7 @@ fn speakers_of(dev: Id, channels: usize) -> Vec<i32> {
     if ids.len() == channels && ids.contains(&0) && ids.contains(&1) {
         return ids;
     }
-    usual(channels)
+    if source <= 2 { stereo(&pair_of(dev), channels) } else { usual(channels) }
 }
 
 /// The usual speakers of so many channels, where a device doesn't name its own.
@@ -382,29 +403,67 @@ impl std::fmt::Debug for SampleFormat {
     }
 }
 
+/// The device taken over last, and the formats that its streams had before.
+static BEFORE: Mutex<Option<(Id, Vec<(Id, Described)>)>> = Mutex::new(None);
+
+fn format_of(stream: Id) -> Option<Described> {
+    one(stream, b"pft ", GLOBAL)
+}
+
+/// Notes the formats of a device that is being taken over, unless that was done for the track before.
+fn remember(dev: Id) {
+    if BEFORE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|b| b.0 == dev) {
+        return;
+    }
+    give_back();
+    let formats = list::<Id>(dev, b"stm#", OUTPUT).into_iter().filter_map(|s| Some((s, format_of(s)?))).collect();
+    *BEFORE.lock().unwrap_or_else(|e| e.into_inner()) = Some((dev, formats));
+}
+
+/// Sets the device taken over last to what it was before, for the other programs.
+fn give_back() {
+    let Some((_, formats)) = BEFORE.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
+    let set: Vec<_> = formats.into_iter().filter(|(s, f)| format_of(*s) != Some(*f) && set(*s, b"pft ", GLOBAL, f) == 0).collect();
+    // Waited for: a track started meanwhile would take the format on its way out for its own.
+    let begun = Instant::now();
+    while set.iter().any(|(s, f)| format_of(*s) != Some(*f)) && begun.elapsed() < Duration::from_secs(2) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 /// A device that is only barfoo's until this is dropped.
-struct Hog(Id);
+struct Hog {
+    dev: Id,
+    /// The next track opens it again at once: its format stays until then.
+    followed: bool,
+}
 
 impl Hog {
     fn take(dev: Id, device: &str) -> Result<Self> {
         let own = std::process::id() as i32;
-        match one::<i32>(dev, b"oink", GLOBAL) {
-            Some(p) if p == own => return Ok(Hog(dev)),
+        let hog = match one::<i32>(dev, b"oink", GLOBAL) {
+            Some(p) if p == own => Hog { dev, followed: false },
             Some(p) if p != -1 => bail!("{device} is in use by another program"),
-            _ => {}
-        }
-        ok(set(dev, b"oink", GLOBAL, &own), &format!("take over {device}"))?;
-        // Setting it gives an answer, too: whose it is now.
-        if one::<i32>(dev, b"oink", GLOBAL).is_some_and(|p| p != own) {
-            bail!("macOS doesn't let barfoo take exclusive control of {device}");
-        }
-        Ok(Hog(dev))
+            _ => {
+                ok(set(dev, b"oink", GLOBAL, &own), &format!("take over {device}"))?;
+                // Setting it gives an answer, too: whose it is now.
+                if one::<i32>(dev, b"oink", GLOBAL).is_some_and(|p| p != own) {
+                    bail!("macOS doesn't let barfoo take exclusive control of {device}");
+                }
+                Hog { dev, followed: false }
+            }
+        };
+        remember(dev);
+        Ok(hog)
     }
 }
 
 impl Drop for Hog {
     fn drop(&mut self) {
-        set(self.0, b"oink", GLOBAL, &-1i32);
+        if !self.followed {
+            give_back();
+        }
+        set(self.dev, b"oink", GLOBAL, &-1i32);
     }
 }
 
@@ -413,42 +472,86 @@ fn kept(f: &Described) -> u32 {
     if f.flags & FLOAT != 0 { f.bits.min(24) } else { f.bits }
 }
 
-/// The best of a device's formats for the source: the one that holds every bit (or, failing that, 24 and more of 32) in the
-/// fewest, with as few channels as possible.
-fn choose(all: &[Ranged], fmt: &PcmFormat) -> Option<Described> {
-    let least = fmt.bits.min(24) as u32;
-    // Mono goes to two speakers.
-    let channels = (fmt.channels as u32).max(2);
-    all.iter()
-        .filter(|r| {
-            let f = &r.format;
-            let rate = fmt.rate as f64;
-            let fits = (r.lowest..=r.highest).contains(&rate) || f.rate == rate;
-            f.format == PCM && fits && f.flags & NON_MIXABLE == 0 && f.flags & (FLOAT | SIGNED) != 0 && kept(f) >= least && f.channels >= channels
-        })
-        .map(|r| Described { rate: fmt.rate as f64, ..r.format })
+/// The best of a stream's formats for the source: the one that holds every bit (or, failing that, 24 and more of 32) in the
+/// fewest, with as few channels as possible, but `channels` at least.
+fn choose(all: &[Ranged], fmt: &PcmFormat, channels: u32) -> Option<Described> {
+    fitting(all, fmt)
+        .filter(|f| f.channels >= channels)
         .min_by_key(|f| (f.channels, (f.bits as i32 - fmt.bits.max(16) as i32).unsigned_abs(), f.flags & FLOAT))
 }
 
-/// Sets a device to the source's own rate, in a format that keeps its bits.
-fn set_up(dev: Id, device: &str, fmt: &PcmFormat) -> Result<Described> {
-    let refused = || anyhow!("{device} does not accept {} Hz, {} bit, {} channels", fmt.rate, fmt.bits, fmt.channels);
-    let stream = one::<Id>(dev, b"stm#", OUTPUT).ok_or_else(refused)?;
-    let want = choose(&list(stream, b"pfta", GLOBAL), fmt).ok_or_else(refused)?;
-    let there = || one::<Described>(stream, b"pft ", GLOBAL).is_some_and(|f| f == want) && one::<f64>(dev, b"nsrt", GLOBAL) == Some(want.rate);
-    if there() {
+/// A stream's formats that have the source's rate and keep its bits.
+fn fitting<'a>(all: &'a [Ranged], fmt: &PcmFormat) -> impl Iterator<Item = Described> + 'a {
+    let (least, rate) = (fmt.bits.min(24) as u32, fmt.rate as f64);
+    all.iter()
+        .filter(move |r| {
+            let f = &r.format;
+            let fits = (r.lowest..=r.highest).contains(&rate) || f.rate == rate;
+            f.format == PCM && fits && f.flags & NON_MIXABLE == 0 && f.flags & (FLOAT | SIGNED) != 0 && kept(f) >= least
+        })
+        .map(move |r| Described { rate, ..r.format })
+}
+
+/// A format for each stream, given what each can do and how many channels it has now, so that the first ones have `channels`
+/// together. Those after them may have none that fits.
+fn plan(streams: &[(Vec<Ranged>, u32)], fmt: &PcmFormat, channels: u32) -> Option<Vec<Option<Described>>> {
+    let (mut left, mut formats) = (channels, Vec::new());
+    for (all, now) in streams {
+        if left == 0 {
+            formats.push(choose(all, fmt, *now));
+            continue;
+        }
+        let f = choose(all, fmt, left).or_else(|| choose(all, fmt, fitting(all, fmt).map(|f| f.channels).max()?))?;
+        left = left.saturating_sub(f.channels);
+        formats.push(Some(f));
+    }
+    (left == 0).then_some(formats)
+}
+
+fn refused(device: &str, fmt: &PcmFormat) -> anyhow::Error {
+    anyhow!("{device} does not accept {} Hz, {} bit, {} channels", fmt.rate, fmt.bits, fmt.channels)
+}
+
+/// Sets a device to the source's own rate, in formats that keep its bits. Returns each stream's; None: one that can't do that.
+fn set_up(dev: Id, device: &str, fmt: &PcmFormat) -> Result<Vec<Option<Described>>> {
+    let streams: Vec<Id> = list(dev, b"stm#", OUTPUT);
+    let can: Vec<_> = streams.iter().map(|s| (list(*s, b"pfta", GLOBAL), format_of(*s).map_or(0, |f| f.channels))).collect();
+    // Mono goes to two speakers.
+    let least = (fmt.channels as u32).max(2);
+    // Those chosen for stereo may not be the first two.
+    let reach = if fmt.channels <= 2 { pair_of(dev).into_iter().max().unwrap_or(0).max(least) } else { least };
+    let mut want = plan(&can, fmt, reach).or_else(|| plan(&can, fmt, least)).ok_or_else(|| refused(device, fmt))?;
+    let there = |want: &[Option<Described>]| {
+        streams.iter().zip(want).all(|(s, f)| f.is_none() || format_of(*s) == *f) && one::<f64>(dev, b"nsrt", GLOBAL) == Some(fmt.rate as f64)
+    };
+    if there(&want) {
         return Ok(want);
     }
-    ok(set(stream, b"pft ", GLOBAL, &want), &format!("set {device} to {} Hz", fmt.rate))?;
+    for (i, s) in streams.iter().enumerate() {
+        let Some(f) = want[i] else { continue };
+        let done = ok(set(*s, b"pft ", GLOBAL, &f), &format!("set {device} to {} Hz", fmt.rate));
+        if i == 0 {
+            done?;
+        } else if done.is_err() {
+            want[i] = None;
+        }
+    }
     // It takes its time, and a receiver has to follow.
     let begun = Instant::now();
-    while !there() {
+    while !there(&want) {
         if begun.elapsed() > Duration::from_secs(3) {
-            return Err(refused());
+            return Err(refused(device, fmt));
         }
         std::thread::sleep(Duration::from_millis(10));
     }
     Ok(want)
+}
+
+/// The format with the fewest bits among those of the streams that are played to. None where one of them has none that fits.
+fn narrowest(map: &[Option<usize>], widths: &[usize], formats: &[Option<Described>]) -> Option<Described> {
+    let of = widths.iter().enumerate().flat_map(|(i, n)| std::iter::repeat_n(i, *n));
+    let used: Option<Vec<Described>> = map.iter().zip(of).filter(|(src, _)| src.is_some()).map(|(_, i)| formats.get(i).copied().flatten()).collect();
+    used?.into_iter().min_by_key(kept)
 }
 
 /// An output unit of Core Audio's.
@@ -507,7 +610,7 @@ pub struct DeviceOut {
     // In this order they are dropped: the unit reads the ring, and holds the device.
     unit: Output,
     ring: Box<Ring>,
-    _hog: Option<Hog>,
+    hog: Option<Hog>,
     pub fmt: PcmFormat,
     pub sample_format: SampleFormat,
     way: Way,
@@ -523,30 +626,46 @@ pub struct DeviceOut {
 
 impl DeviceOut {
     pub fn open(device: &str, fmt: &PcmFormat, buffer_ms: u32) -> Result<Self> {
+        let out = Self::open_it(device, fmt, buffer_ms);
+        if out.is_err() {
+            // The track before may have left its format for this one.
+            give_back();
+        }
+        out
+    }
+
+    fn open_it(device: &str, fmt: &PcmFormat, buffer_ms: u32) -> Result<Self> {
         if let Some(codec) = fmt.spdif {
             bail!("barfoo can't send a {codec} bitstream on macOS");
         }
         let dev = find(device)?;
         let shared = device == crate::config::PIPEWIRE_DEVICE;
-        let (hog, set) = if shared {
-            (None, None)
+        let (hog, formats) = if shared {
+            (None, Vec::new())
         } else {
             let hog = Hog::take(dev, device)?;
-            let set = set_up(dev, device, fmt)?;
-            (Some(hog), Some(set))
+            (Some(hog), set_up(dev, device, fmt)?)
         };
         let channels = channels_of(dev);
         if channels == 0 {
             bail!("{device} has no output channels");
         }
-        let speakers = speakers_of(dev, channels);
-        let way = match place(&fmt.chmap, fmt.channels as usize, &speakers) {
+        let speakers = speakers_of(dev, channels, fmt.channels as usize);
+        // Two channels that name no speaker are left and right, wherever these are.
+        let chmap = if fmt.channels == 2 && fmt.chmap.iter().all(|c| *c < 0) { &[0, 1][..] } else { &fmt.chmap };
+        let way = match place(chmap, fmt.channels as usize, &speakers) {
             Some(map) => Way::Placed(map),
             None if shared => {
                 let ids = if fmt.chmap.len() == fmt.channels as usize { fmt.chmap.clone() } else { vec![-1; fmt.channels as usize] };
-                folded(&ids, &speakers)
+                // All of them, or the two for stereo.
+                let whole = channels >= 6 && !speakers.contains(&-1);
+                folded(&ids, &if whole { speakers } else { speakers_of(dev, channels, 2) })
             }
             None => bail!("{device} has no speakers for some of the {} channels (see Audio MIDI Setup)", fmt.channels),
+        };
+        let set = match &way {
+            Way::Placed(map) if !shared => Some(narrowest(map, &widths(dev), &formats).ok_or_else(|| refused(device, fmt))?),
+            _ => None,
         };
         let ring = Box::new(Ring::new((fmt.rate as usize * buffer_ms as usize / 1000).max(4096) * channels));
         let unit = Output::new(dev, fmt.rate, channels, &*ring)?;
@@ -558,9 +677,17 @@ impl DeviceOut {
             folded: matches!(way, Way::Folded(_)).then_some(fmt.channels as usize),
         };
         Ok(DeviceOut {
-            unit, ring, _hog: hog, fmt: fmt.clone(), sample_format, way, channels, running: false, behind,
+            unit, ring, hog, fmt: fmt.clone(), sample_format, way, channels, running: false, behind,
             chosen: shared.then(|| (dev, Instant::now())), buf: Vec::new(),
         })
+    }
+
+    /// The next track is about to open the device again, in another format.
+    #[cfg_attr(test, allow(dead_code))]
+    pub fn followed(&mut self) {
+        if let Some(h) = &mut self.hog {
+            h.followed = true;
+        }
     }
 
     fn set_running(&mut self, on: bool) -> Result<()> {
@@ -730,7 +857,7 @@ mod tests {
             f(44_100.0, 16, 2, SIGNED), f(44_100.0, 24, 2, SIGNED), f(44_100.0, 32, 2, SIGNED), f(96_000.0, 16, 2, SIGNED),
             f(96_000.0, 24, 8, SIGNED), f(192_000.0, 24, 2, SIGNED | NON_MIXABLE), f(48_000.0, 32, 2, FLOAT),
         ];
-        let got = |rate, bits, channels| choose(&all, &pcm(rate, channels, bits, &[])).map(|d| (d.bits, d.channels));
+        let got = |rate, bits, channels| choose(&all, &pcm(rate, channels, bits, &[]), (channels as u32).max(2)).map(|d| (d.bits, d.channels));
         assert_eq!(got(44_100, 16, 2), Some((16, 2)));
         assert_eq!(got(44_100, 24, 2), Some((24, 2)));
         assert_eq!(got(44_100, 32, 1), Some((32, 2)));
@@ -739,6 +866,38 @@ mod tests {
         assert_eq!(got(48_000, 24, 2), Some((32, 2)));
         assert_eq!(got(192_000, 24, 2), None);
         assert_eq!(got(88_200, 16, 2), None);
+    }
+
+    #[test]
+    fn streams_together_have_the_channels() {
+        let f = |rate: f64, bits, channels| Ranged { format: Described { rate, format: PCM, flags: SIGNED, bits, channels, ..Default::default() }, lowest: rate, highest: rate };
+        let both = |channels| (vec![f(48_000.0, 16, channels), f(48_000.0, 24, channels)], channels);
+        let got = |streams: &[(Vec<Ranged>, u32)], channels, least| {
+            plan(streams, &pcm(48_000, channels, 24, &[]), least).map(|p| p.iter().map(|f| f.map(|f| (f.bits, f.channels))).collect::<Vec<_>>())
+        };
+        // Four streams in stereo, or one for each channel.
+        assert_eq!(got(&[both(2), both(2), both(2), both(2)], 6, 6), Some(vec![Some((24, 2)); 4]));
+        assert_eq!(got(&[both(1), both(1)], 2, 2), Some(vec![Some((24, 1)); 2]));
+        assert_eq!(got(&[both(2), both(2)], 6, 6), None);
+        // One that isn't needed may have no such format, but nothing is played to it.
+        let odd = (vec![f(44_100.0, 24, 2)], 2);
+        let formats = plan(&[both(2), odd], &pcm(48_000, 2, 24, &[]), 2).unwrap();
+        assert!(formats[0].is_some() && formats[1].is_none());
+        assert_eq!(narrowest(&[Some(0), Some(1), None, None], &[2, 2], &formats), formats[0]);
+        assert_eq!(narrowest(&[None, None, Some(0), Some(1)], &[2, 2], &formats), None);
+    }
+
+    #[test]
+    fn stereo_goes_where_it_is_set_to() {
+        assert_eq!(stereo(&[3, 4], 8), [-1, -1, 0, 1, -1, -1, -1, -1]);
+        assert_eq!(stereo(&[2, 1], 2), [1, 0]);
+        // None that is there.
+        for pair in [&[][..], &[3, 4], &[1, 1], &[0, 1]] {
+            assert_eq!(stereo(pair, 2), usual(2));
+        }
+        assert_eq!(place(&[0, 1], 2, &stereo(&[3, 4], 4)), Some(vec![None, None, Some(0), Some(1)]));
+        let Way::Folded(rows) = folded(&[0, 1, 2, 3, 4, 5], &stereo(&[3, 4], 4)) else { panic!() };
+        assert!(rows[0].iter().all(|w| *w == 0.0) && rows[2][0] > 0.0 && rows[3][1] > 0.0);
     }
 
     #[test]
@@ -788,6 +947,8 @@ mod tests {
     fn nothing_is_changed_on_the_way() {
         let device = std::env::var("BARFOO_LOOPBACK").unwrap();
         let dev = find(&device).unwrap();
+        let formats = || list::<Id>(dev, b"stm#", OUTPUT).into_iter().map(format_of).collect::<Vec<_>>();
+        let before = formats();
         // A busy machine may leave out a block: then once more. Samples that are changed never pass.
         let mut again = 6;
         let mut todo = vec![(192_000, 24), (48_000, 24), (96_000, 24), (44_100, 16)];
@@ -818,6 +979,7 @@ mod tests {
             }
             drop(out);
             assert_eq!(one::<i32>(dev, b"oink", GLOBAL), Some(-1));
+            assert!(formats() == before, "the device isn't as it was");
             let heard: Vec<f32> = heard.into_inner().unwrap();
             let begin = heard.iter().position(|v| *v != 0.0).expect("nothing was heard");
             let got = &heard[begin..];

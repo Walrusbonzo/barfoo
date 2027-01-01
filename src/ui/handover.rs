@@ -1,8 +1,8 @@
-//! One barfoo window at a time, on Windows: a barfoo started while another is open (a file opened with
+//! One barfoo window at a time, on Windows and macOS: a barfoo started while another is open (a file opened with
 //! it in Explorer, or the shortcut again) gives its files to that one and ends.
 //!
 //! GTK does this through D-Bus, which is Linux's; on Windows it needs a helper program and can't
-//! be counted on. Here the first barfoo holds a lock on a file as long as it runs, which Windows lets go
+//! be counted on. macOS keeps to one only where barfoo is opened from Finder, not from a terminal. Here the first barfoo holds a lock on a file as long as it runs, which the system lets go
 //! however it ends. The others leave a note in a folder, which the first looks into several times a second,
 //! and stay until it is taken. If the first closes instead, one of them takes its place, so no file is lost.
 

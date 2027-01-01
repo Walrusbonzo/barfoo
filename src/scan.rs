@@ -233,6 +233,14 @@ fn not_listed(at: &Path, e: &std::io::Error) {
 /// that makes no difference.
 fn same_file(p: &Path) -> PathBuf {
     let s = p.to_string_lossy();
+    // macOS also takes an accented letter for the same as the letter and its accent: there the file's number tells.
+    #[cfg(target_os = "macos")]
+    if !s.is_ascii() {
+        use std::os::unix::fs::MetadataExt;
+        if let Ok(m) = std::fs::symlink_metadata(p) {
+            return format!("{}:{}", m.dev(), m.ino()).into();
+        }
+    }
     if cfg!(any(windows, target_os = "macos")) || crate::vfs::has_scheme(&s, "smb://") { s.to_lowercase().into() } else { p.into() }
 }
 
@@ -549,6 +557,14 @@ mod tests {
         std::fs::write(dir.join("album.cue"), format!("FILE \"{name}\" WAVE\n  TRACK 01 AUDIO\n    INDEX 01 00:00:00\n")).unwrap();
         let names = |v: Vec<String>| v.iter().map(|f| Path::new(f).file_name().unwrap().to_string_lossy().into_owned()).collect::<Vec<_>>();
         assert_eq!(names(expand(&[dir.to_path_buf()])), ["album.cue", "other.flac"]);
+        // Nor one whose accents the sheet writes in another way.
+        #[cfg(target_os = "macos")]
+        {
+            let dir = crate::testing::Folder::new("scan-accents");
+            std::fs::write(dir.join("Cafe\u{301}.flac"), b"").unwrap();
+            std::fs::write(dir.join("a.cue"), "FILE \"Caf\u{e9}.flac\" WAVE\n  TRACK 01 AUDIO\n    INDEX 01 00:00:00\n").unwrap();
+            assert_eq!(names(expand(&[dir.to_path_buf()])), ["a.cue"]);
+        }
         let before = crate::errlog::reported_here();
         for name in ["gone.flac", "gone.txt"] {
             not_listed(&dir.join(name), &std::fs::read_dir(dir.join(name)).unwrap_err());
