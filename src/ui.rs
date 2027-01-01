@@ -2466,7 +2466,13 @@ pub fn run(files: &[PathBuf]) {
     }
     #[cfg(windows)]
     leave_console();
-    // The program just started may come to the front: pass that on to the one running.
+    // GTK would start a D-Bus of its own (gdbus.exe), and wait two seconds for it where it doesn't come up. barfoo has no use for
+    // one here: `handover` sees to a single window.
+    #[cfg(windows)]
+    if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_none() {
+        // SAFETY: no other thread of barfoo's runs yet.
+        unsafe { std::env::set_var("DBUS_SESSION_BUS_ADDRESS", "disabled:") };
+    }
     #[cfg(windows)]
     let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(windows::Win32::UI::WindowsAndMessaging::ASFW_ANY) };
     #[cfg(any(windows, target_os = "macos"))]
