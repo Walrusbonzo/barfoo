@@ -11,8 +11,8 @@ android {
         applicationId = "org.barfoo.remote"
         minSdk = 26
         targetSdk = 35
-        versionCode = 4
-        versionName = "0.1.3"
+        versionCode = 5
+        versionName = "0.1.4"
         // barfoo's engine is built for these only (android/native/build-engine.sh); a library's
         // own builds for others would otherwise offer the app to devices it can't run on.
         ndk {
