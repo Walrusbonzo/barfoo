@@ -1,6 +1,6 @@
 # barfoo: notes for Claude
 
-A bit-perfect audio player in Rust: GTK 4 window, daemon, Android app, Windows port.
+A bit-perfect audio player in Rust: GTK 4 window, daemon, Android app, ports to Windows and macOS.
 Write what is the case, without dates or history. Figures are for one thread.
 
 ## General rules
@@ -15,7 +15,7 @@ Write what is the case, without dates or history. Figures are for one thread.
   `BARFOO_RENDERER`, `BARFOO_ATMOS`, `BARFOO_THREADED` and `BARFOO_OUTPUT` override them. Everything else is fixed in code.
 - Files are read through `vfs::File`, `vfs::read`, `vfs::exists`, never `std::fs`, so that shares work.
 - Loops over samples that the compiler can make vectors of go through `vectors!` ([src/vectors.rs](src/vectors.rs)): it compiles them for AVX2 too and chooses at run time.
-- [tools/ffmpeg-audio.txt](tools/ffmpeg-audio.txt) lists the decoders in the FFmpeg of the packages for Windows and Android. A reader that hands out another codec needs its decoder there.
+- [tools/ffmpeg-audio.txt](tools/ffmpeg-audio.txt) lists the decoders in the FFmpeg of the packages for Windows, macOS and Android. A reader that hands out another codec needs its decoder there.
 - The tests of ALAC, TTA, Monkey's Audio, TAK, WMA Lossless and DTS compare with the `ffmpeg` program through [src/alac/tests/ffmpeg.rs](src/alac/tests/ffmpeg.rs): one run for many streams. `asidedata=delete` there keeps
   FFmpeg from mixing DTS in stereo by a matrix meant for more channels.
 - Keep the file headers of ported code and the `COPYING.*` files; all packages include them, Android's as copies in `android/app/src/main/assets/licenses`. LGPL 2.1 or later: `src/dts`, `src/ape`, `src/tak` (but its `crc.rs`), `src/demux/tak.rs`, `src/demux/ape.rs`, `src/wmal`,
@@ -60,6 +60,7 @@ Write what is the case, without dates or history. Figures are for one thread.
   - Code for the A55 suits it better than that for large cores.
 - On an A715, X3 or A510 SVE's `sdot` of 16 bits into 64 does four times what a `fmla` of `f64` does. Loading a pair that was
   only just stored costs an A715 30 cycles.
+- The codecs are the same code on every system: the processor decides, not the system. Only `core` needs Linux or Android; on a Mac it always says `Large`, so Apple silicon runs the A76's code.
 - Asking `core` takes a microsecond: once a frame or batch (`core_lately` where that is too often), never for each partition.
 - Intel's processors have code of their own where `slow_vpmulld` ([src/flac/cores.rs](src/flac/cores.rs)) says so. What a Broadwell (AVX2, no AVX-512) does, measured:
   - `vpmulld` takes 10 cycles and two steps, `vpmaddwd` and `vpmuldq` 5 and one. Shifts of 32-bit lanes by a vector (`vpsllvd` and the like) are three
@@ -113,10 +114,11 @@ format. This is the baseline: a change that makes any of it slower needs a reaso
 
 - FLAC, WavPack, DST, MLP, TrueHD and DTS-HD decoding are against FFmpeg 9.1's decoders with their assembly, which gave the same samples for every
   clip but one: FFmpeg's 32-bit ARM decoder is wrong for `mlp-24.88.2.6ch-5`. Without MD5; DSD stays DSD.
-- Encoding, WavPack with its .wvc and Dolby Atmos have no counterpart in FFmpeg: they are against the first version of barfoo that did them.
+- Encoding, WavPack with its .wvc and Dolby Atmos are not compared with FFmpeg, but with the first version of barfoo that did them.
 - Zen 4 is a Ryzen 7 7800X3D, Zen 2 an Epyc 7K62, Broadwell a Xeon E5-2696 v4 with Windows. X3, A715 and A510 are the cores of a Tensor G3, A76 and A55 those
   of a Snapdragon 860. The last two columns are the 32-bit engine on the same cores.
-- [tools/bench/speeds.tsv](tools/bench/speeds.tsv) has the range over the clips and the multiples of real time.
+- [tools/bench/speeds.tsv](tools/bench/speeds.tsv) has the range over the clips and the multiples of real time. [README.md](README.md) has the geometric mean of each table: update it with them.
+- Not in these tables: ALAC, TTA, Monkey's Audio, TAK, WMA Lossless, the resampler, and anything on a Mac.
 - The skill `benchmark` ([SKILL.md](.claude/skills/benchmark/SKILL.md)) measures and updates all this; only on real music, never on made-up streams.
 
 **FLAC decoding**
@@ -575,7 +577,6 @@ format. This is the baseline: a change that makes any of it slower needs a reaso
 - On the A55 changing a line of assembly easily costs a lot: count cycles again.
 - Tests: `random_streams_as_ffmpeg`, `random_truehd_as_ffmpeg`, `assembly_as_the_plain_loops`, `encoded_music_comes_back`.
 - No gain, don't add: two substreams read in one loop, matrices over whole rows on ARM, larger tables on x86-64; on Intel's processors matrices in `f64` with FMA, Atmos's neither.
-- Not tried on the phone.
 
 ## Dolby Atmos ([src/atmos](src/atmos/mod.rs))
 
@@ -596,7 +597,7 @@ format. This is the baseline: a change that makes any of it slower needs a reaso
 - `config::with_atmos` turns it off for the disc probe, which must see the disc's channels.
 - FLAC and AAC hold 8 channels: more are mixed to 7.1. ALSA refuses a layout with heights if the device's map has none.
 - Vectors and plain code may differ by rounding here. Tests: `objects_by_all_ways`, `sums_as_the_plain_ones`, `filters_as_one_by_one`.
-- Not tried: a real Atmos stream, speakers with heights, listening.
+- Real Atmos streams are only timed. Not tried: speakers with heights, listening.
 
 ## DTS-HD Master Audio ([src/dts](src/dts/mod.rs))
 
@@ -628,7 +629,6 @@ format. This is the baseline: a change that makes any of it slower needs a reaso
   a closure isn't compiled for BMI2.
 - No gain, don't add: additions by FMA in the synthesis on Intel's processors; the synthesis' history in 32 bits; on 64-bit ARM FLAC's assembly for Rice codes; on ARM two segments' Rice codes by turns (assembly, three ways), a Rice loop for
   each parameter, `f64` for the synthesis. The window's loop there already keeps the multiplier busy.
-- Not tried on the phone.
 
 ## Packet decoders ([src/demux/decoder.rs](src/demux/decoder.rs))
 
@@ -726,7 +726,7 @@ format. This is the baseline: a change that makes any of it slower needs a reaso
 - Through libavcodec's encoders, in the process. Never run `lame` or `ffmpeg` to encode. [src/mux/mp3.rs](src/mux/mp3.rs) and [src/mux/mp4.rs](src/mux/mp4.rs) write the files, which name their start and end exactly: what is decoded is
   as long as what went in.
 - Tags for new files are made by `new_id3v2` in [src/tags/id3.rs](src/tags/id3.rs) and `new_ilst` in [src/tags/mp4.rs](src/tags/mp4.rs), with the names that editing uses.
-- Android and Windows have LAME 4.1 inside libavcodec. A new version: `LAME=` in `android/native/build-deps.sh`; `version` in [vcpkg.json](windows/ports/mp3lame/vcpkg.json) and `SHA512` in
+- Android, Windows and macOS have LAME 4.1 with their libavcodec. A new version: `LAME=` in `android/native/build-deps.sh`; `lame=` in `mac/setup-deps.sh`; `version` in [vcpkg.json](windows/ports/mp3lame/vcpkg.json) and `SHA512` in
   [portfile.cmake](windows/ports/mp3lame/portfile.cmake). Then run `windows\setup-deps.ps1` again, which builds LAME and FFmpeg anew when these files changed, before `windows\build.ps1`, which does not notice old libraries.
 
 ## Blu-ray ([src/bluray.rs](src/bluray.rs), [src/bdsrc.rs](src/bdsrc.rs))
@@ -807,7 +807,7 @@ format. This is the baseline: a change that makes any of it slower needs a reaso
 - `mac/setup-deps.sh` once, then `mac/build.sh` (`test` runs the tests). `BARFOO_ARCH=arm64` or `x86_64` builds for the other processor. `mac/package.sh` joins both apps to one installer.
   [mac.yml](.github/workflows/mac.yml) does all this on GitHub.
 - `nothing_is_changed_on_the_way` needs the loopback device BlackHole (`BARFOO_LOOPBACK`, `--ignored`). Busy virtual Macs skip blocks: it tells these from changed samples.
-- GTK draws with Cairo (`GSK_RENDERER`): with OpenGL the window was black on virtual Macs.
+- GTK draws with Cairo (`GSK_RENDERER`): with OpenGL the window is black on virtual Macs.
 - The app is signed ad hoc only, so macOS asks before it runs for the first time.
 - Not tried: real devices, more than two channels, Blu-rays and DVDs.
 
@@ -854,7 +854,7 @@ A pause made on the phone holds there until barfoo says that it is paused, for 4
 - Media buttons: `Buttons` has Player mode's media session, told by the engine's `barfoo: now` lines (only what is new: `Session` in remote.rs).
   With the TV screen up it takes them itself. Pause and play are sent as what is wanted (`/api/pause` with `{"paused": true}` or `false`), never as a toggle: two quick presses would undo each other. Without the field it toggles.
 - Try it on the emulator with `wm size 1920x1080`, `wm density 320` and `input keyevent DPAD_DOWN` and so on.
-- Android and Windows use libavcodec with libopus, Linux its own Opus decoder.
+- Android, Windows and macOS use libavcodec with libopus, Linux libavcodec's own Opus decoder.
 - The Android engine links libbluray.a directly. `build-engine.sh` refuses a dependency folder that still has libavformat.so: run `build-deps.sh` again.
 - Emulator: the host is `10.0.2.2`. Running the arm64 engine there by hand needs `-C link-arg=-Wl,-rpath,<folder>`, and `barfoo convert` may
   crash in `libndk_translation.so` as it exits, after its files are finished.
